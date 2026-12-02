@@ -101,6 +101,8 @@
     (is (= [after before after] (map #(get-in % [:targets target :value]) [changed undone redone])))
     (is (= :history-conflict (:code (propose changed command))))
     (is (= :invalid-value (:code (propose show (assoc command :value [0 0 6])))))
+    (is (= :invalid-value (:code (propose (update-in show [:targets target :schema] dissoc :size)
+                                           (assoc command :value [0 0])))))
     (is (= :target-unavailable (:code (propose show (assoc command :target level)))))))
 
 (deftest switching-equivalent-branches-only-moves-the-cursor

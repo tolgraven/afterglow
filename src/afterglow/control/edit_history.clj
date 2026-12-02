@@ -66,7 +66,8 @@
       (not= :vector (:type schema)) (rejected history :target-unavailable target)
       (get-in history [:open target]) (rejected history :gesture-active target)
       (not= expected-value current) (rejected history :history-conflict target)
-      (not (params/valid-value? schema value)) (rejected history :invalid-value target)
+      (not (and (params/valid-value? schema value) (= (count current) (count value))))
+      (rejected history :invalid-value target)
       (= current value) (accepted history {})
       :else (accepted (record-edit history target
                                    (assoc action :before current :after value :generation generation)
