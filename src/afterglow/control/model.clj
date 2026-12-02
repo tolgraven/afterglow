@@ -547,7 +547,7 @@
   128)
 
 (defn- edit-history-operation? [op]
-  (or (gesture-operations op) (#{:history/undo :history/redo :history/select} op)))
+  (or (gesture-operations op) (#{:history/set-vector :history/undo :history/redo :history/select} op)))
 
 (defn- parameter-target [{:keys [instance-id param edit-target]}]
   (or edit-target [:instance-param instance-id param]))
@@ -582,7 +582,7 @@
   (let [schema (get-in instance [:definition :params param])
         value (get-in instance [:params param])]
     (when (and (= :running (:phase instance))
-               (or temporary? (#{:number :integer} (:type schema)))
+               (or temporary? (#{:number :integer :vector} (:type schema)))
                (params/valid-value? schema value))
       {:type (:type schema) :value value})))
 
@@ -602,7 +602,7 @@
     (let [instance (get-in model [:instances id])]
       (when-let [cell (live-parameter-cell instance param temporary?)]
         (cond-> (assoc cell :generation (get-in history [:generations target] 0))
-          temporary? (assoc :schema (get-in instance [:definition :params param])))))
+          (or temporary? (= :vector (:type cell))) (assoc :schema (get-in instance [:definition :params param])))))
     (when-let [cell (host-cell model hooks target temporary?)]
       (cond-> (assoc cell :generation (get-in history [:generations target] 0))
         (not temporary?) (dissoc :schema)))))
@@ -676,15 +676,13 @@
                (:generations history {}))))
 
 (defn- retain-history-generations [history op target]
-  (case op
-    :gesture/begin
-    (update history :generations #(assoc % target (get % target 0)))
-
-    (:gesture/end :gesture/cancel)
-    (let [targets (into (set (keys (:open history))) (keep :target) (vals (:nodes history)))]
-      (update history :generations select-keys targets))
-
-    history))
+  (let [history (if (#{:gesture/begin :history/set-vector} op)
+                  (update history :generations #(assoc % target (get % target 0)))
+                  history)]
+    (if (#{:gesture/end :gesture/cancel :history/set-vector} op)
+      (let [targets (into (set (keys (:open history))) (keep :target) (vals (:nodes history)))]
+        (update history :generations select-keys targets))
+      history)))
 
 (defn edit-history-snapshot
   "Return the saved edit tree. Close ordinary gestures as edits and omit
@@ -715,7 +713,8 @@
 (defn- apply-history-operation [model {:keys [op instance-id param control-id gesture-id edit-target] :as command}
                                 operator-id & [hooks]]
   (let [gesture? (gesture-operations op)
-        target (when gesture? (parameter-target command))
+        vector-write? (= :history/set-vector op)
+        target (when (or gesture? vector-write?) (parameter-target command))
         history (or (get-in model [:control :edit-history]) (edit-history/new-history edit-history-limit))
         _ (when gesture?
             (require! (and (if (contains? command :edit-target)
@@ -723,6 +722,10 @@
                              (and (identifier? instance-id) (keyword? param)))
                            (identifier? control-id) (identifier? gesture-id))
                       :invalid-gesture "Gesture needs an instance, parameter, control and gesture ID"))
+        _ (when vector-write?
+            (require! (and (not (contains? command :edit-target)) (identifier? instance-id) (keyword? param)
+                           (identifier? control-id))
+                      :invalid-history-target "Vector edit needs an instance, parameter and control ID"))
         temporary? (if (= :gesture/begin op) (true? (:temporary? command))
                       (get-in history [:open target :temporary?]))
         rollback-schema (when (and (= :gesture/cancel op) temporary?)
@@ -732,16 +735,18 @@
         ;; A reload can keep the sampled value while invalidating the rollback.
         invalid-rollback? (and (= :gesture/cancel op) temporary?
                                (not (params/valid-value? rollback-schema (get-in history [:open target :before]))))
-        targets (if gesture? (when-not invalid-rollback? [target]) (keys (:generations history)))
+        targets (if target (when-not invalid-rollback? [target]) (keys (:generations history)))
         cells (into {} (keep (fn [target]
                                (when-let [cell (history-cell model history target temporary? hooks)]
                                  [target cell]))) targets)
         action (cond-> (assoc command :actor operator-id :target target)
-                 (= :gesture/end op) (assoc :target-display (edit-target-display model target hooks)))
+                 (or (= :gesture/end op) vector-write?) (assoc :target-display (edit-target-display model target hooks)))
         proposal (edit-history/apply-action history cells action)
         _ (require! (= :accepted (:status proposal)) (:code proposal)
                     "Edit history command rejected" (select-keys proposal [:target]))
-        next-history (retain-history-generations (:history proposal) op target)
+        next-history (if (and vector-write? (empty? (:writes proposal)))
+                       history
+                       (retain-history-generations (:history proposal) op target))
         result (reduce (fn [{:keys [model events]} [target value]]
                          (let [write (write-target model hooks target value)]
                            {:model (:model write) :events (into events (:events write))}))

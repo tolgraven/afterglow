@@ -336,7 +336,11 @@
         generation (:command-id envelope)]
     (cond
       (and (not pressed?) (= control-id (:pad-overlay-encoder state)))
-      (update result :state browse-overlay nil generation)
+      (let [edit (:edit-encoder pad-overlay)
+            commands (when edit (:commands (edit (:pad-overlay state) event)))]
+        (cond-> (update result :state browse-overlay nil generation)
+          (seq commands) (update :commands (fnil into [])
+                                 (map #(merge % (select-keys envelope [:show-id :epoch])) commands))))
 
       (and pressed? (nil? (:pad-overlay-generation state)) (not (:target-picker state))
            (not (:dedicated-modifier-down? state)) (not (contains? (:touches state) control-id)))
@@ -358,7 +362,9 @@
                  :record? (some #(= :variation/record (button-bindings %)) (:buttons state))})
         next-selection (:state change selection)
         result {:state (if (= selection next-selection) state
-                           (browse-overlay state next-selection (:command-id envelope)))
+                           (cond-> (browse-overlay state next-selection (:command-id envelope))
+                             (and next-selection (:pad-overlay-encoder state))
+                             (assoc :pad-overlay-encoder (:pad-overlay-encoder state))))
                 :commands (mapv #(merge % (select-keys envelope [:show-id :epoch])) (:commands change))}
         owner (when (:encoder-sample? change)
                 (encoder-gesture/active state (:pad-overlay-encoder state)))]
@@ -380,7 +386,7 @@
                                event model envelope)
                    :state state))))
 
-(defn- overlay-input [{:keys [button-bindings pad-overlay] :as options} underlying
+(defn- overlay-input [{:keys [button-bindings pad-overlay encoder-bindings] :as options} underlying
                       state {:keys [type control-id gesture-key pressed?] :as event}
                       model envelope]
   (let [active? (some? (:pad-overlay-generation state))
@@ -389,6 +395,13 @@
     (cond
       (and (= :encoder-touch type) (:open-encoder pad-overlay))
       (overlay-encoder options underlying state event model envelope)
+
+      (and (= :encoder type) (= control-id (:pad-overlay-encoder state)) (:edit-encoder pad-overlay))
+      (if-let [edited ((:edit-encoder pad-overlay) (:pad-overlay state)
+                       (assoc event :fine? (boolean (shift-held? options state))
+                                    :step (get-in encoder-bindings [control-id :step])))]
+        {:state (assoc state :pad-overlay (:state edited))}
+        (underlying state event model envelope))
 
       ;; A pad's owner is fixed at note-on, even after leaving the overlay.
       (and (= :pad type) (contains? captured gesture-key))
@@ -841,6 +854,8 @@
   An input result with :encoder-sample? true routes its single command's
   :value through the owning encoder gesture when one is active. An optional
   :sample-context is carried on that sample for admission by the trusted host.
+  Optional :edit-encoder receives the selection and its owning encoder's turn
+  or lift. A turn can return {:state selection}; lift can return :commands.
   The overlay requires Poly or Mono Aftertouch, captured pads, a cycle button
   and a display which receipts presentation via control.display/presented!.
   :launch-grid optionally routes pad launches to a musical grid owned by the host."
@@ -868,6 +883,7 @@
               (valid! (and (not mpe?) (true? (:presentation-receipts? display)) (seq (:pads layout))
                            (every? ifn? ((juxt :input :project) pad-overlay))
                            (or (nil? (:open-encoder pad-overlay)) (ifn? (:open-encoder pad-overlay)))
+                           (or (nil? (:edit-encoder pad-overlay)) (ifn? (:edit-encoder pad-overlay)))
                            (some #(= :variation/cycle (val %)) buttons)
                            (not (some #(= (val %) (get-in options [::gesture :gesture-modifier])) buttons))
                            (every? (fn [[id _]]

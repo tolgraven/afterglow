@@ -86,6 +86,23 @@
     (is (= :stale-history-position (:code (propose redone (navigation alternate :history/undo)))))
     (is (= :not-a-history-child (:code (propose redone (navigation redone :history/redo 1)))))))
 
+(deftest vector-commit-compares-the-live-value-and-travels-as-one-node
+  (let [target [:instance-param "1:1" :aim]
+        before [0 1 2] after [-2 3 4]
+        show (assoc-in (new-show 16) [:targets target]
+                      {:value before :generation 0 :schema {:type :vector :size 3 :bounds [-5 5]}})
+        command {:op :history/set-vector :actor "push" :control-id "encoder-1"
+                 :target target :expected-value before :value after}
+        changed (apply! show command)
+        undone (navigate changed :history/undo)
+        redone (navigate undone :history/redo 1)]
+    (is (= 2 (count (get-in changed [:history :nodes]))))
+    (is (empty? (get-in changed [:history :open])))
+    (is (= [after before after] (map #(get-in % [:targets target :value]) [changed undone redone])))
+    (is (= :history-conflict (:code (propose changed command))))
+    (is (= :invalid-value (:code (propose show (assoc command :value [0 0 6])))))
+    (is (= :target-unavailable (:code (propose show (assoc command :target level)))))))
+
 (deftest switching-equivalent-branches-only-moves-the-cursor
   (let [original (edit (new-show 16) push-level 0.5)
         alternate (edit (navigate original :history/undo)
