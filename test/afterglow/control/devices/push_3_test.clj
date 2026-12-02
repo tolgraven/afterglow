@@ -886,6 +886,45 @@
           (is (= [] (:touched-parameters (view))))))
       (finally (session/close! device)))))
 
+(deftest encoder-touch-display-keeps-the-gesture-owner-when-selection-changes
+  (doseq [gestures? [true false]]
+    (let [views (atom [])
+          display {:device :push-3 :input :view :open! (constantly :capture-display)
+                   :render! (fn [_ view] (swap! views conj view)) :close! (fn [_])}
+          {:keys [show log receive device]} (harness {:operator-gestures? gestures?
+                                                     :authority {:operator-id :push-3-test}
+                                                     :display display})
+          view #(peek @views)
+          level #(get-in @show [:instances % :params :level])
+          touch (fn [id] {:instance-id id :param :level :component 0})]
+      (try
+        (session/open! device)
+        (@receive [0x93 12 100])
+        (let [a (:instance-id (view))]
+          (@receive [0x92 9 127])
+          (is (= [(touch a)] (:touched-parameters (view))))
+          (@receive [0x93 13 100])
+          (let [b (:instance-id (view))
+                owner (if gestures? a b)]
+            (is (not= a b))
+            (is (= [:running :running] (mapv #(get-in @show [:instances % :phase]) [a b])))
+            (is (= [(touch owner)] (:touched-parameters (view))))
+            (is (= (touch owner) (:touched-parameter (view))))
+            (@receive [0xb2 19 1])
+            (is (= 0.51 (level owner)))
+            (is (= 0.5 (level (if gestures? b a))))
+            (is (= owner (:instance-id (peek @log))))
+            (@receive [0x82 9 0])
+            (is (= [] (:touched-parameters (view))))
+            (is (nil? (:touched-parameter (view))))
+            (when gestures?
+              (is (= {:op :gesture/end :instance-id a} (select-keys (peek @log) [:op :instance-id]))))
+            (@receive [0x92 9 127])
+            (is (= [(touch b)] (:touched-parameters (view))))
+            (@receive [0x82 9 0])))
+        (is (empty? (:errors (session/snapshot device))))
+        (finally (session/close! device))))))
+
 (deftest simultaneous-touches-are-capped-at-eight
   (let [params (mapv #(keyword (str "p" %)) (range 10))
         model (-> (initial-model)

@@ -717,9 +717,12 @@
         touched-ids (sort-by str (:touches controls))
         touches (push-view/touched-parameters
                   (keep (fn [id]
-                          (when-let [k (get-in options [:encoder-bindings id :param])]
-                            (when (get-in instance [:definition :params k])
-                              {:instance-id (:id instance) :param k :component 0})))
+                          ;; A held gesture keeps the target that its next detent edits.
+                          (let [{:keys [instance-id param]}
+                                (or (encoder-gesture/active controls id)
+                                    {:instance-id (:id instance) :param (get-in options [:encoder-bindings id :param])})]
+                            (when (get-in model [:instances instance-id :definition :params param])
+                              {:instance-id instance-id :param param :component 0})))
                         touched-ids))
         touch (first touches)
         selected (cond-> controls instance (assoc :selected-instance (:id instance) :selected-cue (:cue-id instance)))
