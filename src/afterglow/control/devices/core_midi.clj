@@ -11,6 +11,8 @@
 
 (def ^:private deadline-ms 2500)
 
+(def ^:private startup-deadline-ms 4000)
+
 (def ^:private hex (HexFormat/of))
 
 (defn- failure [reason message] (ex-info message {:reason reason}))
@@ -85,7 +87,8 @@
         (try (.write writer (str (str/join " " (cons id fields)) "\n"))
              (.flush writer)
              (catch IOException _ (fail-bridge! bridge :midi/helper-exited)))
-        (let [reply (deref done deadline-ms ::timeout)]
+        (let [timeout-ms (if (= "hello" (first fields)) startup-deadline-ms deadline-ms)
+              reply (deref done timeout-ms ::timeout)]
           (when (= ::timeout reply)
             (fail-bridge! bridge :midi/helper-timeout)
             (throw (failure :midi/helper-timeout "The CoreMIDI bridge did not answer")))
@@ -126,6 +129,14 @@
       bridge
       (catch Throwable error
         (try (stop-child! bridge) (catch Exception cleanup (.addSuppressed error cleanup)))
+        (throw error)))))
+
+(defn- launch-ready! [executable]
+  (try
+    (launch! executable)
+    (catch clojure.lang.ExceptionInfo error
+      (if (= :midi/client-registration-rejected (:reason (ex-data error)))
+        (launch! executable)
         (throw error)))))
 
 (defn- list-ports! [bridge]
@@ -209,7 +220,7 @@
                        (when closed? (throw (failure :midi/closed-provider "The CoreMIDI provider is closed")))
                        (if (and bridge (running? bridge)) bridge
                            (do (when bridge (stop-child! bridge))
-                               (let [next (launch! executable)]
+                               (let [next (launch-ready! executable)]
                                  (swap! owner assoc :bridge next)
                                  next))))))]
     {:list-ports! #(list-ports! (acquire!))

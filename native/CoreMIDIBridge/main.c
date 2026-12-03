@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <mach/mig_errors.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -83,6 +84,13 @@ static bool endpoint_uid(MIDIEndpointRef endpoint, SInt32 *uid) {
     return !offline && MIDIObjectGetIntegerProperty(endpoint, kMIDIPropertyUniqueID, uid) == noErr && *uid != 0;
 }
 
+static const char *ensure_client(void) {
+    if (client) return NULL;
+    OSStatus status = MIDIClientCreateWithBlock(CFSTR("Afterglow CoreMIDI Bridge"), &client, NULL);
+    if (status == noErr) return NULL;
+    return status == MIG_BAD_ARGUMENTS ? "client-registration-rejected" : "client-failed";
+}
+
 static void list_endpoints(unsigned long id, bool source, ItemCount count, size_t base) {
     for (ItemCount i = 0; i < count; ++i) {
         MIDIEndpointRef endpoint = source ? MIDIGetSource(i) : MIDIGetDestination(i);
@@ -101,6 +109,11 @@ static void list_endpoints(unsigned long id, bool source, ItemCount count, size_
 }
 
 static void list_ports(unsigned long id) {
+    const char *failure = ensure_client();
+    if (failure) {
+        respond(id, "error", failure);
+        return;
+    }
     ItemCount sources = MIDIGetNumberOfSources(), destinations = MIDIGetNumberOfDestinations();
     flockfile(stdout);
     list_endpoints(id, true, sources, 0);
@@ -182,12 +195,13 @@ static void queue_packet(unsigned long id, const MIDIPacket *packet) {
 static const char *open_lease(unsigned long id, const char *input, const char *output) {
     unsigned long in, out;
     if (!number(input, &in) || !number(output, &out) || !(in || out)) return "invalid-selection";
+    const char *failure = ensure_client();
+    if (failure) return failure;
     MIDIEndpointRef source = in ? select_endpoint(in, true) : 0;
     MIDIEndpointRef destination = out ? select_endpoint(out, false) : 0;
     if ((in && !source) || (out && !destination)) return "endpoint-changed";
     struct Lease *lease = find_lease(0);
     if (!lease) return "too-many-leases";
-    if (!client && MIDIClientCreateWithBlock(CFSTR("Afterglow CoreMIDI Bridge"), &client, NULL) != noErr) return "client-failed";
     *lease = (struct Lease){.id = id, .source = source, .destination = destination};
     OSStatus status = noErr;
     if (destination) status = MIDIOutputPortCreate(client, CFSTR("Afterglow MIDI output"), &lease->output);
@@ -224,7 +238,11 @@ static bool handle(char *line) {
     const char *operation = strtok_r(NULL, " \r\n", &cursor);
     unsigned long id;
     if (!number(request, &id) || !id || !operation) return false;
-    if (!strcmp(operation, "hello")) respond(id, "ok", "1");
+    if (!strcmp(operation, "hello")) {
+        // Register during startup so ordinary commands only wait for the requested work.
+        const char *failure = ensure_client();
+        respond(id, failure ? "error" : "ok", failure ? failure : "1");
+    }
     else if (!strcmp(operation, "list")) list_ports(id);
     else if (!strcmp(operation, "stats")) {
         char message[48];

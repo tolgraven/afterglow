@@ -15,8 +15,15 @@
                         "active=0\n"
                         "while read -r req op a b; do\n"
                         "  case \"$op\" in\n"
-                        "    hello) printf '%s ok 1\\n' \"$req\" ;;\n"
+                        "    hello)\n"
+                        "      if [ -e \"${0%/*}/slow-hello\" ]; then sleep 0.5; fi\n"
+                        "      if [ -e \"${0%/*}/reject-next\" ] || [ -e \"${0%/*}/reject-all\" ]; then\n"
+                        "        rm -f \"${0%/*}/reject-next\"\n"
+                        "        printf 'rejected\\n' >> \"${0%/*}/rejections\"\n"
+                        "        printf '%s error client-registration-rejected\\n' \"$req\"\n"
+                        "      else printf '%s ok 1\\n' \"$req\"; fi ;;\n"
                         "    list)\n"
+                        "      if [ -e \"${0%/*}/slow-list\" ]; then sleep 0.5; fi\n"
                         "      if [ -e \"${0%/*}/reordered\" ]; then first=4; second=5; else first=0; second=1; fi\n"
                         "      printf '%s port %s input 12 55736572\\n' \"$req\" \"$first\"\n"
                         "      printf '%s port %s output 13 55736572\\n' \"$req\" \"$second\"\n"
@@ -53,6 +60,41 @@
     (is (= stream/empty-stream end))
     (is (= :midi/message-limit
            (reason #(stream/feed stream/empty-stream (cons 0xf0 (repeat stream/max-message-bytes 1))))))))
+
+(deftest coremidi-startup-waits-longer-than-ordinary-commands
+  (with-helper
+    (fn [executable reordered]
+      (let [{:keys [list-ports! close! status stats!]} (core-midi/provider executable)
+            directory (.getParentFile reordered)]
+        (try
+          (spit (io/file directory "slow-hello") "true")
+          (with-redefs-fn {#'core-midi/deadline-ms 300 #'core-midi/startup-deadline-ms 2500}
+            (fn []
+              (is (= ["coremidi:12" "coremidi:13"] (mapv :port-id (list-ports!))))
+              (is (= {:native-leases 0 :native-drops 0} (stats!)))
+              (spit (io/file directory "slow-list") "true")
+              (is (= :midi/helper-timeout (reason list-ports!)))
+              (is (= {:state :failed :reason :midi/helper-timeout} (status)))))
+          (finally (close!)))))))
+
+(deftest coremidi-retries-a-rejected-registration-with-one-fresh-child
+  (with-helper
+    (fn [executable reordered]
+      (let [directory (.getParentFile reordered)
+            attempts (io/file directory "rejections")
+            {:keys [list-ports! close! stats!]} (core-midi/provider executable)]
+        (try
+          (spit (io/file directory "reject-next") "true")
+          (is (= ["coremidi:12" "coremidi:13"] (mapv :port-id (list-ports!))))
+          (is (= {:native-leases 0 :native-drops 0} (stats!)))
+          (is (= "rejected\n" (slurp attempts)))
+          (finally (close!)))
+        (let [{:keys [list-ports! close!]} (core-midi/provider executable)]
+          (try
+            (spit (io/file directory "reject-all") "true")
+            (is (= :midi/client-registration-rejected (reason list-ports!)))
+            (is (= "rejected\nrejected\nrejected\n" (slurp attempts)))
+            (finally (close!))))))))
 
 (deftest helper-provider-owns-stable-endpoint-leases-and-recovers-on-reacquisition
   (with-helper
