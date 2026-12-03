@@ -5,6 +5,7 @@
             [afterglow.control.codecs.push-3 :as codec]
             [afterglow.control.codecs.mpe :as mpe-codec]
             [afterglow.control.devices.encoder-gesture :as encoder-gesture]
+            [afterglow.control.edit-history :as history]
             [afterglow.control.devices.mpe :as mpe]
             [afterglow.control.devices.push-cue-gesture :as gesture]
             [afterglow.control.devices.push-launch :as launch]
@@ -144,9 +145,7 @@
   (let [instance (get-in model [:instances instance-id])
         schema (get-in instance [:definition :params param])
         value (get-in instance [:params param])]
-    (when (and (some? component) (= :running (:phase instance))
-               (#{:color :range :vector} (:type schema))
-               (get (edit/components schema) component)
+    (when (and (= :running (:phase instance)) (edit/component-schema? schema component)
                (params/valid-value? schema value))
       {:instance instance :schema schema :value value})))
 
@@ -182,35 +181,46 @@
       :else
       (let [{:keys [param component]} (get-in options [:encoder-bindings control-id])
             instance-id (:selected-instance state)
+            compound? (some? (component-parameter model instance-id param component))
             temporary? (and param (:dedicated-modifier-down? state))
             state (cond-> (update state :touches conj control-id)
-                    (component-parameter model instance-id param component)
+                    compound?
                     (assoc-in [:encoder-component-targets control-id] {:instance-id instance-id :param param :component component})
                     (and param (:temporary-encoder-modifier options))
                     (assoc-in [:encoder-touch-modes control-id] (if temporary? :temporary :ordinary))
                     (contains? (:temporary-release-tails state) control-id)
                     (update :temporary-release-tails dissoc control-id))]
-        (if (and (:operator-gestures? options) param (zero? (or component 0))
-                 (numeric-parameter model instance-id param))
+        (if (and (:operator-gestures? options) param
+                 (or compound? (and (zero? (or component 0)) (numeric-parameter model instance-id param))))
           (encoder-gesture/start state control-id
-                                 {:instance-id instance-id :param param :encoder control-id}
+                                 (cond-> {:instance-id instance-id :param param :encoder control-id}
+                                   compound? (assoc :component component ::encoder-gesture/component component))
                                  envelope (boolean temporary?))
           {:state state})))))
 
-(defn- turn-parameter [{:keys [parameter-editor]} state model instance-id {:keys [param step component]} delta fine?]
+(defn- turn-parameter
+  [{:keys [parameter-editor]} state model instance-id {:keys [param step component]} delta fine? component-sample?]
   (let [numeric (when (zero? (or component 0)) (numeric-parameter model instance-id param))]
     (if-let [{:keys [instance schema value]} (or numeric (component-parameter model instance-id param component))]
       (let [[cache bits] (when fine? (edit/patch-step (:shift-patch state) model instance param))
             edit-options {:mode :relative :component (or component 0) :fine? fine? :dmx-bits bits}
             custom (when parameter-editor (parameter-editor model instance param delta edit-options))
+            coordinates (when component-sample?
+                          (history/component-values (get-in model [:control :edit-history])
+                                                    [:instance-param instance-id param] schema value))
+            edit-options (cond-> edit-options
+                           component-sample? (assoc :component-value? true :coordinates coordinates))
+            current-value (if component-sample? (nth coordinates component) value)
             [low high] (:bounds schema)
             next-value (cond
-                         custom (if numeric (bounded-value schema (:value custom)) (:value custom))
+                         custom (cond component-sample? (nth (edit/component-values schema (:value custom)) component)
+                                      numeric (bounded-value schema (:value custom))
+                                      :else (:value custom))
                          (or fine? (not numeric)) (edit/edit (cond-> schema step (assoc :step step)) value delta edit-options)
                          :else (let [increment (or step (if (= :integer (:type schema)) 1 (/ (- high low) 100.0)))]
                                  (bounded-value schema (+ value (* delta increment)))))]
         {:state (cond-> state fine? (assoc :shift-patch cache))
-         :commands (if (= value next-value) [] [{:op :param/set :instance-id instance-id :param param :value next-value}])})
+         :commands (if (= current-value next-value) [] [{:op :param/set :instance-id instance-id :param param :value next-value}])})
       {:state state})))
 
 (defn- encoder [options state {:keys [control-id delta]} model envelope]
@@ -227,13 +237,15 @@
       (= target :host)
       {:state state :commands (vec ((:host-encoder options) control delta fine? model))}
       active (encoder-gesture/edit state active
-               #(turn-parameter options state model (:instance-id active) (assoc binding :param (:param active)) delta fine?))
+               #(turn-parameter options state model (:instance-id active)
+                                (merge binding (select-keys active [:param :component])) delta fine?
+                                (and (= :accepted (:status active)) (some? (::encoder-gesture/component active)))))
       (or (= :temporary mode)
           (and (nil? mode) (:dedicated-modifier-down? state))
           (contains? (:temporary-release-tails state) control-id)
           (encoder-gesture/after-release? state control-id (:time-ms envelope))) {:state state}
       :else (turn-parameter options state model (or (:instance-id component-target) (:selected-instance state))
-                            binding delta fine?))))
+                            binding delta fine? false))))
 
 (defn- expression [options state event model]
   (let [poly? (= :poly-pressure (:type event))
@@ -897,7 +909,7 @@
   MPE exposes normalized Glide/Slide, not calibrated absolute pad coordinates.
   :cue-gestures? true opts into shared tap/hold policy. :hold-ms sets its deadline;
   bind a captured button to :cue-gesture or the configured :gesture-modifier.
-  :operator-gestures? true groups touched scalar encoder edits for a trusted host.
+  :operator-gestures? true groups touched scalar and fixed-component edits for a trusted host.
   Accent is the default temporary modifier. A captured logical button ID can
   override it. Legacy :shift settings select Accent. Shift defaults to fine
   adjustment when its factory address is available and no Shift is mapped.
