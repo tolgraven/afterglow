@@ -1,6 +1,8 @@
 (ns afterglow.control.devices.core-midi-test
   (:require [afterglow.control.codecs.midi-stream :as stream]
             [afterglow.control.devices.core-midi :as core-midi]
+            [afterglow.sync :as sync]
+            [afterglow.sync.session :as session]
             [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]])
   (:import [java.nio.file Files]
@@ -29,6 +31,10 @@
                         "      printf '%s port %s output 13 55736572\\n' \"$req\" \"$second\"\n"
                         "      printf '%s ok\\n' \"$req\" ;;\n"
                         "    open)\n"
+                        "      if [ -e \"${0%/*}/pause-open\" ]; then\n"
+                        "        printf '%s\\n' \"$req\" > \"${0%/*}/open-requested\"\n"
+                        "        while [ ! -e \"${0%/*}/resume-open\" ]; do sleep 0.01; done\n"
+                        "      fi\n"
                         "      if [ \"$a:$b\" = 12:13 ] || [ \"$a:$b\" = 12:0 ] || [ \"$a:$b\" = 0:13 ]; then\n"
                         "        active=$((active+1)); printf '%s ok\\n' \"$req\"\n"
                         "      else printf '%s error endpoint-changed\\n' \"$req\"; fi ;;\n"
@@ -138,3 +144,38 @@
           (finally (close!)))
         (is (= {:state :closed} (status)))
         (is (= :midi/closed-provider (reason list-ports!)))))))
+
+(deftest stopping-during-core-midi-open-retires-the-late-lease
+  (with-helper
+    (fn [executable reordered]
+      (let [directory (.getParentFile reordered)
+            entered (io/file directory "open-requested")
+            resume (io/file directory "resume-open")
+            {:keys [transport stats! close!]} (core-midi/provider executable)
+            other-input (transport {:input-port-id "coremidi:12"})
+            retained ((:open! other-input) identity)
+            manager (sync/create-manager
+                     {:config {:midi {:enabled? true :input-port-id "coremidi:12"}}
+                      :midi-factory (partial core-midi/clock-transport transport)})]
+        (try
+          (spit (io/file directory "pause-open") "pause")
+          (let [{:keys [result]} (sync/start! manager {:events! identity})]
+            (is (loop [attempts 250]
+                  (cond (.isFile entered) true
+                        (zero? attempts) false
+                        :else (do (Thread/sleep 10) (recur (dec attempts))))))
+            (is (false? (:stopped? (sync/stop! manager 0))))
+            (is (:active? (sync/status manager)))
+            (spit resume "resume")
+            (is (= {:status :stopped :terminated? true} (deref result 3500 ::timeout))))
+          (is (= {:native-leases 1 :native-drops 0} (stats!)))
+          (sync/start! manager {:events! identity})
+          (is (session/flush! manager))
+          (is (= {:native-leases 2 :native-drops 0} (stats!)))
+          (is (:stopped? (sync/stop! manager)))
+          (is (= {:native-leases 1 :native-drops 0} (stats!)))
+          (finally
+            (spit resume "resume")
+            (sync/close! manager)
+            ((:close! other-input) retained)
+            (close!)))))))

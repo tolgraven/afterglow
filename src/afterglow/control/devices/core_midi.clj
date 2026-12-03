@@ -169,6 +169,21 @@
       (throw (failure :midi/invalid-message "CoreMIDI requires one complete MIDI message")))
     (.formatHex hex (byte-array (map unchecked-byte bytes)))))
 
+(defn- retire-lease! [{:keys [listeners] :as bridge} lease]
+  (let [[prior] (swap-vals! listeners dissoc lease)]
+    (when (and (contains? prior lease) (running? bridge))
+      (let [interrupted? (Thread/interrupted)]
+        (try
+          ;; The helper handles requests in order, even if the caller stopped
+          ;; waiting for the open reply. Close by that request's lease ID.
+          (request! bridge ["close" lease] nil)
+          (catch Exception error
+            (when-not (= :midi/closed-lease (:reason (ex-data error)))
+              (fail-bridge! bridge :midi/lease-close-failed)
+              (throw error)))
+          (finally
+            (when interrupted? (.interrupt (Thread/currentThread)))))))))
+
 (defn- transport [acquire! {:keys [input-port-id output-port-id input-index output-index
                                   expected-input-name expected-output-name batch-size batch-pause-ms]
                            :or {batch-size 10 batch-pause-ms 5}}]
@@ -192,6 +207,11 @@
                             (vreset! id lease)
                             (swap! (:listeners bridge) assoc lease {:receive! receive! :parser (atom stream/empty-stream)})))
                 {:bridge bridge :lease @id :output? (some? output) :resolved-ports resolved}
+                (catch InterruptedException error
+                  (when-some [lease @id]
+                    (try (retire-lease! bridge lease)
+                         (catch Exception cleanup (.addSuppressed error cleanup))))
+                  (throw error))
                 (catch Exception error (swap! (:listeners bridge) dissoc @id) (throw error)))))
    :send! (fn [{:keys [bridge lease output?]} messages]
             (when-not output? (throw (failure :midi/no-output "No CoreMIDI output is configured")))
@@ -201,10 +221,7 @@
               (request! bridge ["send" lease (wire-message message)] nil)
               (when (and (pos? batch-pause-ms) (zero? (mod (inc index) batch-size)) (< (inc index) (count messages)))
                 (Thread/sleep batch-pause-ms))))
-   :close! (fn [{:keys [bridge lease]}]
-             (let [[prior] (swap-vals! (:listeners bridge) dissoc lease)]
-               (when (and (contains? prior lease) (running? bridge))
-                 (request! bridge ["close" lease] nil))))})
+   :close! (fn [{:keys [bridge lease]}] (retire-lease! bridge lease))})
 
 (defn provider
   "Own a lazily launched macOS MIDI bridge. Explicit port listing or opening
