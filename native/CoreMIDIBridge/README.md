@@ -56,3 +56,15 @@ xcrun clang -std=c17 -O2 -Wall -Wextra -Werror -fblocks -mmacosx-version-min=14.
   native/CoreMIDIBridge/topology_test.c
 "$test_dir/topology-test"
 ```
+
+The packet-loss regression runs the bridge writer with an actual full pipe.
+It drains the queued messages before the last MIDI callback can record its
+failed write. Both cases check the protocol while the input is still open.
+
+```sh
+xcrun clang -std=c17 -O2 -Wall -Wextra -Werror -fblocks -mmacosx-version-min=14.0 \
+  -framework CoreMIDI -framework CoreFoundation -o "$test_dir/loss-test" \
+  native/CoreMIDIBridge/loss_test.c
+"$test_dir/loss-test"
+"$test_dir/loss-test" --burst
+```
