@@ -1,0 +1,1 @@
+{"row":"offset · component 2","before":0.5,"after":0.75,"command":{"identity":["virtual-push-205","main",0],"expected-cursor":1,"expected-history-position":1,"target-id":0,"op":":history/undo"},"savedNodeRemainsAfterUndo":true,"errors":[]}

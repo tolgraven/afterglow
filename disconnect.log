@@ -1,0 +1,1 @@
+{:midi [[146 10 127] [176 57 127] [146 9 127] [178 19 1] [178 20 1]], :before-disconnect [0.375 0.625 0.75], :terminals [{:op :gesture/cancel, :component 0} {:op :gesture/end, :component 1}], :receipts [:accepted :accepted], :after-disconnect [0.25 0.625 0.75], :open {}, :cursor 1}

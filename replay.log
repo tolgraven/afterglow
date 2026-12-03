@@ -1,0 +1,12 @@
+{:time-ms 0, :midi-packets [], :x-y-z [0.25 0.5 0.75], :open-components (), :cursor nil, :receipts [{:op :cue/launch, :trusted-operator? false, :status :accepted}]}
+{:time-ms 90, :midi-packets [], :x-y-z [0.25 0.5 0.75], :open-components (), :cursor nil, :receipts []}
+{:time-ms 100, :midi-packets [[146 10 127]], :x-y-z [0.25 0.5 0.75], :open-components (1), :cursor 0, :receipts [{:op :gesture/begin, :component 1, :trusted-operator? true, :status :accepted}]}
+{:time-ms 110, :midi-packets [[176 57 127]], :x-y-z [0.25 0.5 0.75], :open-components (1), :cursor 0, :receipts []}
+{:time-ms 120, :midi-packets [[146 9 127]], :x-y-z [0.25 0.5 0.75], :open-components (0 1), :cursor 0, :receipts [{:op :gesture/begin, :component 0, :trusted-operator? true, :status :accepted}]}
+{:time-ms 130, :midi-packets [[176 57 0]], :x-y-z [0.25 0.5 0.75], :open-components (0 1), :cursor 0, :receipts []}
+{:time-ms 135, :midi-packets [], :x-y-z [0.25 0.5 0.75], :open-components (0 1), :cursor 0, :receipts [{:op :gesture/cancel, :component 0, :trusted-operator? false, :status :rejected, :code :operator-required}]}
+{:time-ms 140, :midi-packets [[178 19 1]], :x-y-z [0.375 0.5 0.75], :open-components (0 1), :cursor 0, :receipts [{:op :gesture/sample, :component 0, :sequence 1, :trusted-operator? true, :status :accepted}]}
+{:time-ms 150, :midi-packets [[178 20 1]], :x-y-z [0.375 0.625 0.75], :open-components (0 1), :cursor 0, :receipts [{:op :gesture/sample, :component 1, :sequence 1, :trusted-operator? true, :status :accepted}]}
+{:time-ms 160, :midi-packets [[178 20 1] [130 9 0] [130 10 0]], :x-y-z [0.25 0.75 0.75], :open-components (), :cursor 1, :receipts [{:op :gesture/sample, :component 1, :sequence 2, :trusted-operator? true, :status :accepted} {:op :gesture/cancel, :component 0, :trusted-operator? true, :status :accepted} {:op :gesture/end, :component 1, :last-sequence 1, :trusted-operator? true, :status :accepted}]}
+{:time-ms 170, :midi-packets [], :x-y-z [0.25 0.5 0.75], :open-components (), :cursor 0, :receipts [{:op :history/undo, :trusted-operator? true, :status :accepted}]}
+{:test 1, :pass 12, :fail 0, :error 0}
