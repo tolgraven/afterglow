@@ -357,7 +357,7 @@
         overlay (overlay-options display)
         profile (push/profile (merge options overlay
                                       {:expression-mode :mpe :zone {:manager-channel 0 :member-channels [1]}
-                                       :mpe-note-cells {40 [0 0] 41 [1 0]}}))
+                                       :mpe-note-cells {40 [0 0] 41 [1 0]} :note-cues {42 :held}}))
         stale (:stale-input profile)
         model (initial-model)
         envelope {:command-id "crossing-epoch" :show-id (:show-id model) :epoch (:epoch model)}
@@ -370,7 +370,11 @@
     (is (empty? (:commands expression)))
     (is (empty? (get-in released [:controls :pad-overlay-pads])))
     (is (empty? (get-in released [:mpe :decoder :voices])))
-    (is (= [:cue/launch] (mapv :op (:commands ((:input profile) released [0x91 40 127] model envelope)))))))
+    (is (= [:cue/launch] (mapv :op (:commands ((:input profile) released [0x91 40 127] model envelope)))))
+    (let [closing (assoc-in released [:controls :pad-overlay-generation] "closing")
+          unseen ((:input profile) closing [0x91 42 100] model envelope)]
+      (is (empty? (:commands unseen)) "An unmapped pad cannot launch a cue behind the palette")
+      (is (= #{[1 42 2]} (get-in unseen [:state :controls :pad-overlay-pads]))))))
 
 (deftest captured-browse-button-routes-a-single-user-or-mpe-pad-launch
   (doseq [[mode note-a note-b] [[:poly-aftertouch [0x93 12] [0x93 13]] [:mpe [0x91 40] [0x92 41]]]]

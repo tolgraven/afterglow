@@ -460,9 +460,9 @@
         present? (:pad-overlay-presented state)
         owned? (contains? (:pad-overlay-pads state) voice-id)]
     (cond
-      (and (= :note-on type) position (:pad-overlay-generation state))
+      (and (= :note-on type) (:pad-overlay-generation state))
       (let [state (update state :pad-overlay-pads (fnil conj #{}) voice-id)]
-        (if (and present? (some #(= position (:position %)) (get-in state [:pad-overlay-frame :display :cells])))
+        (if (and position present? (some #(= position (:position %)) (get-in state [:pad-overlay-frame :display :cells])))
           (overlay-transition options state {:type :pad :position position :voice-id voice-id} model envelope)
           {:state state}))
 
