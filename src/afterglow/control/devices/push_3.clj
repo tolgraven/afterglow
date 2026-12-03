@@ -679,26 +679,28 @@
                :stop (fn [state _model envelope _disconnected?]
                        (assoc (gesture/stop (:cue-gesture state) envelope) :state (reset-model state))))))))
 
+(defn- mpe-picker-input [options state {:keys [type channel note reason]}]
+  (let [key [channel note]
+        position (get (:mpe-note-cells options) note)]
+    (cond
+      (contains? (:picker-pads state) key)
+      {:state (if (and (= :note-off type) (not= :retrigger reason)) (targets/release-pad state key) state)}
+
+      (and (:target-picker state) (= :note-on type) position)
+      {:state (targets/pad state key position)})))
+
 (defn- mpe-overlay-member [notes options state bytes model envelope]
   (let [{note-state :state :keys [events]} ((:decode-events notes) (:mpe state) bytes)]
-    (reduce (fn [{:keys [state commands]} {:keys [type channel note] :as event}]
-              (let [controls (:controls state)
-                    key [channel note]
-                    position (get (:mpe-note-cells options) note)]
-                (if-let [result (overlay-mpe-input options controls event model envelope)]
+    (reduce (fn [{:keys [state commands]} event]
+              (let [controls (:controls state)]
+                (if-let [result (or (mpe-picker-input options controls event)
+                                    (overlay-mpe-input options controls event model envelope))]
                   {:state (assoc state :controls (:state result)) :commands (into commands (:commands result))}
-                  (cond
-                    (contains? (:picker-pads controls) key)
-                    {:state (cond-> state (= :note-off type) (update :controls targets/release-pad key))
-                     :commands commands}
-                    (and (:target-picker controls) (= :note-on type) position)
-                    {:state (update state :controls targets/pad key position) :commands commands}
-                    :else
-                    (let [note-state (merge (:mpe state) (select-keys controls [:page-id :origin]))
-                          result ((:input-event notes) note-state event model envelope)
-                          routed (targets/launch controls (assoc result :state controls))]
-                      {:state (assoc state :controls (:state routed) :mpe (:state result))
-                       :commands (into commands (:commands routed))})))))
+                  (let [note-state (merge (:mpe state) (select-keys controls [:page-id :origin]))
+                        result ((:input-event notes) note-state event model envelope)
+                        routed (targets/launch controls (assoc result :state controls))]
+                    {:state (assoc state :controls (:state routed) :mpe (:state result))
+                     :commands (into commands (:commands routed))}))))
             {:state (assoc state :mpe note-state) :commands []} events)))
 
 (defn- mpe-control-input [options input state event model envelope]
@@ -770,7 +772,9 @@
                   (update-in [:mpe :diagnostics] #(vec (take-last 32 (into % diagnostics)))))]
     (reduce (fn [{:keys [state commands]} {:keys [type voice-id note axis value reason] :as event}]
               (let [controls (:controls state)
-                    result (or (when (:pad-overlay options) (overlay-mpe-input options controls event model envelope))
+                    result (or (when (:pad-overlay options)
+                                 (or (mpe-picker-input options controls event)
+                                     (overlay-mpe-input options controls event model envelope)))
                                (case type
                              (:note-on :note-off)
                              (gesture-pad options controls

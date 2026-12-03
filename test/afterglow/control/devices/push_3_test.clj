@@ -399,6 +399,34 @@
         (is (empty? (:errors (session/snapshot device))))
         (finally (session/close! device))))))
 
+(deftest repeated-mpe-picker-notes-stay-owned-with-the-palette-enabled
+  (doseq [gestures? [false true]]
+    (let [selector {:group-id :wash}
+          display {:presentation-receipts? true :open! (constantly :capture)
+                   :render! (fn [_ _]) :close! (constantly nil)}
+          choices (overlay-options display)
+          options (-> choices
+                      (assoc :expression-mode :mpe :cue-gestures? gestures?
+                             :zone {:manager-channel 0 :member-channels [1 2]}
+                             :mpe-note-cells {40 [0 0] 41 [1 0]}
+                             :target-search (fn [_ _] [{:label "Wash" :kind :group :selector selector}]))
+                      (assoc-in [:button-bindings :right] :target-picker))
+          {:keys [show log receive device]} (harness options)
+          launches #(filter (comp #{:cue/launch} :op) @log)]
+      (try
+        (session/open! device)
+        (@receive [0xb4 23 127])
+        (@receive [0x92 41 127])
+        (@receive [0x92 41 127])
+        (@receive [0xe2 127 127])
+        (is (empty? (launches)))
+        (is (= "Wash" (get-in (push/control-view (:local (session/snapshot device)) @show) [:target-picker :armed :label])))
+        (@receive [0x82 41 0])
+        (@receive [0x91 40 127])
+        (is (= [:held] (mapv :cue-id (launches))))
+        (is (= selector (get-in (first (launches)) [:launch :selector])))
+        (finally (session/close! device))))))
+
 (deftest captured-buttons-select-pages-without-launching-cues
   (let [config (assoc options :button-bindings {:blackout :display/pages :right [:display/select-page 1]})
         profile (push/profile config)
