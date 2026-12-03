@@ -252,7 +252,13 @@
   [definition targets]
   (if (nil? targets) definition
       (assoc definition :targets (if-let [authored (:targets definition)]
-                                   (filterv (set authored) targets)
+                                   (if (and (vector? targets) (= 1 (count targets)) (vector? authored))
+                                     ;; Per-fixture launches need one membership check, even on a wide definition.
+                                     (let [target (nth targets 0)]
+                                       (if (and target (reduce (fn [_ member] (when (= member target) (reduced true)))
+                                                               false authored))
+                                         [target] []))
+                                     (filterv (set authored) targets))
                                    targets))))
 
 (defn- render-definition
