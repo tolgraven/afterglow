@@ -1,5 +1,5 @@
 (ns afterglow.control.edit-history
-  "Pure parameter gestures and branching scalar edit history."
+  "Pure parameter gestures and branching parameter edit history."
   (:require [afterglow.control.params :as params]))
 
 (def ^:private open-limit 32)
@@ -59,6 +59,20 @@
     (prune (-> history
                (assoc-in [:nodes next-id] node)
                (assoc :cursor next-id :next-id (inc next-id) :position (inc (position history)))))))
+
+(defn- set-vector [history targets {:keys [target expected-value value target-display] :as action}]
+  (let [{:keys [schema generation] current :value} (canonical targets target true)]
+    (cond
+      (not= :vector (:type schema)) (rejected history :target-unavailable target)
+      (get-in history [:open target]) (rejected history :gesture-active target)
+      (not= expected-value current) (rejected history :history-conflict target)
+      (not (and (params/valid-value? schema value) (= (count current) (count value))))
+      (rejected history :invalid-value target)
+      (= current value) (accepted history {})
+      :else (accepted (record-edit history target
+                                   (assoc action :before current :after value :generation generation)
+                                   target-display)
+                      {target value}))))
 
 (defn- gesture-owner [action]
   (mapv action [:actor :control-id :gesture-id]))
@@ -127,7 +141,7 @@
     (loop [remaining steps, values {}]
       (if-let [[id read-key write-key] (first remaining)]
         (let [{:keys [target generation] :as node} (get nodes id)
-              cell (canonical targets target false)
+              cell (canonical targets target true)
               value (get values target (:value cell))]
           (cond
             (nil? cell) (rejected history :target-unavailable target)
@@ -228,11 +242,13 @@
   requires :last-sequence from the final accepted sample, or zero for no samples.
   End commits scalar values and can carry authoritative :target-display data.
   Begin with :temporary? true requires Cancel and creates no history node.
+  :history/set-vector compares :expected-value and records one vector write.
   Undo, redo and select require :expected-cursor and :expected-history-position.
   Redo and select use :node-id."
   [history targets {:keys [op] :as action}]
   (case op
     :gesture/begin (start-gesture history targets action)
     (:gesture/sample :gesture/end :gesture/cancel) (gesture-action history targets action)
+    :history/set-vector (set-vector history targets action)
     (:history/undo :history/redo :history/select) (navigate history targets action)
     (rejected history :unknown-history-operation)))
