@@ -36,6 +36,15 @@
                (every? #(or (nil? %) (and (string? %) (<= (count %) 512))) [expected-input-name expected-output-name]))
           "Invalid MIDI ports or control mode"))
 
+(defn retain-midi-ports
+  "Keep stable IDs from a successfully opened MIDI lease in portable settings."
+  [settings {:keys [input-port-id output-port-id]}]
+  (let [settings (cond-> settings
+                   input-port-id (assoc :input-port-id input-port-id :input-index nil)
+                   output-port-id (assoc :output-port-id output-port-id :output-index nil))]
+    (check-midi! settings)
+    settings))
+
 (defn- check-peer! [{:keys [status? align-bars? peer]}]
   (check! (every? boolean? [status? align-bars?]) "Invalid Pro DJ Link mode")
   (when (some? peer)

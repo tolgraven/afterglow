@@ -12,7 +12,9 @@ a provider with the executable path, list it through `:list-ports!`, and pass a
 transport built by `:transport` to the normal device session. `:input-port-id`
 and `:output-port-id` select exact entries from the inventory. An old index and
 matching name resolves only when the name identifies one port in that direction.
-Either side can be omitted for a one-way session or clock subscription.
+Either side can be omitted for a one-way session or clock subscription. After a
+clock connection opens, the synchronization manager saves the resolved port IDs.
+Restoring that configuration resolves the same port after a display name change.
 
 Keep one provider for the lifetime of the host and close it with `:close!`.
 Inventory acquires no controller lease. A child failure or lost MIDI data

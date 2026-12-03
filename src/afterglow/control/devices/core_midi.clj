@@ -147,7 +147,7 @@
                     :else (throw (failure :midi/reselect-port "Select the saved MIDI endpoint again in CoreMIDI")))]
       (case (count matches)
         0 (throw (failure :midi/endpoint-changed "Selected CoreMIDI endpoint is unavailable"))
-        1 (subs (:port-id (first matches)) (count "coremidi:"))
+        1 (:port-id (first matches))
         (throw (failure :midi/ambiguous-port "Multiple CoreMIDI ports have the saved name. Select one again"))))))
 
 (defn- wire-message [bytes]
@@ -172,13 +172,15 @@
                   rows (list-ports! bridge)
                   input (endpoint rows :input? input-port-id input-index expected-input-name)
                   output (endpoint rows :output? output-port-id output-index expected-output-name)
+                  wire-uid #(if % (subs % (count "coremidi:")) 0)
+                  resolved (cond-> {} input (assoc :input-port-id input) output (assoc :output-port-id output))
                   id (volatile! nil)]
               (try
-                (request! bridge ["open" (or input 0) (or output 0)]
+                (request! bridge ["open" (wire-uid input) (wire-uid output)]
                           (fn [lease]
                             (vreset! id lease)
                             (swap! (:listeners bridge) assoc lease {:receive! receive! :parser (atom stream/empty-stream)})))
-                {:bridge bridge :lease @id :output? (some? output)}
+                {:bridge bridge :lease @id :output? (some? output) :resolved-ports resolved}
                 (catch Exception error (swap! (:listeners bridge) dissoc @id) (throw error)))))
    :send! (fn [{:keys [bridge lease output?]} messages]
             (when-not output? (throw (failure :midi/no-output "No CoreMIDI output is configured")))

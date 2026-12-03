@@ -23,7 +23,8 @@
   "Construct an inert per-show clock. :adapters is a map keyed by additional
   source names. Each adapter supplies :defaults and :transport (called with
   settings, now-ms and run-id). Optional handlers subscribe through :events.
-  MIDI, Beat Link and Ableton Link factories take settings and now-ms."
+  MIDI, Beat Link and Ableton Link factories take settings and now-ms.
+  A MIDI handle may report the :resolved-ports actually acquired."
   ([] (create-manager {}))
   ([options]
    (let [options (merge {:now-ms now-ms :midi-factory midi/transport :beat-link-factory dj/transport
@@ -167,7 +168,11 @@
                         ((:transport adapter) settings now! (:id run))
                         ((get options (keyword (str (name kind) "-factory"))) settings now!))
             handle ((:open! transport) #(queue! manager run %))]
-        (swap! (:resources run) assoc kind {:transport transport :handle handle :closed? (atom false)})))))
+        (swap! (:resources run) assoc kind {:transport transport :handle handle :closed? (atom false)})
+        (when-let [ports (and (= kind :midi) (not-empty (:resolved-ports handle)))]
+          (locking (:lock manager)
+            (when (identical? run (:active @(:state manager)))
+              (swap! (:state manager) update-in [:config :midi] config/retain-midi-ports ports))))))))
 
 (defn- drain-overflow! [manager run now]
   (let [[lost _] (swap-vals! (:overflow-sources run) (constantly #{}))]

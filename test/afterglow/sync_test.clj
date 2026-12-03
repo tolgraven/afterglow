@@ -121,6 +121,30 @@
       (is (false? (:active? (sync/status manager))))
       (finally (.countDown release) (sync/close! manager)))))
 
+(deftest opened-midi-ports-are-retained-without-overwriting-a-concurrent-clock-selection
+  (let [entered (CountDownLatch. 1) release (CountDownLatch. 1)
+        manager (sync/create-manager
+                 {:config midi-config
+                  :midi-factory (fn [_ _]
+                                  {:open! (fn [_]
+                                            (.countDown entered)
+                                            (.await release)
+                                            {:resolved-ports {:input-port-id "coremidi:10"}})
+                                   :close! (constantly nil)})})]
+    (try
+      (sync/start! manager {:events! identity})
+      (is (.await entered 3 TimeUnit/SECONDS))
+      (is (nil? (get-in (sync/export-state manager) [:config :midi :input-port-id])))
+      (sync/select-source! manager :manual)
+      (.countDown release)
+      (is (session/flush! manager))
+      (is (= :manual (get-in (sync/status manager) [:config :selected-source])))
+      (is (:stopped? (sync/stop! manager)))
+      (let [midi (get-in (sync/export-state manager) [:config :midi])]
+        (is (= "coremidi:10" (:input-port-id midi)))
+        (is (nil? (:input-index midi))))
+      (finally (.countDown release) (sync/close! manager)))))
+
 (deftest open-failure-cleans-prior-resources-and-can-be-retried
   (let [closed (atom 0) attempts (atom 0)
         manager (sync/create-manager {:config {:beat-link {:enabled? true} :midi {:enabled? true :input-index 0}}
