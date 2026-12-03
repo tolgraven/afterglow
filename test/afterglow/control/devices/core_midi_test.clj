@@ -96,6 +96,35 @@
             (is (= "rejected\nrejected\nrejected\n" (slurp attempts)))
             (finally (close!))))))))
 
+(deftest provider-reports-the-latest-terminal-startup-failure
+  (with-helper
+    (fn [executable reordered]
+      (let [directory (.getParentFile reordered)
+            reject (io/file directory "reject-all")
+            slow-list (io/file directory "slow-list")
+            {:keys [list-ports! close! status]} (core-midi/provider executable)
+            registration-failed {:state :failed :reason :midi/client-registration-rejected}]
+        (try
+          (is (= {:state :idle} (status)))
+          (spit reject "true")
+          (is (= :midi/client-registration-rejected (reason list-ports!)))
+          (is (= registration-failed (status)))
+          (io/delete-file reject)
+          (is (= ["coremidi:12" "coremidi:13"] (mapv :port-id (list-ports!))))
+          (is (= {:state :running :leases 0} (status)))
+          (spit slow-list "true")
+          (with-redefs-fn {#'core-midi/deadline-ms 200}
+            #(is (= :midi/helper-timeout (reason list-ports!))))
+          (is (= {:state :failed :reason :midi/helper-timeout} (status)))
+          (io/delete-file slow-list)
+          (spit reject "true")
+          (is (= :midi/client-registration-rejected (reason list-ports!)))
+          (is (= registration-failed (status)))
+          (io/delete-file reject)
+          (is (= ["coremidi:12" "coremidi:13"] (mapv :port-id (list-ports!))))
+          (is (= {:state :running :leases 0} (status)))
+          (finally (close!)))))))
+
 (deftest helper-provider-owns-stable-endpoint-leases-and-recovers-on-reacquisition
   (with-helper
     (fn [executable reordered]
