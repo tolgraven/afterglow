@@ -473,3 +473,24 @@
         result (frame/resolve-contributions mixed [base member] {})]
     (is (= 128 (bit-and 0xff (aget ^bytes (get-in result [:universes 0]) 3))) "This frame's weights cover only the lamp")
     (is (near? [0.6 0.45 0.3] (get-in result [:values :rgb :emitted-color])) "The uncovered RGB head is untouched")))
+
+(deftest saturating-add-keeps-absent-emitter-fields-unowned
+  (let [base (block (row :color [0.875 0.25 0.125]) (row :green 0.625))
+        rgb-step {:attribute :color :value (expr :saturating-add (field :field :color) 0.25)}
+        direct-steps (mapv (fn [attribute]
+                             {:attribute attribute :when-present? true
+                              :value (expr :saturating-add (field :field attribute) 0.25)})
+                           [:red :green :blue])
+        overlay (assoc-in (layer 0 1 (into [rgb-step] direct-steps) (block)) [:native-layer :target-ids] [:head])
+        render #(frame/resolve-contributions patch %1 %2)
+        captured #(mapv (fn [b] (bit-and 0xff b)) (take 3 (get-in % [:universes 0])))
+        rich (render [base overlay] {})
+        compact (render [base overlay] {:include-values? false :compact-values? true})
+        next-color (block (row :color [0.0 0.5 0.75]))]
+    (is (= [255 223 96] (captured rich)))
+    (is (= (captured rich) (captured compact)))
+    (is (= [0 223 191] (captured (render [base overlay next-color] {}))))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (render [base (assoc-in overlay [:native-layer :transforms 0 :value :op] :add)] {})))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (layers/validate-transforms! [(assoc rgb-step :when-present? :invalid)])))))

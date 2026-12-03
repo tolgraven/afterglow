@@ -31,7 +31,7 @@
 
 (def ^:private reads #{:previous :incoming :field})
 
-(def ^:private operators #{:add :multiply :divide :rotate-y :rotate-hue :color-grade :color-guard})
+(def ^:private operators #{:add :saturating-add :multiply :divide :rotate-y :rotate-hue :color-grade :color-guard})
 
 (def luminance-weights
   "Linear Rec. 709 luminance of an RGB light colour. `:color-grade`
@@ -133,13 +133,25 @@
   [steps]
   (when-not (and (vector? steps) (<= (count steps) 128))
     (fail! "Expected up to 128 ordered layer transforms" {}))
-  (doseq [{:keys [attribute value]} steps]
+  (doseq [{:keys [attribute value when-present?] :as step} steps]
     (when-not (keyword? attribute) (fail! "Layer transform needs a field" {:attribute attribute}))
+    (when (and (contains? step :when-present?) (not (boolean? when-present?)))
+      (fail! "The layer field guard must be boolean" {:attribute attribute}))
     (validate-expr! value 0))
   steps)
 
+(defn- saturating-sum [high? a b]
+  (let [sum (+ a b)]
+    (if (finite? sum)
+      (if high? (max 0.0 sum) (unit-clamp sum))
+      sum)))
+
 (defn- arithmetic [high? op a b]
-  (let [f (case op :add + :multiply * :divide /)
+  (let [f (case op
+            :add +
+            :saturating-add (partial saturating-sum high?)
+            :multiply *
+            :divide /)
         x (rgb a) y (rgb b)
         result (cond
                  (and (finite? x) (finite? y)) (f x y)
@@ -160,7 +172,7 @@
               (fail! "Native layer field has no value for this target" {:op op :attribute attribute})))
         (let [[a b] (mapv #(evaluate high? % env) args)]
           (case op
-            (:add :multiply :divide) (arithmetic high? op a b)
+            (:add :saturating-add :multiply :divide) (arithmetic high? op a b)
             :rotate-y (do (when-not (and (xyz? a) (finite? b)) (fail! "rotate-y needs a vector and radians" {}))
                           (let [[x y z] a c (Math/cos b) s (Math/sin b)]
                             [(+ (* x c) (* z s)) y (- (* z c) (* x s))]))
@@ -232,6 +244,7 @@
                                (reduce (fn [m a] (update m (:target-id a) (fnil conj []) a))
                                        acc (rows block allowed)))
                              initial blocks)
+              guarded? (some :when-present? transforms)
               apply-row (partial set-assignment high? blend-field validate!)]
           ;; A mixed selection, such as a white-only head under a colour
           ;; filter, skips the heads that lack a field. A field that no target
@@ -255,6 +268,9 @@
                    steps (if supports?
                            (filterv #(or (= :beat-ratio (:attribute %)) (supports? id (:attribute %))) transforms)
                            transforms)
+                   steps (if guarded?
+                           (filterv #(or (not (:when-present? %)) (contains? base (:attribute %))) steps)
+                           steps)
                    post (transform-fields high? id prior incoming base steps validate!)
                    written (into (set (keys incoming)) (map :attribute) steps)
                    ;; A native transform can synthesize a value independent of

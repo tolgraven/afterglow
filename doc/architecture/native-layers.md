@@ -41,6 +41,7 @@ nothing to the next frame. There is no cross-frame scratch state.
 | `{:op :incoming :attribute k}` | This member’s own value accumulated against zero |
 | `{:op :field :attribute k}` | Value after applying this member’s writes and any preceding transforms |
 | `:add`, `:multiply`, `:divide` | Two scalar or componentwise operands, including scalar/vector broadcast |
+| `:saturating-add` | Add scalar or componentwise operands, then limit the result to the emission range. SDR caps each component at full drive. HDR retains nonnegative overrange for tone mapping. |
 | `:rotate-y` | World-space XYZ vector rotated about +Y by the supplied radians |
 | `:rotate-hue` | Color rotated by the supplied number of hue turns |
 | `:color-grade` | Color shaded by `[dim desaturate hue]`: hue turned at constant saturation and value, mixed toward its own Rec. 709 luminance, then scaled by `1 - dim` |
@@ -93,6 +94,11 @@ out-of-unit values and can drive later color, aim and physical attributes. It
 has no DMX address. Typed float batches retain their input precision. Use exact
 numbers in assignments or transform expressions when rational arithmetic is
 needed.
+
+Set `:when-present? true` on a transform to apply it only when the destination
+field exists after the member’s direct assignments blend with preceding layers.
+This preserves missing direct emitter fields so a color assignment can still
+control those channels. Guarded transforms use general layer composition.
 
 By default transforms apply to the fixtures written by the member’s incoming
 blocks. `:targets :previous` additionally includes any head touched by earlier
