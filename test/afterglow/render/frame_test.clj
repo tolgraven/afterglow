@@ -755,6 +755,35 @@
       (is (= (frame/project-compact (:compact reference)) (frame/project-compact (:compact actual))))
       (is (= 0.375 (:focus (first (frame/project-compact (:compact actual)))))))))
 
+(deftest opaque-typed-replacements-on-aimed-heads-own-tuples-and-retain-faults
+  (let [fixture (update moving :channels merge {:red 6 :green 7 :blue 8})
+        patch (frame/compile-patch [fixture])
+        aim (field :vec3 3 [2.0 2.0 3.0 1.0 2.0 4.0])
+        color (field :vec3 3 [0.25 0.0 0.0 1.25 0.2 0.3])
+        block {:kind :batch :source source-a
+               :batch {:target-ids [:moving :moving] :outputs {:aim aim :color color}}}
+        options {:hdr {} :compact-values? true}
+        rich (frame/resolve-contributions patch [block] options)
+        compact-options (assoc options :include-values? false)
+        prepared (frame/prepare-movement-frame patch [block] compact-options)
+        no-hdr (caught-exception #(frame/resolve-contributions patch [block] (dissoc compact-options :hdr)))]
+    (is (= {:moving {:aim [1.0 2.0 4.0]}} (:targets prepared)))
+    (is (= [1.25 0.2 0.3] (get-in (ex-data no-hdr) [:assignment :value])))
+    (is (identical? source-a (:effect-source (ex-data no-hdr))))
+    ;; The first row must still be validated even though the second row replaces it.
+    (aset ^doubles (:values color) 0 Double/NaN)
+    (let [invalid (caught-exception #(frame/resolve-contributions patch [block] compact-options))]
+      (is (identical? source-a (:effect-source (ex-data invalid))))
+      (is (= :color (get-in (ex-data invalid) [:assignment :attribute])))
+      (is (some-> (get-in (ex-data invalid) [:assignment :value 0]) double Double/isNaN)))
+    ;; The prepared result owns the values used when the caller packs it later.
+    (aset ^doubles (:values aim) 3 10.0)
+    (aset ^doubles (:values color) 3 0.1)
+    (let [compact ((:pack prepared) {})]
+      (is (= [1.0 2.0 4.0] (get-in (:targets prepared) [:moving :aim])))
+      (is (= (buffer-values rich) (buffer-values compact)))
+      (is (= (frame/project-compact (:compact rich)) (frame/project-compact (:compact compact)))))))
+
 (deftest explicit-physical-footprints-reserve-sparse-and-cross-universe-gaps
   (let [sparse {:id :sparse :universe 1 :address 1 :channels {:dimmer [1 4]}}
         gap {:id :gap :universe 1 :address 2 :channels {:dimmer 1}}
