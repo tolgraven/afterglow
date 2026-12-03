@@ -32,6 +32,12 @@ and fills its queue, the provider closes that lease and reports
 notifies status readers when its own input retires. The other leases and the
 helper keep running. Explicitly reopen the affected input to resume.
 
+The helper keeps the CoreMIDI run loop active while a separate thread reads
+commands. Removal and offline notifications retire leases bound to the affected
+endpoint, entity, or device. The native helper reports the retired lease ID,
+and the host publishes its loss as `:midi/endpoint-removed`. A source that
+returns under the same stable ID is available for an explicit reopen.
+
 The bridge accepts up to 32 simultaneous leases and complete messages up to
 4,096 bytes. MIDI 1.0 system realtime bytes preserve their order within running
 status or fragmented SysEx. Native callbacks enqueue data without blocking.

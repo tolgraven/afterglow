@@ -21,22 +21,38 @@
 #define MAX_NAME 1024
 #define MAX_COMMAND (2 * MAX_MESSAGE + 128)
 
+struct BoundEndpoint {
+    MIDIEndpointRef endpoint;
+    MIDIEntityRef entity;
+    MIDIDeviceRef device;
+    SInt32 uid;
+};
+
 struct Lease {
     unsigned long id;
-    MIDIEndpointRef source, destination;
+    struct BoundEndpoint source, destination;
     MIDIPortRef input, output;
 };
 
+enum EventKind { MIDI_BYTES, OBJECT_REMOVED, OFFLINE_CHANGED };
+
 struct Event {
     unsigned long lease;
-    size_t count;
+    MIDIObjectRef object;
+    uint16_t count;
+    uint8_t kind;
     Byte data[PACKET_CHUNK];
 };
 
 static MIDIClientRef client;
+static const char *client_failure;
 static struct Lease leases[MAX_LEASES];
+static pthread_mutex_t lease_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int pipefd[2];
 static _Atomic unsigned drops;
+static _Atomic bool topology_pending;
+
+static void retire_missing_endpoints(const struct Event *event, bool sweep);
 
 static void print_hex(const Byte *bytes, size_t count) {
     for (size_t i = 0; i < count; ++i) printf("%02x", bytes[i]);
@@ -68,11 +84,16 @@ static void *write_events(void *unused) {
         flockfile(stdout);
         unsigned dropped = atomic_load_explicit(&drops, memory_order_relaxed);
         if (dropped != announced) { printf("loss %u\n", dropped); announced = dropped; }
-        printf("event %lu ", event.lease);
-        print_hex(event.data, event.count);
-        putchar('\n');
+        if (event.kind == MIDI_BYTES) {
+            printf("event %lu ", event.lease);
+            print_hex(event.data, event.count);
+            putchar('\n');
+        }
         fflush(stdout);
         funlockfile(stdout);
+
+        bool sweep = atomic_exchange(&topology_pending, false);
+        if (event.kind != MIDI_BYTES || sweep) retire_missing_endpoints(&event, sweep);
     }
     return NULL;
 }
@@ -84,9 +105,31 @@ static bool endpoint_uid(MIDIEndpointRef endpoint, SInt32 *uid) {
     return !offline && MIDIObjectGetIntegerProperty(endpoint, kMIDIPropertyUniqueID, uid) == noErr && *uid != 0;
 }
 
-static const char *ensure_client(void) {
-    if (client) return NULL;
-    OSStatus status = MIDIClientCreateWithBlock(CFSTR("Afterglow CoreMIDI Bridge"), &client, NULL);
+static void queue_topology_change(const MIDINotification *notification) {
+    struct Event event = {0};
+    if (notification->messageID == kMIDIMsgObjectRemoved &&
+        notification->messageSize >= sizeof(MIDIObjectAddRemoveNotification)) {
+        event.kind = OBJECT_REMOVED;
+        event.object = ((const MIDIObjectAddRemoveNotification *)notification)->child;
+    } else if (notification->messageID == kMIDIMsgPropertyChanged &&
+               notification->messageSize >= sizeof(MIDIObjectPropertyChangeNotification)) {
+        const MIDIObjectPropertyChangeNotification *change = (const MIDIObjectPropertyChangeNotification *)notification;
+        if (!change->propertyName || !CFEqual(change->propertyName, kMIDIPropertyOffline)) return;
+        event.kind = OFFLINE_CHANGED;
+        event.object = change->object;
+    } else return;
+
+    if (write(pipefd[1], &event, sizeof event) != sizeof event) {
+        // If the pipe is full, the writer can reconcile the current endpoints.
+        // Signal again in case it drained the pipe before the flag was set.
+        atomic_store(&topology_pending, true);
+        (void)write(pipefd[1], &event, sizeof event);
+    }
+}
+
+static const char *create_client(void) {
+    OSStatus status = MIDIClientCreateWithBlock(CFSTR("Afterglow CoreMIDI Bridge"), &client,
+        ^(const MIDINotification *notification) { queue_topology_change(notification); });
     if (status == noErr) return NULL;
     return status == MIG_BAD_ARGUMENTS ? "client-registration-rejected" : "client-failed";
 }
@@ -109,9 +152,8 @@ static void list_endpoints(unsigned long id, bool source, ItemCount count, size_
 }
 
 static void list_ports(unsigned long id) {
-    const char *failure = ensure_client();
-    if (failure) {
-        respond(id, "error", failure);
+    if (client_failure) {
+        respond(id, "error", client_failure);
         return;
     }
     ItemCount sources = MIDIGetNumberOfSources(), destinations = MIDIGetNumberOfDestinations();
@@ -166,18 +208,64 @@ static struct Lease *find_lease(unsigned long id) {
 
 static void retire(struct Lease *lease) {
     if (lease->input) {
-        MIDIPortDisconnectSource(lease->input, lease->source);
+        MIDIPortDisconnectSource(lease->input, lease->source.endpoint);
         MIDIPortDispose(lease->input);
     }
     if (lease->output) MIDIPortDispose(lease->output);
     *lease = (struct Lease){0};
 }
 
+static struct BoundEndpoint bind_endpoint(MIDIEndpointRef endpoint, unsigned long uid) {
+    struct BoundEndpoint bound = {.endpoint = endpoint, .uid = (SInt32)(uint32_t)uid};
+    if (endpoint && MIDIEndpointGetEntity(endpoint, &bound.entity) == noErr && bound.entity)
+        MIDIEntityGetDevice(bound.entity, &bound.device);
+    return bound;
+}
+
+static bool matches_object(const struct BoundEndpoint *bound, MIDIObjectRef object) {
+    return object && (object == bound->endpoint || object == bound->entity || object == bound->device);
+}
+
+static bool object_offline(MIDIObjectRef object) {
+    SInt32 offline;
+    return object && MIDIObjectGetIntegerProperty(object, kMIDIPropertyOffline, &offline) == noErr && offline != 0;
+}
+
+static bool endpoint_missing(const struct BoundEndpoint *bound) {
+    if (!bound->endpoint) return false;
+    MIDIObjectRef endpoint;
+    MIDIObjectType type;
+    OSStatus status = MIDIObjectFindByUniqueID(bound->uid, &endpoint, &type);
+    return status == kMIDIObjectNotFound ||
+           (status == noErr && (endpoint != bound->endpoint || object_offline(endpoint)));
+}
+
+static void retire_missing_endpoints(const struct Event *event, bool sweep) {
+    bool object_lost = event->kind == OBJECT_REMOVED ||
+                       (event->kind == OFFLINE_CHANGED && object_offline(event->object));
+    pthread_mutex_lock(&lease_mutex);
+    for (size_t i = 0; i < MAX_LEASES; ++i) {
+        struct Lease *lease = &leases[i];
+        if (!lease->id) continue;
+        bool affected = object_lost && (matches_object(&lease->source, event->object) ||
+                                        matches_object(&lease->destination, event->object));
+        if (affected || (sweep && (endpoint_missing(&lease->source) || endpoint_missing(&lease->destination)))) {
+            unsigned long id = lease->id;
+            retire(lease);
+            flockfile(stdout);
+            printf("retired %lu\n", id);
+            fflush(stdout);
+            funlockfile(stdout);
+        }
+    }
+    pthread_mutex_unlock(&lease_mutex);
+}
+
 static void queue_packet(unsigned long id, const MIDIPacket *packet) {
     for (size_t offset = 0; offset < packet->length;) {
         size_t remaining = packet->length - offset;
         size_t count = remaining > PACKET_CHUNK ? PACKET_CHUNK : remaining;
-        struct Event event = {.lease = id, .count = count};
+        struct Event event = {.lease = id, .count = (uint16_t)count};
         const Byte *data = (const Byte *)packet + offsetof(MIDIPacket, data);
         memcpy(event.data, data + offset, count);
         if (write(pipefd[1], &event, sizeof event) != sizeof event) {
@@ -195,14 +283,14 @@ static void queue_packet(unsigned long id, const MIDIPacket *packet) {
 static const char *open_lease(unsigned long id, const char *input, const char *output) {
     unsigned long in, out;
     if (!number(input, &in) || !number(output, &out) || !(in || out)) return "invalid-selection";
-    const char *failure = ensure_client();
-    if (failure) return failure;
+    if (client_failure) return client_failure;
     MIDIEndpointRef source = in ? select_endpoint(in, true) : 0;
     MIDIEndpointRef destination = out ? select_endpoint(out, false) : 0;
     if ((in && !source) || (out && !destination)) return "endpoint-changed";
     struct Lease *lease = find_lease(0);
     if (!lease) return "too-many-leases";
-    *lease = (struct Lease){.id = id, .source = source, .destination = destination};
+    *lease = (struct Lease){.id = id, .source = bind_endpoint(source, in),
+                            .destination = bind_endpoint(destination, out)};
     OSStatus status = noErr;
     if (destination) status = MIDIOutputPortCreate(client, CFSTR("Afterglow MIDI output"), &lease->output);
     if (status == noErr && source) {
@@ -228,7 +316,7 @@ static const char *send_message(struct Lease *lease, const char *encoded) {
     MIDIPacketList *list = (MIDIPacketList *)space;
     MIDIPacket *first = MIDIPacketListInit(list);
     if (!MIDIPacketListAdd(list, sizeof space, first, 0, size, bytes)) return "invalid-message";
-    return MIDISend(lease->output, lease->destination, list) == noErr ? NULL : "send-failed";
+    return MIDISend(lease->output, lease->destination.endpoint, list) == noErr ? NULL : "send-failed";
 }
 #pragma clang diagnostic pop
 
@@ -239,9 +327,7 @@ static bool handle(char *line) {
     unsigned long id;
     if (!number(request, &id) || !id || !operation) return false;
     if (!strcmp(operation, "hello")) {
-        // Register during startup so ordinary commands only wait for the requested work.
-        const char *failure = ensure_client();
-        respond(id, failure ? "error" : "ok", failure ? failure : "1");
+        respond(id, client_failure ? "error" : "ok", client_failure ? client_failure : "1");
     }
     else if (!strcmp(operation, "list")) list_ports(id);
     else if (!strcmp(operation, "stats")) {
@@ -270,21 +356,63 @@ static bool handle(char *line) {
     return true;
 }
 
+struct CommandLoop {
+    CFRunLoopRef run_loop;
+    CFRunLoopSourceRef stop;
+    int result;
+};
+
+static void *read_commands(void *context) {
+    struct CommandLoop *commands = context;
+    char line[MAX_COMMAND];
+    while (fgets(line, sizeof line, stdin)) {
+        pthread_mutex_lock(&lease_mutex);
+        bool valid = strchr(line, '\n') && handle(line);
+        pthread_mutex_unlock(&lease_mutex);
+        if (!valid) { commands->result = 4; break; }
+    }
+    CFRunLoopSourceSignal(commands->stop);
+    CFRunLoopWakeUp(commands->run_loop);
+    return NULL;
+}
+
+static void stop_run_loop(void *context) {
+    (void)context;
+    CFRunLoopStop(CFRunLoopGetCurrent());
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
-    if (!atomic_is_lock_free(&drops) || pipe(pipefd) || sizeof(struct Event) > PIPE_BUF ||
+    if (!atomic_is_lock_free(&drops) || !atomic_is_lock_free(&topology_pending) ||
+        pipe(pipefd) || sizeof(struct Event) > PIPE_BUF ||
         fcntl(pipefd[1], F_SETFL, O_NONBLOCK) == -1) return 2;
+    CFRunLoopSourceContext stop_context = {.perform = stop_run_loop};
+    struct CommandLoop commands = {.run_loop = CFRunLoopGetCurrent(),
+                                   .stop = CFRunLoopSourceCreate(NULL, 0, &stop_context)};
+    if (!commands.stop) return 3;
     pthread_t writer;
-    if (pthread_create(&writer, NULL, write_events, NULL)) return 3;
-    char line[MAX_COMMAND];
-    int result = 0;
-    while (fgets(line, sizeof line, stdin)) {
-        if (!strchr(line, '\n') || !handle(line)) { result = 4; break; }
+    if (pthread_create(&writer, NULL, write_events, NULL)) {
+        CFRelease(commands.stop);
+        return 3;
     }
+    // Keep the CoreMIDI client's run loop live while stdin waits for commands.
+    CFRunLoopAddSource(commands.run_loop, commands.stop, kCFRunLoopDefaultMode);
+    client_failure = create_client();
+    pthread_t reader;
+    if (pthread_create(&reader, NULL, read_commands, &commands)) {
+        commands.result = 3;
+    } else {
+        CFRunLoopRun();
+        pthread_join(reader, NULL);
+    }
+    CFRunLoopRemoveSource(commands.run_loop, commands.stop, kCFRunLoopDefaultMode);
+    CFRelease(commands.stop);
+    pthread_mutex_lock(&lease_mutex);
     for (size_t i = 0; i < MAX_LEASES; ++i) retire(&leases[i]);
+    pthread_mutex_unlock(&lease_mutex);
     if (client) MIDIClientDispose(client);
     close(pipefd[1]);
     pthread_join(writer, NULL);
     close(pipefd[0]);
-    return result;
+    return commands.result;
 }
