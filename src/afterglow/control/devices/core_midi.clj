@@ -20,29 +20,59 @@
 (defn- running? [{:keys [ended ^Process process]}]
   (and (nil? @ended) (.isAlive process)))
 
-(defn- fail-bridge! [{:keys [ended pending listeners ^ThreadPoolExecutor dispatch ^Process process]} reason]
+(defn- input-listener [receive!]
+  {:receive! receive!
+   :parser (atom stream/empty-stream)
+   :ended (atom nil)
+   :dispatch (ThreadPoolExecutor. 1 1 0 TimeUnit/MILLISECONDS (ArrayBlockingQueue. 256)
+                                  (reify ThreadFactory
+                                    (newThread [_ operation]
+                                      (doto (Thread. operation "afterglow-coremidi-input")
+                                        (.setDaemon true)))))})
+
+(defn- disarm! [{:keys [listeners]} lease {:keys [ended ^ThreadPoolExecutor dispatch]} reason]
   (when (compare-and-set! ended nil reason)
+    (swap! listeners dissoc lease)
+    (if (= reason :midi/closed-lease)
+      ;; An ordinary close can be called from the callback itself.
+      (do (.shutdown dispatch) (.clear (.getQueue dispatch)))
+      (.shutdownNow dispatch))
+    true))
+
+(defn- fail-bridge! [{:keys [ended pending listeners ^Process process] :as bridge} reason]
+  (when (compare-and-set! ended nil reason)
+    ;; A caller that wakes from the terminal reply can immediately retry.
+    (doseq [[lease input] @listeners] (disarm! bridge lease input reason))
     (when-let [{:keys [done]} @pending] (deliver done {:error reason}))
-    (reset! listeners {})
-    (.shutdownNow dispatch)
     (when (.isAlive process) (.destroyForcibly process))))
 
-(defn- input-event! [{:keys [listeners ^ThreadPoolExecutor dispatch] :as bridge} lease encoded]
-  (when-let [{:keys [receive! parser] :as listener} (get @listeners lease)]
+(declare close-native-lease!)
+
+(defn- retire-overloaded! [bridge lease input]
+  (when (disarm! bridge lease input :midi/input-overloaded)
+    ;; The reader must keep handling replies while the native Close is pending.
+    (.start (doto (Thread. (fn []
+                             (try (close-native-lease! bridge lease)
+                                  (catch Exception _))) ; Close failure already retires the bridge.
+                           "afterglow-coremidi-retire")
+              (.setDaemon true)))))
+
+(defn- input-event! [{:keys [listeners] :as bridge} lease encoded]
+  (when-let [{:keys [receive! parser ended ^ThreadPoolExecutor dispatch] :as input} (get @listeners lease)]
     (when-not (and encoded (<= 2 (count encoded) 512) (even? (count encoded)))
       (throw (failure :midi/helper-protocol "Invalid CoreMIDI event length")))
     (let [packet (mapv #(bit-and 255 %) (.parseHex hex ^String encoded))]
       (try
         (.execute dispatch
                   (fn []
-                    (when (identical? listener (get @listeners lease))
+                    (when (nil? @ended)
                       (try
                         (let [[next messages] (stream/feed @parser packet)]
                           (reset! parser next)
-                          (doseq [message messages :while (identical? listener (get @listeners lease))]
+                          (doseq [message messages :while (nil? @ended)]
                             (try (receive! message) (catch Exception _))))
                         (catch Exception _ (fail-bridge! bridge :midi/stream-lost))))))
-        (catch RejectedExecutionException _ (fail-bridge! bridge :midi/stream-lost))))))
+        (catch RejectedExecutionException _ (retire-overloaded! bridge lease input))))))
 
 (defn- read-line! [{:keys [pending] :as bridge} line]
   (when (> (count line) 4096) (throw (failure :midi/helper-protocol "Oversized CoreMIDI response")))
@@ -77,12 +107,13 @@
 (defn- request! [{:keys [^Writer writer gate pending counter ended] :as bridge} fields register!]
   ;; One command is in flight. Replies and MIDI callbacks are consumed on separate threads.
   (locking gate
-    (when-not (running? bridge)
-      (throw (failure (or @ended :midi/helper-exited) "The CoreMIDI bridge has stopped")))
     (let [id (swap! counter inc)
           done (promise)]
+      ;; An EOF after the liveness read must be able to resolve this command.
       (reset! pending {:id id :rows (atom []) :done done})
       (try
+        (when-not (running? bridge)
+          (throw (failure (or @ended :midi/helper-exited) "The CoreMIDI bridge has stopped")))
         (when register! (register! id))
         (try (.write writer (str (str/join " " (cons id fields)) "\n"))
              (.flush writer)
@@ -106,13 +137,9 @@
               .start)
           (catch IOException _
             (throw (failure :midi/helper-unavailable "Cannot start the configured CoreMIDI bridge"))))
-        dispatch (ThreadPoolExecutor. 1 1 0 TimeUnit/MILLISECONDS (ArrayBlockingQueue. 256)
-                                      (reify ThreadFactory
-                                        (newThread [_ operation]
-                                          (doto (Thread. operation "afterglow-coremidi-input") (.setDaemon true)))))
         state {:process process :writer (io/writer (.getOutputStream process) :encoding "UTF-8")
                :gate (Object.) :pending (atom nil) :counter (atom 0) :ended (atom nil)
-               :listeners (atom {}) :dispatch dispatch}
+               :listeners (atom {})}
         reader (doto (Thread. (fn []
                                 (try
                                   (with-open [lines (io/reader (.getInputStream process) :encoding "UTF-8")]
@@ -171,20 +198,32 @@
       (throw (failure :midi/invalid-message "CoreMIDI requires one complete MIDI message")))
     (.formatHex hex (byte-array (map unchecked-byte bytes)))))
 
-(defn- retire-lease! [{:keys [listeners] :as bridge} lease]
-  (let [[prior] (swap-vals! listeners dissoc lease)]
-    (when (and (contains? prior lease) (running? bridge))
-      (let [interrupted? (Thread/interrupted)]
-        (try
-          ;; The helper handles requests in order, even if the caller stopped
-          ;; waiting for the open reply. Close by that request's lease ID.
-          (request! bridge ["close" lease] nil)
-          (catch Exception error
-            (when-not (= :midi/closed-lease (:reason (ex-data error)))
-              (fail-bridge! bridge :midi/lease-close-failed)
-              (throw error)))
-          (finally
-            (when interrupted? (.interrupt (Thread/currentThread)))))))))
+(defn- close-native-lease! [bridge lease]
+  (when (running? bridge)
+    (let [interrupted? (Thread/interrupted)]
+      (try
+        ;; The helper handles requests in order, even if the caller stopped
+        ;; waiting for the open reply. Close by that request's lease ID.
+        (request! bridge ["close" lease] nil)
+        (catch Exception error
+          (when-not (= :midi/closed-lease (:reason (ex-data error)))
+            (fail-bridge! bridge :midi/lease-close-failed)
+            (throw error)))
+        (finally
+          (when interrupted? (.interrupt (Thread/currentThread))))))))
+
+(defn- retire-lease! [bridge lease input]
+  (when (and (disarm! bridge lease input :midi/closed-lease) (some? lease))
+    (close-native-lease! bridge lease)))
+
+(defn- observe-connection! [{:keys [listener]} invalidate!]
+  (let [ended (:ended listener)
+        key (Object.)]
+    (add-watch ended key
+               (fn [_ _ before after]
+                 (when (not= before after)
+                   (try (invalidate!) (catch Exception _)))))
+    #(remove-watch ended key)))
 
 (defn- transport [acquire! {:keys [input-port-id output-port-id input-index output-index
                                   expected-input-name expected-output-name batch-size batch-pause-ms]
@@ -202,25 +241,28 @@
                   output (endpoint rows :output? output-port-id output-index expected-output-name)
                   wire-uid #(if % (subs % (count "coremidi:")) 0)
                   resolved (cond-> {} input (assoc :input-port-id input) output (assoc :output-port-id output))
+                  listener (input-listener receive!)
                   id (volatile! nil)]
               (try
                 (request! bridge ["open" (wire-uid input) (wire-uid output)]
                           (fn [lease]
                             (vreset! id lease)
-                            (swap! (:listeners bridge) assoc lease {:receive! receive! :parser (atom stream/empty-stream)})))
-                {:bridge bridge :lease @id :output? (some? output) :resolved-ports resolved}
+                            (swap! (:listeners bridge) assoc lease listener)
+                            (when-let [reason @(:ended bridge)]
+                              (disarm! bridge lease listener reason))))
+                {:bridge bridge :lease @id :listener listener :output? (some? output) :resolved-ports resolved}
                 (catch InterruptedException error
-                  (when-some [lease @id]
-                    (try (retire-lease! bridge lease)
-                         (catch Exception cleanup (.addSuppressed error cleanup))))
+                  (try (retire-lease! bridge @id listener)
+                       (catch Exception cleanup (.addSuppressed error cleanup)))
                   (throw error))
-                (catch Exception error (swap! (:listeners bridge) dissoc @id) (throw error)))))
-   :connection-status (fn [{:keys [bridge lease]}]
-                        (let [active? (contains? @(:listeners bridge) lease)
-                              reason @(:ended bridge)]
-                          (if (and active? (nil? reason))
-                            {:state :connected}
-                            {:state :disconnected :reason (or reason :midi/closed-lease)})))
+                (catch Exception error
+                  (disarm! bridge @id listener :midi/closed-lease)
+                  (throw error)))))
+   :connection-status (fn [{:keys [bridge listener]}]
+                        (if-let [reason (or @(:ended listener) @(:ended bridge))]
+                          {:state :disconnected :reason reason}
+                          {:state :connected}))
+   :observe-connection! observe-connection!
    :send! (fn [{:keys [bridge lease output?]} messages]
             (when-not output? (throw (failure :midi/no-output "No CoreMIDI output is configured")))
             (when-not (contains? @(:listeners bridge) lease)
@@ -229,7 +271,7 @@
               (request! bridge ["send" lease (wire-message message)] nil)
               (when (and (pos? batch-pause-ms) (zero? (mod (inc index) batch-size)) (< (inc index) (count messages)))
                 (Thread/sleep (long batch-pause-ms)))))
-   :close! (fn [{:keys [bridge lease]}] (retire-lease! bridge lease))})
+   :close! (fn [{:keys [bridge lease listener]}] (retire-lease! bridge lease listener))})
 
 (defn provider
   "Own a lazily launched macOS MIDI bridge. Explicit port listing or opening
