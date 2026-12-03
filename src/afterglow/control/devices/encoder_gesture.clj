@@ -28,13 +28,14 @@
     (update :temporary-release-tails update-vals #(- % (:temporary-release-time-ms state)))))
 
 (defn- gesture-command [gesture op]
-  (assoc (select-keys gesture [:show-id :epoch :control-id :gesture-id :instance-id :param]) :op op))
+  (assoc (select-keys gesture [:show-id :epoch :control-id :gesture-id :instance-id :param :edit-target]) :op op))
 
-(defn- end-encoder-gesture [{:keys [status last-sequence pending-end temporary?] :as gesture}]
+(defn- end-encoder-gesture [{:keys [status last-sequence pending-end temporary? final-sample] :as gesture}]
   (when (and (#{:pending :accepted} status) (nil? pending-end))
     (if temporary?
       (gesture-command gesture :gesture/cancel)
-      (assoc (gesture-command gesture :gesture/end) :last-sequence last-sequence))))
+      (cond-> (assoc (gesture-command gesture :gesture/end) :last-sequence last-sequence)
+        final-sample (assoc :final-sample final-sample)))))
 
 (defn- begin-encoder-gesture [state {:keys [control-id temporary?] :as gesture}]
   {:state (-> state (assoc-in [:encoder-gestures control-id] gesture)
@@ -185,8 +186,9 @@
               result))
           result (sort-by :control-id (vals (:encoder-gestures state)))))
 
-(defn- detached-gesture-open? [model {:keys [instance-id param] :as detached}]
-  (let [owner (get-in model [:control :edit-history :open [:instance-param instance-id param]])
+(defn- detached-gesture-open? [model {:keys [instance-id param edit-target] :as detached}]
+  (let [target (or edit-target [:instance-param instance-id param])
+        owner (get-in model [:control :edit-history :open target])
         identity-fields [:control-id :gesture-id]]
     (= (select-keys detached identity-fields) (select-keys owner identity-fields))))
 
