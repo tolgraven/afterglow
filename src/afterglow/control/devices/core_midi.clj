@@ -13,7 +13,7 @@
 
 (def ^:private startup-deadline-ms 4000)
 
-(def ^:private hex (HexFormat/of))
+(def ^:private ^HexFormat hex (HexFormat/of))
 
 (defn- failure [reason message] (ex-info message {:reason reason}))
 
@@ -202,7 +202,7 @@
             (doseq [[index message] (map-indexed vector messages)]
               (request! bridge ["send" lease (wire-message message)] nil)
               (when (and (pos? batch-pause-ms) (zero? (mod (inc index) batch-size)) (< (inc index) (count messages)))
-                (Thread/sleep batch-pause-ms))))
+                (Thread/sleep (long batch-pause-ms)))))
    :close! (fn [{:keys [bridge lease]}]
              (let [[prior] (swap-vals! (:listeners bridge) dissoc lease)]
                (when (and (contains? prior lease) (running? bridge))
