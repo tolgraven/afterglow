@@ -316,6 +316,42 @@
                (mapv (juxt :cue-id :epoch) (filter #(= :cue/launch (:op %)) @log)))))
       (finally (session/close! device)))))
 
+(deftest unchanged-choices-keep-their-receipt-until-the-pad-meaning-changes
+  (let [surface (atom nil)
+        display {:presentation-receipts? true :open! (constantly :capture) :close! (fn [_])
+                 :render! (fn [_ view] (reset! surface view))}
+        overlay {:open-encoder (fn [_ _ _ _] {:count 0})
+                 :project (fn [{:keys [count]} _ _]
+                            {:stable-pad-choices? true
+                             :view {:palette (if (< count 2) :first :second)}
+                             :display {:layout :palette :count count :cells [{:position [1 0]}]}})
+                 :input (fn [selection _ _ {:keys [presented]}]
+                          (when presented {:state (update selection :count inc)}))}
+        {:keys [receive device]} (harness (assoc (overlay-options display) :pad-overlay overlay))
+        press! #(@receive [0x93 13 100])
+        lift! #(@receive [0x83 13 0])
+        count-shown #(get-in @surface [:pad-overlay :count])]
+    (try
+      (session/open! device)
+      (@receive [0x93 12 100])
+      (@receive [0x92 9 127])
+      (let [first-palette @surface]
+        (presentation/presented! first-palette)
+        (press!)
+        (is (= 1 (count-shown)))
+        (lift!)
+        (press!)
+        (is (= 2 (count-shown)))
+        (lift!)
+        (presentation/presented! first-palette)
+        (press!)
+        (is (= 2 (count-shown)))
+        (lift!)
+        (presentation/presented! @surface)
+        (press!)
+        (is (= 3 (count-shown))))
+      (finally (session/close! device)))))
+
 (deftest captured-browse-button-routes-a-single-user-or-mpe-pad-launch
   (doseq [[mode note-a note-b] [[:poly-aftertouch [0x93 12] [0x93 13]] [:mpe [0x91 40] [0x92 41]]]]
     (let [selector {:group-id :wash}

@@ -580,11 +580,12 @@
 
 (defn- live-parameter-cell [instance param temporary?]
   (let [schema (get-in instance [:definition :params param])
-        value (get-in instance [:params param])]
+        value (get-in instance [:params param])
+        type (:type schema)]
     (when (and (= :running (:phase instance))
-               (or temporary? (#{:number :integer :vector} (:type schema)))
+               (or temporary? (#{:number :integer} type) (edit-history/compound-types type))
                (params/valid-value? schema value))
-      {:type (:type schema) :value value})))
+      {:type type :value value})))
 
 (defn- host-cell
   "A host target's live cell: {:value :schema} from its :cell hook, held to
@@ -602,7 +603,8 @@
     (let [instance (get-in model [:instances id])]
       (when-let [cell (live-parameter-cell instance param temporary?)]
         (cond-> (assoc cell :generation (get-in history [:generations target] 0))
-          (or temporary? (= :vector (:type cell))) (assoc :schema (get-in instance [:definition :params param])))))
+          (or temporary? (edit-history/compound-types (:type cell)))
+          (assoc :schema (get-in instance [:definition :params param])))))
     (when-let [cell (host-cell model hooks target temporary?)]
       (cond-> (assoc cell :generation (get-in history [:generations target] 0))
         (not temporary?) (dissoc :schema)))))

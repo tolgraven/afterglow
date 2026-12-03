@@ -17,6 +17,10 @@
   [history]
   (:position history 0))
 
+(def compound-types
+  "Parameter types supported by a one-shot :history/set-vector edit."
+  #{:vector :color :gradient})
+
 (defn- accepted [history writes]
   {:status :accepted :history history :writes writes})
 
@@ -61,12 +65,14 @@
                (assoc :cursor next-id :next-id (inc next-id) :position (inc (position history)))))))
 
 (defn- set-vector [history targets {:keys [target expected-value value target-display] :as action}]
-  (let [{:keys [schema generation] current :value} (canonical targets target true)]
+  (let [{:keys [schema generation] current :value} (canonical targets target true)
+        type (:type schema)]
     (cond
-      (not= :vector (:type schema)) (rejected history :target-unavailable target)
+      (not (compound-types type)) (rejected history :target-unavailable target)
       (get-in history [:open target]) (rejected history :gesture-active target)
       (not= expected-value current) (rejected history :history-conflict target)
-      (not (and (params/valid-value? schema value) (= (count current) (count value))))
+      (not (and (params/valid-value? schema value)
+                (or (= :gradient type) (= (count current) (count value)))))
       (rejected history :invalid-value target)
       (= current value) (accepted history {})
       :else (accepted (record-edit history target
@@ -242,7 +248,8 @@
   requires :last-sequence from the final accepted sample, or zero for no samples.
   End commits scalar values and can carry authoritative :target-display data.
   Begin with :temporary? true requires Cancel and creates no history node.
-  :history/set-vector compares :expected-value and records one vector write.
+  :history/set-vector compares :expected-value and records one typed vector,
+  color or gradient write.
   Undo, redo and select require :expected-cursor and :expected-history-position.
   Redo and select use :node-id."
   [history targets {:keys [op] :as action}]
