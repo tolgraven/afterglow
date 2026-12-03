@@ -404,7 +404,11 @@
         side-r (+ lens (* side-z k))
         front-r (min r lens)
         side-gap (if in? 0.0 (Math/hypot (- side-z z) (- side-r r)))
-        front-gap (if in? 0.0 (Math/hypot z (- front-r r)))
+        ;; The clamped side and the face can both land on the lens rim.
+        ;; Their distance components then have identical magnitudes.
+        front-gap (if (or in? (and (zero? side-z) (== front-r side-r)))
+                    side-gap
+                    (Math/hypot z (- front-r r)))
         face? (< front-gap side-gap)
         gap (if face? front-gap side-gap)]
     (when (<= gap (Math/nextUp (double support)))
