@@ -1,0 +1,12 @@
+------------------------------------------------------------------------------
+
+   WARNING: shadow-cljs not installed in project.
+   See https://shadow-cljs.github.io/docs/UsersGuide.html#project-install
+
+------------------------------------------------------------------------------
+shadow-cljs - config: /tmp/push177-capture-build/shadow-cljs.edn
+shadow-cljs - running: lein with-profile +cljs run -m shadow.cljs.devtools.cli --npm release push-capture
+Picked up JAVA_TOOL_OPTIONS: -XX:ActiveProcessorCount=2 -XX:TieredStopAtLevel=1 -Xmx1100m
+Picked up JAVA_TOOL_OPTIONS: -XX:ActiveProcessorCount=2 -XX:TieredStopAtLevel=1 -Xmx1100m
+[:push-capture] Compiling ...
+[:push-capture] Build completed. (154 files, 72 compiled, 0 warnings, 36.75s)
