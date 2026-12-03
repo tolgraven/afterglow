@@ -463,7 +463,8 @@
   (let [now (atom 0)
         settings {:layout (-> layout
                              (assoc-in [:encoders :count] {:channel 2 :controller 21})
-                             (assoc-in [:encoder-touches :count] {:channel 2 :note 10}))
+                             (assoc-in [:encoder-touches :count] {:channel 2 :note 10})
+                             (assoc :encoder-slots {:count 2 :level 7}))
                   :encoder-bindings (assoc (:encoder-bindings options) :count {:param :count})
                   :operator-gestures? true
                   :authority {:operator-id :push-3-test} :now-ms! #(deref now)}
@@ -893,6 +894,7 @@
       (@receive [0x93 12 100])
       (let [id (:instance-id (view))
             entry (fn [param] {:instance-id id :param param :component 0})]
+        (is (= [:count :level] (mapv :param (:parameters (view)))))
         (is (= [] (:touched-parameters (view))))
         (@receive [0x92 9 127])
         (@receive [0x92 10 127])
@@ -981,6 +983,64 @@
       (is (= :p0 (get-in (last @views) [:touched-parameter :param])))
       (@receive [0x82 30 0])
       (is (= (subvec params 1 9) (mapv :param (:touched-parameters (last @views)))))
+      (finally (session/close! device)))))
+
+(deftest fixed-slots-project-the-bound-bank-and-edit-independent-compound-components
+  (let [extras (mapv #(keyword (str "extra-" %)) (range 7))
+        scalar {:type :number :default 0.5 :bounds [0 1]}
+        show (-> (initial-model)
+                 (update-in [:registry :effects :wash :params] into (zipmap extras (repeat scalar)))
+                 (assoc-in [:registry :effects :wash :params :position] {:type :vector :size 3 :default [0.25 0.5 0.75] :bounds [0 1]})
+                 (assoc-in [:registry :effects :wash :param-order] (into [:count] (concat extras [:level :position]))))
+        controls [[:axis-left 1 {:param :position :component 2 :step 0.125}]
+                  [:axis-mid 4 {:param :position :component 1 :step 0.125}]
+                  [:axis-right 7 {:param :position :component 2 :step 0.125}]
+                  [:level 6 {:param :level :step 0.125}]
+                  [:count nil {:param :count}]
+                  [:invalid-axis 0 {:param :position :component 9}]]
+        config {:layout (reduce (fn [layout [i [id slot]]]
+                                  (cond-> (-> layout
+                                              (assoc-in [:encoders id] {:channel 2 :controller (+ 30 i)})
+                                              (assoc-in [:encoder-touches id] {:channel 2 :note (+ 30 i)}))
+                                    (some? slot) (assoc-in [:encoder-slots id] slot)))
+                                (assoc layout :encoders {} :encoder-touches {})
+                                (map-indexed vector controls))
+                :encoder-bindings (into {} (map (fn [[id _ binding]] [id binding])) controls)}
+        {:keys [receive views device] model :show} (touch-display-harness config show)
+        view #(peek @views)
+        midi! (fn [status i value] (@receive [status (+ 30 i) value]))
+        values #(mapv (comp :value (partial get (:parameters (view)))) [1 4 6 7])]
+    (try
+      (@receive [0x93 12 100])
+      (let [id (:instance-id (view))
+            touch (fn [slot param component] {:instance-id id :param param :component component :encoder slot})]
+        (is (= [nil :position nil nil :position nil :level :position] (mapv :param (:parameters (view)))))
+        (is (= [nil 2 nil nil 1 nil 0 2] (mapv :component (:parameters (view)))))
+        (is (= {:index 0 :count 1 :offset 0 :total 4} (:parameter-bank (view))))
+        (doseq [i [3 2 1 0]] (midi! 0x92 i 127))
+        (is (= [(touch 1 :position 2) (touch 4 :position 1) (touch 7 :position 2) (touch 6 :level 0)]
+               (:touched-parameters (view))))
+        (doseq [[i delta] [[0 1] [1 1] [2 127] [3 1]]] (midi! 0xb2 i delta))
+        (is (= [[0.25 0.625 0.75] [0.25 0.625 0.75] 0.625 [0.25 0.625 0.75]] (values)))
+        (midi! 0x82 0 0)
+        (is (= [(touch 4 :position 1) (touch 7 :position 2) (touch 6 :level 0)] (:touched-parameters (view))))
+        (is (= (touch 4 :position 1) (:touched-parameter (view))))
+        (doseq [i [4 5]] (midi! 0x92 i 127) (midi! 0xb2 i 1))
+        (is (= 6 (get-in @model [:instances id :params :count])))
+        (is (= [0.25 0.625 0.75] (get-in @model [:instances id :params :position])))
+        (is (= [(touch 4 :position 1) (touch 7 :position 2) (touch 6 :level 0)] (:touched-parameters (view))))
+        (@receive [0x93 13 100])
+        (let [other (:instance-id (view))]
+          (is (not= id other))
+          (is (= [(touch 4 :position 1) (touch 7 :position 2) (assoc (touch 6 :level 0) :instance-id other)]
+                 (:touched-parameters (view))))
+          (midi! 0xb2 1 1)
+          (is (= [0.25 0.75 0.75] (get-in @model [:instances id :params :position])))
+          (is (= [0.25 0.5 0.75] (get-in @model [:instances other :params :position]))))
+        (doseq [i [1 2 3 4 5]] (midi! 0x82 i 0))
+        (is (= [] (:touched-parameters (view))))
+        (is (nil? (:touched-parameter (view)))))
+      (is (empty? (:errors (session/snapshot device))))
       (finally (session/close! device)))))
 
 (deftest host-encoder-bindings-route-turns-to-the-host-and-report-the-touch

@@ -24,11 +24,10 @@
         cue (pages/cue-id-at model (:page-id state) [(+ left x) bottom])]
     (get-in model [:registry :cues cue])))
 
-(defn- parameter-row [state instance effect k]
-  (let [schema (get-in effect [:params k])
-        component (get-in state [:components [(:id instance) k]] 0)]
-    {:id k :param k :name (or (:name schema) (name k))
-      :value (get-in instance [:params k]) :schema schema :component component
+(defn- parameter-row [instance effect param component]
+  (let [schema (get-in effect [:params param])]
+    {:id param :param param :name (or (:name schema) (name param))
+      :value (get-in instance [:params param]) :schema schema :component component
       :component-label (nth (parameter-edit/components schema) component)
       :preview-samples (:preview-samples schema)}))
 
@@ -46,10 +45,13 @@
 (defn view
   "Build the common Push screen from selected control state and the shared cue index.
   `:touched-parameter` keeps the single legacy touch; `:touched-parameters` reports
-  every simultaneous parameter touch, capped and in the profile's stable order."
-  [state model {:keys [active by-cue]} {:keys [status touched-parameter touched-control] :as options}]
+  every simultaneous parameter touch, capped and in the profile's stable order.
+  `:parameter-slots` optionally supplies the actual encoder order with nil gaps."
+  [state model {:keys [active by-cue]} {:keys [status touched-parameter touched-control parameter-slots] :as options}]
   (let [instance (get-in model [:instances (:selected-instance state)])
-        bank (parameter-bank state instance)
+        bank (if parameter-slots
+               {:index 0 :count 1 :offset 0 :total (count (keep identity parameter-slots))}
+               (parameter-bank state instance))
         active-index (or (first (keep-indexed #(when (= (:id instance) (:id %2)) %1) active)) 0)
         active-offset (* 8 (quot active-index 8))
         cue (get-in model [:registry :cues (:selected-cue state)])
@@ -85,6 +87,13 @@
       :cue (when cue (select-keys cue-view [:id :name :color :active? :releasing?]))
       :effect (when effect (select-keys effect [:id :name :categories :modifiers :envelope]))
       :swatch (:color cue-view)
-      :parameters (mapv #(parameter-row state instance effect %) (:ids bank))
+      :parameters (if parameter-slots
+                    (mapv (fn [slot]
+                            (when-let [{:keys [param component]} slot]
+                              (parameter-row instance effect param component)))
+                          parameter-slots)
+                    (mapv (fn [param]
+                            (parameter-row instance effect param (get-in state [:components [(:id instance) param]] 0)))
+                          (:ids bank)))
       :cells (mapv #(when % (views/cue-view model (:id %) by-cue)) visible)
       :labels (mapv #(some-> % :id str) visible)})))

@@ -77,6 +77,7 @@
 
 (defn- reset-interactions [state]
   (assoc (dissoc (targets/clear-selection state) :encoder-gestures :encoder-releases :encoder-touch-modes
+                 :encoder-component-targets
                  :temporary-release-tails :temporary-release-time-ms :pad-overlay :pad-overlay-pads
                  :pad-overlay-generation :pad-overlay-frame :pad-overlay-projection :pad-overlay-presented
                  :pad-overlay-encoder)
@@ -139,6 +140,16 @@
                (params/finite-number? value))
       {:instance instance :schema schema :value value})))
 
+(defn- component-parameter [model instance-id param component]
+  (let [instance (get-in model [:instances instance-id])
+        schema (get-in instance [:definition :params param])
+        value (get-in instance [:params param])]
+    (when (and (some? component) (= :running (:phase instance))
+               (#{:color :range :vector} (:type schema))
+               (get (edit/components schema) component)
+               (params/valid-value? schema value))
+      {:instance instance :schema schema :value value})))
+
 (defn- bounded-value [schema value]
   (let [value (bindings/clamp value (:bounds schema))]
     (if (= :integer (:type schema)) (long (Math/round (double value))) value)))
@@ -156,6 +167,8 @@
   (let [mode (get-in state [:encoder-touch-modes control-id])
         touched? (contains? (:touches state) control-id)
         state (cond-> (update state :touches disj control-id)
+                (contains? (:encoder-component-targets state) control-id)
+                (update :encoder-component-targets dissoc control-id)
                 mode (update :encoder-touch-modes dissoc control-id)
                 (= :temporary mode) (encoder-gesture/start-temporary-tail control-id time-ms))]
     (encoder-gesture/release state control-id time-ms touched?)))
@@ -167,39 +180,44 @@
       (= pressed? touched?) {:state state}
       (not pressed?) (release-encoder state control-id (:time-ms envelope))
       :else
-      (let [{:keys [param]} (get-in options [:encoder-bindings control-id])
+      (let [{:keys [param component]} (get-in options [:encoder-bindings control-id])
             instance-id (:selected-instance state)
             temporary? (and param (:dedicated-modifier-down? state))
             state (cond-> (update state :touches conj control-id)
+                    (component-parameter model instance-id param component)
+                    (assoc-in [:encoder-component-targets control-id] {:instance-id instance-id :param param :component component})
                     (and param (:temporary-encoder-modifier options))
                     (assoc-in [:encoder-touch-modes control-id] (if temporary? :temporary :ordinary))
                     (contains? (:temporary-release-tails state) control-id)
                     (update :temporary-release-tails dissoc control-id))]
-        (if (and (:operator-gestures? options) param (numeric-parameter model instance-id param))
+        (if (and (:operator-gestures? options) param (zero? (or component 0))
+                 (numeric-parameter model instance-id param))
           (encoder-gesture/start state control-id
                                  {:instance-id instance-id :param param :encoder control-id}
                                  envelope (boolean temporary?))
           {:state state})))))
 
-(defn- turn-parameter [{:keys [parameter-editor]} state model instance-id param step delta fine?]
-  (if-let [{:keys [instance schema value]} (numeric-parameter model instance-id param)]
-    (let [[cache bits] (when fine? (edit/patch-step (:shift-patch state) model instance param))
-          edit-options {:mode :relative :component 0 :fine? fine? :dmx-bits bits}
-          custom (when parameter-editor (parameter-editor model instance param delta edit-options))
-          [low high] (:bounds schema)
-          next-value (cond
-                       custom (bounded-value schema (:value custom))
-                       fine? (edit/edit (cond-> schema step (assoc :step step)) value delta edit-options)
-                       :else (let [increment (or step (if (= :integer (:type schema)) 1 (/ (- high low) 100.0)))]
-                               (bounded-value schema (+ value (* delta increment)))))]
-      {:state (cond-> state fine? (assoc :shift-patch cache))
-       :commands (if (= value next-value) [] [{:op :param/set :instance-id instance-id :param param :value next-value}])})
-    {:state state}))
+(defn- turn-parameter [{:keys [parameter-editor]} state model instance-id {:keys [param step component]} delta fine?]
+  (let [numeric (when (zero? (or component 0)) (numeric-parameter model instance-id param))]
+    (if-let [{:keys [instance schema value]} (or numeric (component-parameter model instance-id param component))]
+      (let [[cache bits] (when fine? (edit/patch-step (:shift-patch state) model instance param))
+            edit-options {:mode :relative :component (or component 0) :fine? fine? :dmx-bits bits}
+            custom (when parameter-editor (parameter-editor model instance param delta edit-options))
+            [low high] (:bounds schema)
+            next-value (cond
+                         custom (if numeric (bounded-value schema (:value custom)) (:value custom))
+                         (or fine? (not numeric)) (edit/edit (cond-> schema step (assoc :step step)) value delta edit-options)
+                         :else (let [increment (or step (if (= :integer (:type schema)) 1 (/ (- high low) 100.0)))]
+                                 (bounded-value schema (+ value (* delta increment)))))]
+        {:state (cond-> state fine? (assoc :shift-patch cache))
+         :commands (if (= value next-value) [] [{:op :param/set :instance-id instance-id :param param :value next-value}])})
+      {:state state})))
 
 (defn- encoder [options state {:keys [control-id delta]} model envelope]
-  (let [{:keys [target param step control]} (get-in options [:encoder-bindings control-id])
+  (let [{:keys [target step control] :as binding} (get-in options [:encoder-bindings control-id])
         fine? (boolean (shift-held? options state))
         active (encoder-gesture/active state control-id)
+        component-target (get-in state [:encoder-component-targets control-id])
         mode (get-in state [:encoder-touch-modes control-id])]
     (cond
       (zero? delta) {:state state}
@@ -209,12 +227,13 @@
       (= target :host)
       {:state state :commands (vec ((:host-encoder options) control delta fine? model))}
       active (encoder-gesture/edit state active
-               #(turn-parameter options state model (:instance-id active) (:param active) step delta fine?))
+               #(turn-parameter options state model (:instance-id active) (assoc binding :param (:param active)) delta fine?))
       (or (= :temporary mode)
           (and (nil? mode) (:dedicated-modifier-down? state))
           (contains? (:temporary-release-tails state) control-id)
           (encoder-gesture/after-release? state control-id (:time-ms envelope))) {:state state}
-      :else (turn-parameter options state model (:selected-instance state) param step delta fine?))))
+      :else (turn-parameter options state model (or (:instance-id component-target) (:selected-instance state))
+                            binding delta fine?))))
 
 (defn- expression [options state event model]
   (let [poly? (= :poly-pressure (:type event))
@@ -345,7 +364,8 @@
                                  (map #(merge % (select-keys envelope [:show-id :epoch])) commands))))
 
       (and pressed? (nil? (:pad-overlay-generation state)) (not (:target-picker state))
-           (not (:dedicated-modifier-down? state)) (not (contains? (:touches state) control-id)))
+           (not (:dedicated-modifier-down? state)) (not (contains? (:touches state) control-id))
+           (nil? (get-in result [:state :encoder-component-targets control-id])))
       (let [param (get-in encoder-bindings [control-id :param])
             instance-id (:selected-instance state)]
         (if-let [selection (when (and param instance-id)
@@ -571,13 +591,19 @@
     (valid! (and (map? encoder-bindings) (map? button-bindings)) "Control bindings must be maps" {})
     (doseq [[id binding] encoder-bindings]
       (valid! (and (contains? (:encoders layout) id) (map? binding)
-                   (every? #{:param :target :step :control} (keys binding))
+                   (every? #{:param :target :step :control :component} (keys binding))
                    (or (and (keyword? (:param binding)) (nil? (:target binding)) (not (contains? binding :control)))
                        (and (= :master (:target binding)) (nil? (:param binding)) (not (contains? binding :control)))
                        (and (= :host (:target binding)) (nil? (:param binding)) (nil? (:step binding))
                             (map? (:control binding)) (ifn? (:host-encoder options))))
                    (or (nil? (:step binding)) (and (params/finite-number? (:step binding)) (pos? (:step binding)))))
-              "Encoder bindings need a captured ID, numeric parameter/master/host target and positive step" {:id id}))
+              "Encoder bindings need a captured ID, parameter/master/host target and positive step" {:id id})
+      (when (contains? binding :component)
+        (let [component (:component binding)]
+          (valid! (and (keyword? (:param binding)) (contains? (:encoder-slots layout) id)
+                       (integer? component) (<= 0 component Integer/MAX_VALUE))
+                  "A fixed component needs a slotted parameter binding and a nonnegative component index"
+                  {:id id :component component}))))
     (doseq [[id action] button-bindings]
       (valid! (and (contains? (:buttons layout) id)
                    (or (display/action? action)
@@ -734,21 +760,39 @@
                    (lift (assoc state :mpe initial-mpe)
                          ((:stop surface) (:controls state) model envelope disconnected?))))))
 
-(defn- display-feedback [{:keys [pad-overlay layout] :as options} state model envelope]
+(defn- parameter-entry [instance {:keys [param component]}]
+  (when-let [schema (get-in instance [:definition :params param])]
+    (let [component (or component 0)]
+      (when (get (edit/components schema) component)
+        {:instance-id (:id instance) :param param :component component}))))
+
+(defn- parameter-slots [slots bindings instance]
+  (when (seq slots)
+    (reduce-kv (fn [rows id slot] (assoc rows slot (parameter-entry instance (get bindings id))))
+               (vec (repeat 8 nil)) slots)))
+
+(defn- parameter-touches [slots bindings controls model instance touched-ids]
+  (push-view/touched-parameters
+    (keep (fn [id]
+            (let [slot (get slots id)
+                  ;; A held gesture keeps the target that its next detent edits.
+                  owner (or (encoder-gesture/active controls id)
+                            (get-in controls [:encoder-component-targets id]))
+                  target (if owner (get-in model [:instances (:instance-id owner)]) instance)
+                  binding (merge (get bindings id) (select-keys owner [:param :component]))]
+              (when (or (some? slot) (empty? slots))
+                (when-let [entry (parameter-entry target binding)]
+                  (cond-> entry (some? slot) (assoc :encoder slot))))))
+          touched-ids)))
+
+(defn- display-feedback [{:keys [pad-overlay layout encoder-bindings] :as options} state model envelope]
   (let [controls (surface-state state)
         index (push-view/cue-index model)
         instance (or (get-in model [:instances (:selected-instance controls)])
                      (when-not (get-in controls [:cue-gesture :selection]) (last (:active index))))
+        slots (:encoder-slots layout)
         touched-ids (sort-by str (:touches controls))
-        touches (push-view/touched-parameters
-                  (keep (fn [id]
-                          ;; A held gesture keeps the target that its next detent edits.
-                          (let [{:keys [instance-id param]}
-                                (or (encoder-gesture/active controls id)
-                                    {:instance-id (:id instance) :param (get-in options [:encoder-bindings id :param])})]
-                            (when (get-in model [:instances instance-id :definition :params param])
-                              {:instance-id instance-id :param param :component 0})))
-                        touched-ids))
+        touches (parameter-touches slots encoder-bindings controls model instance touched-ids)
         touch (first touches)
         selected (cond-> controls instance (assoc :selected-instance (:id instance) :selected-cue (:cue-id instance)))
         projection (when-let [selection (:pad-overlay selected)]
@@ -765,6 +809,7 @@
                  :projection (:view projection) :display overlay-display})
         view (cond-> (assoc (push-view/view selected model index {:status :ready :touched-parameter touch
                                                                  :touched-parameters touches
+                                                                 :parameter-slots (parameter-slots slots encoder-bindings instance)
                                                                  :touched-control (touched-host-control options touched-ids)})
                              :fine? (boolean (shift-held? options controls)))
                overlay-display (assoc :display-mode :parameters :pad-overlay overlay-display)
@@ -857,6 +902,8 @@
   override it. Legacy :shift settings select Accent. Shift defaults to fine
   adjustment when its factory address is available and no Shift is mapped.
   Bind a touch note and turn CC to the same logical encoder ID for temporary edits.
+  Captured `:layout :encoder-slots` labels the display columns. A slotted
+  parameter binding can set zero-based `:component` for direct compound edits.
   Optional :parameter-editor takes model, instance, parameter, input and edit
   options. Return {:value value} to edit that parameter or nil for the normal step.
   A host :pad-overlay {:project f :input f} can use captured :button-bindings

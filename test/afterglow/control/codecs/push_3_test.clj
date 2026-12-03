@@ -41,3 +41,15 @@
 (deftest relative-encoders-use-twos-complement
   (is (= [0 1 63 -64 -1] (mapv push/signed-encoder [0 1 63 64 127])))
   (is (thrown? clojure.lang.ExceptionInfo (push/signed-encoder 128))))
+
+(deftest captured-encoder-slots-are-explicit-and-unique
+  (let [learned (push/capture captured {:kind :encoder :id :right :bytes [0xb2 26 1] :slot 7})
+        layout (push/compile-layout learned)]
+    (is (= {:right 7} (get-in layout [:layout :encoder-slots])))
+    (is (= :right (:control-id (push/decode layout [0xb2 26 127]))))
+    (is (= {:right 7} (:encoder-slots (push/capture learned {:kind :encoder :id :right :bytes [0xb2 26 1]}))))
+    (doseq [slots [{:right 7 :level 7} {:right 8} {:right -1} {:right 2.0}
+                   {:unknown 2} {:right nil} [:right] nil]]
+      (is (thrown? clojure.lang.ExceptionInfo (push/compile-layout (assoc learned :encoder-slots slots)))))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (push/capture learned {:kind :encoder-touch :id :right :bytes [0x92 10 127] :slot 3})))))
