@@ -6,7 +6,8 @@
             [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]])
   (:import [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]))
+           [java.nio.file.attribute FileAttribute]
+           [java.util.concurrent LinkedBlockingQueue TimeUnit]))
 
 (defn- with-helper [run!]
   (let [dir (.toFile (Files/createTempDirectory "afterglow-coremidi-" (make-array FileAttribute 0)))
@@ -25,6 +26,7 @@
                         "        printf '%s error client-registration-rejected\\n' \"$req\"\n"
                         "      else printf '%s ok 1\\n' \"$req\"; fi ;;\n"
                         "    list)\n"
+                        "      if [ -e \"${0%/*}/reject-list\" ]; then printf '%s error inventory-unavailable\\n' \"$req\"; continue; fi\n"
                         "      if [ -e \"${0%/*}/slow-list\" ]; then sleep 0.5; fi\n"
                         "      if [ -e \"${0%/*}/reordered\" ]; then first=4; second=5; else first=0; second=1; fi\n"
                         "      printf '%s port %s input 12 55736572\\n' \"$req\" \"$first\"\n"
@@ -143,28 +145,42 @@
 
 (deftest sync-status-follows-its-own-midi-lease-across-helper-replacement
   (with-helper
-    (fn [executable _]
+    (fn [executable reordered]
       (let [{:keys [list-ports! transport close! status]} (core-midi/provider executable)
+            reject-list (io/file (.getParentFile reordered) "reject-list")
             independent (transport {:output-port-id "coremidi:13"})
             manager (sync/create-manager
                      {:config {:midi {:enabled? true :input-port-id "coremidi:12"}}
                       :midi-factory (partial core-midi/clock-transport transport)})
             callbacks {:events! identity}
-            lease-status #(:midi-connection (sync/status manager))]
+            lease-status #(:midi-connection (sync/status manager))
+            changes (LinkedBlockingQueue.)
+            watch (Object.)]
         (try
           (is (nil? (lease-status)))
           (sync/start! manager callbacks)
           (is (session/flush! manager))
           (is (= {:state :connected} (lease-status)))
+          (add-watch (:state manager) watch
+                     (fn [_ _ _ _] (.offer changes (or (lease-status) :no-lease))))
           (let [old ((:open! independent) identity)]
+            (is (nil? (.poll changes)))
             (is (= :midi/helper-exited (reason #((:send! independent) old [[0x80 1 0]]))))
-            (is (= {:state :disconnected :reason :midi/helper-exited} (lease-status))))
+            (is (= {:state :disconnected :reason :midi/helper-exited} (lease-status)))
+            (is (= {:state :disconnected :reason :midi/helper-exited}
+                   (.poll changes 2 TimeUnit/SECONDS))))
+          (spit reject-list "true")
+          (is (= :midi/inventory-unavailable (reason list-ports!)))
+          (is (= {:state :disconnected :reason :midi/helper-exited} (lease-status)))
+          (is (nil? (.poll changes)))
+          (io/delete-file reject-list)
           (is (= ["coremidi:12" "coremidi:13"] (mapv :port-id (list-ports!))))
           (let [other ((:open! independent) identity)]
             (try
               (is (= {:state :running :leases 1} (status)))
               (is (= :running (:state (sync/status manager))))
               (is (= {:state :disconnected :reason :midi/helper-exited} (lease-status)))
+              (is (nil? (.poll changes)))
               (is (:stopped? (sync/stop! manager)))
               (is (= {:state :running :leases 1} (status)))
               (is (nil? (lease-status)))

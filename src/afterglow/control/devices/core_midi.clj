@@ -171,6 +171,19 @@
       (throw (failure :midi/invalid-message "CoreMIDI requires one complete MIDI message")))
     (.formatHex hex (byte-array (map unchecked-byte bytes)))))
 
+(defn- observe-connection! [{:keys [bridge lease]} invalidate!]
+  (let [{:keys [ended listeners]} bridge
+        key (Object.)
+        wake! #(try (invalidate!) (catch Exception _))]
+    (add-watch ended key (fn [_ _ before after] (when (not= before after) (wake!))))
+    (add-watch listeners key
+               (fn [_ _ before after]
+                 (when (and (nil? @ended) (not= (contains? before lease) (contains? after lease)))
+                   (wake!))))
+    (fn []
+      (remove-watch ended key)
+      (remove-watch listeners key))))
+
 (defn- transport [acquire! {:keys [input-port-id output-port-id input-index output-index
                                   expected-input-name expected-output-name batch-size batch-pause-ms]
                            :or {batch-size 10 batch-pause-ms 5}}]
@@ -201,6 +214,7 @@
                           (if (and active? (nil? reason))
                             {:state :connected}
                             {:state :disconnected :reason (or reason :midi/closed-lease)})))
+   :observe-connection! observe-connection!
    :send! (fn [{:keys [bridge lease output?]} messages]
             (when-not output? (throw (failure :midi/no-output "No CoreMIDI output is configured")))
             (when-not (contains? @(:listeners bridge) lease)
