@@ -13,7 +13,7 @@
 
 (def ^:private startup-deadline-ms 4000)
 
-(def ^:private hex (HexFormat/of))
+(def ^:private ^HexFormat hex (HexFormat/of))
 
 (defn- failure [reason message] (ex-info message {:reason reason}))
 
@@ -98,12 +98,14 @@
         (finally (reset! pending nil))))))
 
 (defn- launch! [executable]
-  (let [process (try
-                  (-> (ProcessBuilder. ^java.util.List [executable])
-                      (.redirectError ProcessBuilder$Redirect/DISCARD)
-                      .start)
-                  (catch IOException _
-                    (throw (failure :midi/helper-unavailable "Cannot start the configured CoreMIDI bridge"))))
+  (let [^java.util.List command [executable]
+        ^Process process
+        (try
+          (-> (ProcessBuilder. command)
+              (.redirectError ProcessBuilder$Redirect/DISCARD)
+              .start)
+          (catch IOException _
+            (throw (failure :midi/helper-unavailable "Cannot start the configured CoreMIDI bridge"))))
         dispatch (ThreadPoolExecutor. 1 1 0 TimeUnit/MILLISECONDS (ArrayBlockingQueue. 256)
                                       (reify ThreadFactory
                                         (newThread [_ operation]
@@ -200,7 +202,7 @@
             (doseq [[index message] (map-indexed vector messages)]
               (request! bridge ["send" lease (wire-message message)] nil)
               (when (and (pos? batch-pause-ms) (zero? (mod (inc index) batch-size)) (< (inc index) (count messages)))
-                (Thread/sleep batch-pause-ms))))
+                (Thread/sleep (long batch-pause-ms)))))
    :close! (fn [{:keys [bridge lease]}]
              (let [[prior] (swap-vals! (:listeners bridge) dissoc lease)]
                (when (and (contains? prior lease) (running? bridge))
