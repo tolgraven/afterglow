@@ -1,0 +1,74 @@
+{:clojure.main/message
+ "Execution error (ExceptionInfo) at user/write-replay$fn (frame-capture.clj:53).\nHidden input fault parity failed\n",
+ :clojure.main/triage
+ {:clojure.error/class clojure.lang.ExceptionInfo,
+  :clojure.error/line 53,
+  :clojure.error/cause "Hidden input fault parity failed",
+  :clojure.error/symbol user/write-replay$fn,
+  :clojure.error/source "frame-capture.clj",
+  :clojure.error/phase :execution},
+ :clojure.main/trace
+ {:via
+  [{:type clojure.lang.Compiler$CompilerException,
+    :message
+    "Syntax error macroexpanding at (/workspace/artifacts/afterglow-306-indexed-coverage/frame-capture.clj:75:1).",
+    :data
+    {:clojure.error/phase :execution,
+     :clojure.error/line 75,
+     :clojure.error/column 1,
+     :clojure.error/source
+     "/workspace/artifacts/afterglow-306-indexed-coverage/frame-capture.clj"},
+    :at [clojure.lang.Compiler load "Compiler.java" 8235]}
+   {:type clojure.lang.ExceptionInfo,
+    :message "Hidden input fault parity failed",
+    :data
+    {:a
+     {:attribute :red,
+      :row 0,
+      :value 1.5,
+      :type :afterglow.render.frame-reference/invalid-frame,
+      :effect-source :covered-revision,
+      :message "Typed batch value must be finite and within [0,1]"},
+     :b
+     {:attribute :red,
+      :row 0,
+      :value 1.5,
+      :type :afterglow.render.frame/invalid-frame,
+      :effect-source :covered-revision,
+      :message "Typed batch value must be finite and within [0,1]"}},
+    :at [user$write_replay$fn__8080 invoke "frame-capture.clj" 53]}],
+  :trace
+  [[user$write_replay$fn__8080 invoke "frame-capture.clj" 53]
+   [user$write_replay invokeStatic "frame-capture.clj" 40]
+   [user$write_replay invoke "frame-capture.clj" 37]
+   [user$eval8087 invokeStatic "frame-capture.clj" 75]
+   [user$eval8087 invoke "frame-capture.clj" 75]
+   [clojure.lang.Compiler eval "Compiler.java" 7757]
+   [clojure.lang.Compiler load "Compiler.java" 8223]
+   [clojure.lang.Compiler loadFile "Compiler.java" 8161]
+   [clojure.main$load_script invokeStatic "main.clj" 476]
+   [clojure.main$script_opt invokeStatic "main.clj" 536]
+   [clojure.main$script_opt invoke "main.clj" 531]
+   [clojure.main$main invokeStatic "main.clj" 665]
+   [clojure.main$main doInvoke "main.clj" 617]
+   [clojure.lang.RestFn applyTo "RestFn.java" 140]
+   [clojure.lang.Var applyTo "Var.java" 707]
+   [clojure.main main "main.java" 40]],
+  :cause "Hidden input fault parity failed",
+  :data
+  {:a
+   {:attribute :red,
+    :row 0,
+    :value 1.5,
+    :type :afterglow.render.frame-reference/invalid-frame,
+    :effect-source :covered-revision,
+    :message "Typed batch value must be finite and within [0,1]"},
+   :b
+   {:attribute :red,
+    :row 0,
+    :value 1.5,
+    :type :afterglow.render.frame/invalid-frame,
+    :effect-source :covered-revision,
+    :message "Typed batch value must be finite and within [0,1]"}},
+  :phase :execution}}
+

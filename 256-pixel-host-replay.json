@@ -1,0 +1,291 @@
+{
+  "canonical": {
+    "fault_events": [],
+    "frames": 12,
+    "fully_equal_compact_bytes": 546360,
+    "fully_equal_packets": 48,
+    "indexed_component_marks": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "raw_digest_differences": [],
+    "restore": {
+      "artdmx": {
+        "sha256": "f8439bd6ed4a3be7dc2e3b2cf9ac13093255031b3721d67af10299be7b7ee01b",
+        "size": 2140
+      },
+      "model": "9c7eb5125a56a920bd8b8d210f1e3f107629234815ec6fad64bc1fc27cdb8980",
+      "packets": 4
+    }
+  },
+  "disjoint": {
+    "fault_events": [
+      {
+        "attempt_marks": [
+          {}
+        ],
+        "fault": {
+          "effect-id": "indexed-cover-0",
+          "effect-version": 1,
+          "reload-fault": {
+            "causes": [
+              {
+                "class": "clojure.lang.ExceptionInfo",
+                "location": {
+                  "type": "step-failed"
+                },
+                "message": "Effect step failed",
+                "trace": []
+              },
+              {
+                "class": "clojure.lang.ExceptionInfo",
+                "location": {},
+                "message": "Computed fixture output must be finite and within [0,1]",
+                "trace": [
+                  {
+                    "class": "tolglow.compiler.batch$fail_BANG_",
+                    "file": "batch.clj",
+                    "line": 14,
+                    "method": "invokeStatic"
+                  },
+                  {
+                    "class": "tolglow.compiler.batch$fail_BANG_",
+                    "file": "batch.clj",
+                    "line": 13,
+                    "method": "doInvoke"
+                  },
+                  {
+                    "class": "clojure.lang.RestFn",
+                    "file": "RestFn.java",
+                    "line": 428,
+                    "method": "invoke"
+                  },
+                  {
+                    "class": "tolglow.compiler.batch$finish_fields_BANG_",
+                    "file": "batch.clj",
+                    "line": 76,
+                    "method": "invokeStatic"
+                  },
+                  {
+                    "class": "tolglow.compiler.batch$finish_fields_BANG_",
+                    "file": "batch.clj",
+                    "line": 63,
+                    "method": "invoke"
+                  },
+                  {
+                    "class": "tolglow.compiler.batch$contribution",
+                    "file": "batch.clj",
+                    "line": 93,
+                    "method": "invokeStatic"
+                  },
+                  {
+                    "class": "tolglow.compiler.batch$contribution",
+                    "file": "batch.clj",
+                    "line": 82,
+                    "method": "invoke"
+                  },
+                  {
+                    "class": "tolglow.compiler.batch$build_effect$fn__18365$fn__18368",
+                    "file": "batch.clj",
+                    "line": 224,
+                    "method": "invoke"
+                  }
+                ]
+              }
+            ],
+            "cue-id": "indexed-cover-0",
+            "effect-id": "indexed-cover-0",
+            "effect-version": 2,
+            "epoch": 0,
+            "instance-id": "0:18",
+            "message": "Computed fixture output must be finite and within [0,1]",
+            "number": 4,
+            "show-id": "master-performance",
+            "stage": "evaluate",
+            "time-ms": 75.0
+          }
+        },
+        "frame": 2
+      }
+    ],
+    "frames": 12,
+    "fully_equal_compact_bytes": 546360,
+    "fully_equal_packets": 48,
+    "indexed_component_marks": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "raw_digest_differences": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11
+    ],
+    "restore": {
+      "artdmx": {
+        "sha256": "f28d75a50a1190db6ef5b1dda86f2bdc3cab1b8dc75e81413cf0b422456d731a",
+        "size": 2140
+      },
+      "model": "afc9f584c0bb68e134950265825db7675f28d0b544763afa373b4ab8944e2dcc",
+      "packets": 4
+    }
+  },
+  "overlap": {
+    "fault_events": [
+      {
+        "attempt_marks": [
+          {
+            "blue": 190,
+            "green": 190,
+            "red": 190
+          }
+        ],
+        "fault": {
+          "effect-id": "indexed-cover-0",
+          "effect-version": 1,
+          "reload-fault": {
+            "causes": [
+              {
+                "class": "clojure.lang.ExceptionInfo",
+                "location": {
+                  "type": "step-failed"
+                },
+                "message": "Effect step failed",
+                "trace": []
+              },
+              {
+                "class": "clojure.lang.ExceptionInfo",
+                "location": {},
+                "message": "Computed fixture output must be finite and within [0,1]",
+                "trace": [
+                  {
+                    "class": "tolglow.compiler.batch$fail_BANG_",
+                    "file": "batch.clj",
+                    "line": 14,
+                    "method": "invokeStatic"
+                  },
+                  {
+                    "class": "tolglow.compiler.batch$fail_BANG_",
+                    "file": "batch.clj",
+                    "line": 13,
+                    "method": "doInvoke"
+                  },
+                  {
+                    "class": "clojure.lang.RestFn",
+                    "file": "RestFn.java",
+                    "line": 428,
+                    "method": "invoke"
+                  },
+                  {
+                    "class": "tolglow.compiler.batch$finish_fields_BANG_",
+                    "file": "batch.clj",
+                    "line": 76,
+                    "method": "invokeStatic"
+                  },
+                  {
+                    "class": "tolglow.compiler.batch$finish_fields_BANG_",
+                    "file": "batch.clj",
+                    "line": 63,
+                    "method": "invoke"
+                  },
+                  {
+                    "class": "tolglow.compiler.batch$contribution",
+                    "file": "batch.clj",
+                    "line": 93,
+                    "method": "invokeStatic"
+                  },
+                  {
+                    "class": "tolglow.compiler.batch$contribution",
+                    "file": "batch.clj",
+                    "line": 82,
+                    "method": "invoke"
+                  },
+                  {
+                    "class": "tolglow.compiler.batch$build_effect$fn__18365$fn__18368",
+                    "file": "batch.clj",
+                    "line": 224,
+                    "method": "invoke"
+                  }
+                ]
+              }
+            ],
+            "cue-id": "indexed-cover-0",
+            "effect-id": "indexed-cover-0",
+            "effect-version": 2,
+            "epoch": 0,
+            "instance-id": "0:18",
+            "message": "Computed fixture output must be finite and within [0,1]",
+            "number": 4,
+            "show-id": "master-performance",
+            "stage": "evaluate",
+            "time-ms": 75.0
+          }
+        },
+        "frame": 2
+      }
+    ],
+    "frames": 12,
+    "fully_equal_compact_bytes": 546360,
+    "fully_equal_packets": 48,
+    "indexed_component_marks": [
+      570,
+      570,
+      570,
+      570,
+      570,
+      570,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "raw_digest_differences": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11
+    ],
+    "restore": {
+      "artdmx": {
+        "sha256": "8bec9e85146d36f3e69c53039f00657004f1f347c8e844c79763e2709a46bef3",
+        "size": 2140
+      },
+      "model": "f122a20fb7495522c2cc192c7b84044749127538ab3c0594ffa457b624926d3a",
+      "packets": 4
+    }
+  }
+}

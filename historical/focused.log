@@ -1,0 +1,7 @@
+
+lein test afterglow.render.frame-test
+
+lein test afterglow.render.ir-test
+
+Ran 67 tests containing 1298 assertions.
+0 failures, 0 errors.

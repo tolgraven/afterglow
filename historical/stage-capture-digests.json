@@ -1,0 +1,10 @@
+{
+  "source_pr": 151,
+  "frames": 12,
+  "universes_per_frame": 158,
+  "packets": 1896,
+  "packet_stream_bytes": 1012512,
+  "packet_stream_sha256": "278f5723edf8f6120096a726d8e53888716176064282b95c33a7a087da2e7c63",
+  "projected_frame_json_sha256": "c154a9fdccf38683a43d0ae8bb16fbfbdabbc7d51a5bf38e246c918ee832a233",
+  "original_first_10_frames_sha256": "fb43e71812389abae9e53a7436dd5c7dd28bce50c250336bfdf64ba7e730243c"
+}
