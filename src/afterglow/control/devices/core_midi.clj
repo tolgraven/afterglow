@@ -98,12 +98,14 @@
         (finally (reset! pending nil))))))
 
 (defn- launch! [executable]
-  (let [process (try
-                  (-> (ProcessBuilder. ^java.util.List [executable])
-                      (.redirectError ProcessBuilder$Redirect/DISCARD)
-                      .start)
-                  (catch IOException _
-                    (throw (failure :midi/helper-unavailable "Cannot start the configured CoreMIDI bridge"))))
+  (let [^java.util.List command [executable]
+        ^Process process
+        (try
+          (-> (ProcessBuilder. command)
+              (.redirectError ProcessBuilder$Redirect/DISCARD)
+              .start)
+          (catch IOException _
+            (throw (failure :midi/helper-unavailable "Cannot start the configured CoreMIDI bridge"))))
         dispatch (ThreadPoolExecutor. 1 1 0 TimeUnit/MILLISECONDS (ArrayBlockingQueue. 256)
                                       (reify ThreadFactory
                                         (newThread [_ operation]
