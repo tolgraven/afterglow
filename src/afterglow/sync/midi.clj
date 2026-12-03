@@ -10,6 +10,8 @@
   omitted. Previously open devices remain open; only this adapter's handles and
   newly opened devices are closed. No enumeration/opening happens at creation."
   [config clock-ms]
+  (when (or (:input-port-id config) (:output-port-id config))
+    (fail! :unsupported-port-id "The current MIDI provider cannot resolve a saved port ID"))
   {:open!
    (fn [receive!]
      (let [infos (vec (MidiSystem/getMidiDeviceInfo)) acquired (atom []) opened (atom []) handles (atom {})]
