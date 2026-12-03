@@ -334,6 +334,11 @@
       (is (= [] (:targets (engine/launch-program authored [:x]))))
       (is (= [] (:targets (engine/launch-program authored []))))
       (is (= [:b :b] (:targets (engine/launch-program authored [:b "b" :b])))))
+    (testing "singleton vectors keep the same compile keys as general narrowing"
+      (let [authored (assoc authored :targets [:a "a" nil false :z])]
+        (doseq [target [:a "a" nil false :z "z"]]
+          (is (= (engine/launch-program authored [target :missing])
+                 (engine/launch-program authored [target]))))))
     (testing "nothing else in the definition changes"
       (is (= (dissoc authored :targets) (dissoc (engine/launch-program authored [:b]) :targets))))))
 
