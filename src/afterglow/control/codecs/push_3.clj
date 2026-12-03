@@ -31,10 +31,11 @@
   "Validate explicit zero-based MIDI addresses and compile immutable lookups.
   :pads maps [x y] -> {:note n :channel c}; :encoder-touches maps logical IDs to
   note addresses; :encoders and :buttons map IDs to CC addresses; optional
-  :touch-strip/:mono-pressure contain an explicitly captured :channel."
+  :touch-strip/:mono-pressure contain an explicitly captured :channel.
+  :encoder-slots maps captured encoder IDs to distinct display columns 0..7."
   [layout]
   (require! (map? layout) "A captured Push 3 layout map is required" {})
-  (require! (every? #{:pads :encoder-touches :encoders :buttons :touch-strip :mono-pressure} (keys layout))
+  (require! (every? #{:pads :encoder-touches :encoders :encoder-slots :buttons :touch-strip :mono-pressure} (keys layout))
             "Unknown captured layout section" {:keys (keys layout)})
   (let [records (vec
                   (mapcat (fn [[section kind address-field]]
@@ -52,7 +53,12 @@
                                   {:kind kind :id id :address [(:channel address) (get address address-field)]
                                    :family (if (= address-field :note) :note :cc)}))))
                           [[:pads :pad :note] [:encoder-touches :encoder-touch :note]
-                           [:encoders :encoder :controller] [:buttons :button :controller]]))]
+                           [:encoders :encoder :controller] [:buttons :button :controller]]))
+        slots (get layout :encoder-slots {})]
+    (require! (and (map? slots)
+                   (every? (fn [[id slot]] (and (contains? (:encoders layout) id) (int-in? slot 0 7))) slots)
+                   (= (count slots) (count (set (vals slots)))))
+              "Encoder slots need captured encoder IDs and distinct columns in 0..7" {:section :encoder-slots})
     (doseq [family [:note :cc]
             :let [addresses (map :address (filter #(= family (:family %)) records))]]
       (require! (= (count addresses) (count (distinct addresses)))
@@ -67,9 +73,10 @@
 (defn capture
   "Add one real or synthetic sample to a layout without side effects. sample is
   {:kind :pad/:encoder-touch/:encoder/:button/:touch-strip/:mono-pressure,
-   :id [x y] or keyword, :bytes [...]}. Tests use synthetic samples; this function
-  does not certify the device that produced them. Releases cannot learn pads."
-  [layout {:keys [kind id bytes]}]
+   :id [x y] or keyword, :bytes [...]}. Encoder turns can include a :slot for
+  their observed display column (0..7). A capture does not certify the device.
+  Releases cannot learn pads."
+  [layout {:keys [kind id bytes slot] :as sample}]
   (let [event (midi/decode bytes)
         [section field expected] (case kind
                                    :pad [:pads :note :note-on]
@@ -80,8 +87,11 @@
                                    :mono-pressure [:mono-pressure nil :channel-pressure]
                                    (throw (ex-info "Unknown capture kind" {:type ::invalid-layout :kind kind})))
         _ (require! (= expected (:type event)) "The sample does not match the control being captured" {:kind kind :event event})
+        slot? (contains? sample :slot)
+        _ (require! (or (not slot?) (= :encoder kind)) "Only encoder turns can capture a slot" {:kind kind})
         address (cond-> {:channel (:channel event)} field (assoc field (get event field)))
-        next (if field (assoc-in layout [section id] address) (assoc layout section address))]
+        next (cond-> (if field (assoc-in layout [section id] address) (assoc layout section address))
+               slot? (assoc-in [:encoder-slots id] slot))]
     (compile-layout next)
     next))
 
