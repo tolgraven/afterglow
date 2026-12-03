@@ -46,4 +46,3 @@
               (prn {:midi @packets :before-disconnect before :terminals commands :receipts statuses
                     :after-disconnect (values) :open (:open (history)) :cursor (:cursor (history))})))))
       (finally (show/stop! runtime)))))
-(shutdown-agents)
