@@ -218,9 +218,10 @@
                                       :else (:value custom))
                          (or fine? (not numeric)) (edit/edit (cond-> schema step (assoc :step step)) value delta edit-options)
                          :else (let [increment (or step (if (= :integer (:type schema)) 1 (/ (- high low) 100.0)))]
-                                 (bounded-value schema (+ value (* delta increment)))))]
+                                 (bounded-value schema (+ value (* delta increment)))))
+            unchanged? (if component-sample? (== current-value next-value) (= current-value next-value))]
         {:state (cond-> state fine? (assoc :shift-patch cache))
-         :commands (if (= current-value next-value) [] [{:op :param/set :instance-id instance-id :param param :value next-value}])})
+         :commands (if unchanged? [] [{:op :param/set :instance-id instance-id :param param :value next-value}])})
       {:state state})))
 
 (defn- encoder [options state {:keys [control-id delta]} model envelope]

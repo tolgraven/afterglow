@@ -1135,6 +1135,26 @@
       (is (empty? (:open (history))))
       (finally (session/close! device)))))
 
+(deftest component-at-an-integer-bound-keeps-its-original-numeric-representation
+  (let [{:keys [show receive device]} (compound-gesture-harness
+                                      :position {:type :vector :size 2 :default [0.0 0.5] :bounds [0 1]})
+        midi! (fn [bytes] (@receive bytes))
+        value #(get-in @show [:instances "0:1" :params :position])
+        history #(get-in @show [:control :edit-history])]
+    (try
+      (session/open! device)
+      (midi! [0x93 12 100])
+      (midi! [0x92 9 127])
+      (midi! [0xb2 19 127])
+      (is (= [0.0 0.5] (value)))
+      (midi! [0xb2 19 1])
+      (is (= [0.125 0.5] (value)))
+      (midi! [0xb2 19 127])
+      (midi! [0x82 9 0])
+      (is (= [0.0 0.5] (value)))
+      (is (= [0 0] ((juxt :cursor :position) (history))))
+      (finally (session/close! device)))))
+
 (deftest compound-accent-restores-valid-range-and-exact-color-coordinates
   (doseq [[param schema initial temporary ordinary stale restored]
           [[:window {:type :range :bounds [0 1] :default [0.5 0.75]}

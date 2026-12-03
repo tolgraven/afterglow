@@ -210,6 +210,10 @@
         (rejected history :invalid-value target)
         :else
         (let [value (range-sample history target cell value)
+              value (cond
+                      (and (component? target) (== before value)) before
+                      (and (component? target) (== after value)) after
+                      :else value)
               write (if (= after value) {:history history} (write-value history target cell value nil))]
           (if write
             (accepted (update-in (:history write) [:open target] assoc :after value :last-sequence sequence)

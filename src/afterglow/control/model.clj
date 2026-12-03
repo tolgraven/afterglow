@@ -709,6 +709,28 @@
         (if (seq colors) (assoc history :colors colors) (dissoc history :colors)))
       history)))
 
+(defn edit-history-save-projection
+  "Return the saved :history and the :committed-components that recorded an
+  ordinary edit during projection, even if retention later removed its node.
+  A host can use the outcome to settle runtime holds on that save copy."
+  [model]
+  (when-let [history (get-in model [:control :edit-history])]
+    (let [result
+          (reduce (fn [{:keys [history] :as projection} [target gesture]]
+                    (let [op (if (:temporary? gesture) :gesture/cancel :gesture/end)
+                          result (edit-history/apply-action
+                                   history {target (history-cell model history target (:temporary? gesture))}
+                                   (assoc gesture :op op :target target
+                                          :target-display (edit-target-display model target)))
+                          next-history (retain-history-generations (:history result) op target)]
+                      (cond-> (assoc projection :history next-history)
+                        (and (not= target (edit-history/parameter-target target))
+                             (not= (edit-history/position history) (edit-history/position next-history)))
+                        (update :committed-components conj target))))
+                  {:history history :committed-components #{}}
+                  (sort-by (comp pr-str key) (:open history)))]
+      (update result :history dissoc :open))))
+
 (defn edit-history-snapshot
   "Return the saved edit tree. Close ordinary gestures as edits and omit
   temporary gestures. Conflict and no-op handling match live operations.
@@ -722,18 +744,7 @@
   ordinary gesture or cancelling a temporary one on a copy leaves the live
   model's in-progress drag or preview untouched."
   [model]
-  (when-let [history (get-in model [:control :edit-history])]
-    (dissoc
-      (reduce (fn [history [target gesture]]
-                (let [op (if (:temporary? gesture) :gesture/cancel :gesture/end)
-                      result (edit-history/apply-action
-                               history {target (history-cell model history target (:temporary? gesture))}
-                               (assoc gesture :op op :target target
-                                      :target-display (edit-target-display model target)))]
-                  (retain-history-generations (:history result) op target)))
-              history
-              (sort-by (comp pr-str key) (:open history)))
-      :open)))
+  (:history (edit-history-save-projection model)))
 
 (defn- apply-history-operation [model {:keys [op instance-id param control-id gesture-id edit-target component] :as command}
                                 operator-id & [hooks]]
