@@ -427,6 +427,38 @@
         (is (= selector (get-in (first (launches)) [:launch :selector])))
         (finally (session/close! device))))))
 
+(deftest repeated-mpe-palette-notes-stay-owned-after-the-closing-receipt
+  (doseq [gestures? [false true]]
+    (let [frame (atom nil)
+          display {:presentation-receipts? true :open! (constantly :capture)
+                   :render! (fn [_ view] (reset! frame view)) :close! (constantly nil)}
+          options (-> (overlay-options display)
+                      (assoc :expression-mode :mpe :cue-gestures? gestures?
+                             :zone {:manager-channel 0 :member-channels [1 2]}
+                             :mpe-note-cells {40 [0 0] 41 [1 0]})
+                      (assoc-in [:layout :encoder-touches :level :channel] 8)
+                      (assoc-in [:pad-overlay :open-encoder]
+                                (fn [_ id _ _] {:layout :palette :instance-id id})))
+          {:keys [log receive device]} (harness options)
+          launches #(mapv :cue-id (filter (comp #{:cue/launch} :op) @log))]
+      (try
+        (session/open! device)
+        (@receive [0x92 41 127])
+        (@receive [0x98 9 127])
+        (is (= :palette (get-in @frame [:pad-overlay :layout])))
+        (presentation/presented! @frame)
+        (@receive [0x91 40 127])
+        (@receive [0x88 9 0])
+        (is (nil? (:pad-overlay @frame)))
+        (presentation/presented! @frame)
+        (@receive [0x91 40 127])
+        (@receive [0xe1 127 127])
+        (is (= [:latched] (launches)))
+        (@receive [0x81 40 0])
+        (@receive [0x91 40 127])
+        (is (= [:latched :held] (launches)))
+        (finally (session/close! device))))))
+
 (deftest captured-buttons-select-pages-without-launching-cues
   (let [config (assoc options :button-bindings {:blackout :display/pages :right [:display/select-page 1]})
         profile (push/profile config)

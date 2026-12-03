@@ -455,26 +455,36 @@
 
       :else (underlying state event model envelope))))
 
-(defn- overlay-mpe-input [options state {:keys [type voice-id note axis] :as event} model envelope]
+(defn- mpe-pad-owner [state {:keys [channel note]}]
+  (some (fn [[owner-channel owner-note :as voice-id]]
+          (when (and (= channel owner-channel) (= note owner-note)) voice-id))
+        (:pad-overlay-pads state)))
+
+(defn- overlay-mpe-input [options state {:keys [type voice-id note axis reason] :as event} model envelope]
   (let [position (get (:mpe-note-cells options) note)
         present? (:pad-overlay-presented state)
-        owned? (contains? (:pad-overlay-pads state) voice-id)]
+        owner (mpe-pad-owner state event)]
     (cond
+      ;; The decoder replaces its voice on a duplicate note-on. The physical
+      ;; pad remains held, so keep its draft owner through both events.
+      (and owner (or (= :note-on type) (= :retrigger reason)))
+      {:state state}
+
       (and (= :note-on type) (:pad-overlay-generation state))
       (let [state (update state :pad-overlay-pads (fnil conj #{}) voice-id)]
         (if (and position present? (some #(= position (:position %)) (get-in state [:pad-overlay-frame :display :cells])))
           (overlay-transition options state {:type :pad :position position :voice-id voice-id} model envelope)
           {:state state}))
 
-      (and (= :note-off type) owned?)
-      (let [state (update state :pad-overlay-pads disj voice-id)]
+      (and (= :note-off type) owner)
+      (let [state (update state :pad-overlay-pads disj owner)]
         (if present?
-          (overlay-transition options state {:type :pad-lift :voice-id voice-id} model envelope)
+          (overlay-transition options state {:type :pad-lift :voice-id owner} model envelope)
           {:state state}))
 
-      (and (= :axis type) owned?)
+      (and (= :axis type) owner)
       (if (and present? (#{:glide :slide} axis))
-        (overlay-transition options state (assoc event :type :pad-axis) model envelope)
+        (overlay-transition options state (assoc event :type :pad-axis :voice-id owner) model envelope)
         {:state state}))))
 
 (defn- display-presented [state view]
@@ -497,11 +507,14 @@
     (let [{decoder :state :keys [events]} (mpe-codec/advance zone (get-in state [:mpe :decoder]) bytes)]
       ;; A packet crossing an epoch can only settle physical ownership. It
       ;; cannot pick a swatch or launch a cue in the replacement show.
-      (reduce (fn [state {:keys [type voice-id]}]
-                (case type
-                  :note-on (update-in state [:controls :pad-overlay-pads] (fnil conj #{}) voice-id)
-                  :note-off (update-in state [:controls :pad-overlay-pads] disj voice-id)
-                  state))
+      (reduce (fn [state {:keys [type voice-id reason] :as event}]
+                (let [owner (mpe-pad-owner (:controls state) event)]
+                  (cond
+                    (and (= :note-on type) (nil? owner))
+                    (update-in state [:controls :pad-overlay-pads] (fnil conj #{}) voice-id)
+                    (and (= :note-off type) owner (not= :retrigger reason))
+                    (update-in state [:controls :pad-overlay-pads] disj owner)
+                    :else state)))
               (assoc-in state [:mpe :decoder] decoder) events))
     (if fallback (fallback state bytes envelope) state)))
 
@@ -679,14 +692,14 @@
                :stop (fn [state _model envelope _disconnected?]
                        (assoc (gesture/stop (:cue-gesture state) envelope) :state (reset-model state))))))))
 
-(defn- mpe-picker-input [options state {:keys [type channel note reason]}]
+(defn- mpe-picker-input [options state {:keys [type channel note reason] :as event}]
   (let [key [channel note]
         position (get (:mpe-note-cells options) note)]
     (cond
       (contains? (:picker-pads state) key)
       {:state (if (and (= :note-off type) (not= :retrigger reason)) (targets/release-pad state key) state)}
 
-      (and (:target-picker state) (= :note-on type) position)
+      (and (:target-picker state) (= :note-on type) position (not (mpe-pad-owner state event)))
       {:state (targets/pad state key position)})))
 
 (defn- mpe-overlay-member [notes options state bytes model envelope]
