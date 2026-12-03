@@ -363,10 +363,20 @@
                  :selected-instance (:selected-instance state)
                  :record? (some #(= :variation/record (button-bindings %)) (:buttons state))})
         next-selection (:state change selection)
-        result {:state (if (= selection next-selection) state
-                           (cond-> (browse-overlay state next-selection (:command-id envelope))
-                             (and next-selection (:pad-overlay-encoder state))
-                             (assoc :pad-overlay-encoder (:pad-overlay-encoder state))))
+        prior (:pad-overlay-projection state)
+        next-projection (when (and (not= selection next-selection) next-selection
+                                   (= :pad (:type event)) (:pad-overlay-presented state)
+                                   (:stable-pad-choices? prior))
+                          ((:project pad-overlay) next-selection model prior))
+        result {:state (cond
+                         (= selection next-selection) state
+                         (and (:stable-pad-choices? next-projection)
+                              (= (:view next-projection) (:pad-overlay-presented state)))
+                         (assoc state :pad-overlay next-selection :pad-overlay-projection next-projection)
+                         :else
+                         (cond-> (browse-overlay state next-selection (:command-id envelope))
+                           (and next-selection (:pad-overlay-encoder state))
+                           (assoc :pad-overlay-encoder (:pad-overlay-encoder state))))
                 :commands (mapv #(merge % (select-keys envelope [:show-id :epoch])) (:commands change))}
         owner (when (:encoder-sample? change)
                 (encoder-gesture/active state (:pad-overlay-encoder state)))]
@@ -760,9 +770,13 @@
                overlay-display (assoc :display-mode :parameters :pad-overlay overlay-display)
                frame (vary-meta assoc ::overlay-frame frame))
         frame-changed? (not= frame (:pad-overlay-frame controls))
+        keep-presented? (and (:stable-pad-choices? projection)
+                             (= (select-keys frame [:generation :identity])
+                                (select-keys (:pad-overlay-frame controls) [:generation :identity]))
+                             (= (:view projection) (:pad-overlay-presented selected)))
         selected (cond-> (assoc selected :selected-instance (:id instance) :last-display view)
                    pad-overlay (assoc :pad-overlay-frame frame :pad-overlay-projection projection)
-                   frame-changed? (dissoc :pad-overlay-presented))
+                   (and frame-changed? (not keep-presented?)) (dissoc :pad-overlay-presented))
         next-state (if (:controls state)
                      (cond-> (assoc state :controls selected)
                        (not (:cue-gesture controls)) (assoc-in [:mpe :selected-instance] (:id instance)))
@@ -850,6 +864,9 @@
   :variation/next-page and held :variation/record. The projection returns
   :view for admission and :display for feedback. Input gets the overlay state,
   a button action or pad position, the live model and presented choice context.
+  A projection with :stable-pad-choices? true keeps its previous receipt across
+  a draft redraw only when its pad choices, generation and show identity match.
+  Use this only when redraws leave the position and meaning of every pad intact.
   Optional :open-encoder takes the live model, selected instance ID, bound
   parameter and captured pad positions. A returned selection owns the grid
   until that encoder lifts, while regular encoder gestures continue to run.

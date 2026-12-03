@@ -105,6 +105,26 @@
                                            (assoc command :value [0 0])))))
     (is (= :target-unavailable (:code (propose show (assoc command :target level)))))))
 
+(deftest color-and-gradient-commits-use-typed-history
+  (let [red [1 0 0] blue [0 0 1]
+        solid [{:position 0 :color red}]
+        ramp [{:position 0 :color blue} {:position 1 :color red}]]
+    (doseq [[type before after invalid] [[:color red blue [0 0 2]]
+                                         [:gradient solid ramp (vec (reverse ramp))]]]
+      (testing (name type)
+        (let [target [:instance-param "1:1" :tint]
+              show (assoc-in (new-show 16) [:targets target]
+                             {:value before :generation 0 :schema {:type type}})
+              command {:op :history/set-vector :actor "push" :control-id "encoder-1"
+                       :target target :expected-value before :value after}
+              changed (apply! show command)
+              undone (navigate changed :history/undo)
+              redone (navigate undone :history/redo 1)]
+          (is (= [after before after] (map #(get-in % [:targets target :value]) [changed undone redone])))
+          (is (= 2 (count (get-in changed [:history :nodes]))))
+          (is (= :invalid-value (:code (propose show (assoc command :value invalid)))))
+          (is (= :history-conflict (:code (propose changed command)))))))))
+
 (deftest switching-equivalent-branches-only-moves-the-cursor
   (let [original (edit (new-show 16) push-level 0.5)
         alternate (edit (navigate original :history/undo)
