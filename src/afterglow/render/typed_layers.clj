@@ -181,7 +181,8 @@
   reproduce it. `fold` evaluates a subexpression without reads on the general
   path, so literals keep the general path's exact arithmetic."
   [transforms fold]
-  (when (and (seq transforms) (every? #(= :color (:attribute %)) transforms))
+  (when (and (seq transforms)
+             (every? #(and (= :color (:attribute %)) (not (:when-present? %))) transforms))
     (loop [state {:registers first-free :consts {} :code []}, remaining transforms, roots []]
       (if-let [{:keys [value]} (first remaining)]
         (let [start (count (:code state))]
