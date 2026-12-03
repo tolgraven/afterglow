@@ -1,6 +1,7 @@
 (ns afterglow.control.devices.session-test
   (:require [clojure.test :refer [deftest is testing]]
             [afterglow.control.model :as model]
+            [afterglow.control.devices.encoder-gesture :as gesture]
             [afterglow.control.devices.session :as session]
             [afterglow.control.devices.push-2 :as push]
             [afterglow.control.devices.push-3 :as push-3]
@@ -45,6 +46,26 @@
   h)
 
 (defn led-ack! [h] ((last @(:callbacks h)) [0xf0 0 0x21 0x1d 0 1 9 100 0xf7]))
+
+(deftest typed-device-gesture-keeps-its-target-through-a-detached-release
+  (let [target model/master-edit-target
+        begin (gesture/start {:touches {8 true}} :fader {:encoder 8 :edit-target target}
+                             {:command-id "first" :show-id :show :epoch 0} false)
+        first-command (first (:commands begin))
+        accepted (:state (gesture/acknowledge (:state begin) first-command {:status :accepted}))
+        sample (gesture/edit accepted (gesture/active accepted :fader) (constantly {:commands [{:value 0.6}]}))
+        detached (:command (first (gesture/detached-terminals
+                                    (assoc-in accepted [:encoder-gestures :fader :final-sample]
+                                              {:sequence 1 :value 0.6}))))
+        next-begin (gesture/start {:touches {8 true}} :fader {:encoder 8 :edit-target target}
+                                  {:command-id "next" :show-id :show :epoch 0} false)
+        waiting (:state (gesture/acknowledge (:state next-begin) (first (:commands next-begin))
+                                            {:status :rejected :code :gesture-end-pending :detached-gesture detached}))
+        show (assoc-in (initial-model) [:control :edit-history :open target] {:control-id :fader :gesture-id "first"})]
+    (is (= target (:edit-target first-command) (:edit-target (first (:commands sample))) (:edit-target detached)))
+    (is (= {:sequence 1 :value 0.6} (:final-sample detached)))
+    (is (nil? (gesture/resume-begins waiting show #{} nil)))
+    (is (= target (:edit-target (first (:commands (gesture/resume-begins waiting (initial-model) #{} nil))))))))
 
 (def ^:private grid-captures
   {:push-2 {:held [0x90 36] :latched [0x90 37] :blackout [0xb0 85 127]

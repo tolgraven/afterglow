@@ -104,7 +104,8 @@
         response (cond
                    stale? {:status :rejected :reason :stale-epoch}
                    detached {:status :rejected :code :gesture-end-pending
-                             :detached-gesture (select-keys detached [:show-id :epoch :control-id :gesture-id :instance-id :param])}
+                             :detached-gesture (select-keys detached [:show-id :epoch :control-id :gesture-id
+                                                                     :instance-id :param :edit-target])}
                    (and gesture? (#{:gesture/end :gesture/cancel} op))
                    ;; Preserve feedback and continue releasing other controls.
                    (try (dispatch! command)

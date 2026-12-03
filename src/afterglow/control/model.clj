@@ -381,6 +381,18 @@
      :events [{:type :instance/launched :instance instance}]
      :result {:instance-id id}}))
 
+(def master-edit-target
+  "The shared history address for the show master level."
+  [:show-master :show :level])
+
+(defn set-master-level
+  "Validate and write the master level without an envelope or receipt. Used
+  by an admitted command or by a host's history write hook."
+  [model value]
+  (require! (and (params/finite-number? value) (<= 0 value 1))
+            :invalid-value "Master must be in [0,1]")
+  {:model (assoc model :master value) :events [{:type :master/changed :value value}]})
+
 (defn- apply-operation [model {:keys [op] :as command}]
   (case op
     (:effect-selection/configure :effect-selection/toggle) (effect-selection/apply-operation model command)
@@ -494,9 +506,7 @@
       {:model (assoc-in model [:instances id :params k] value)
        :events [{:type :param/changed :instance-id id :param k :value value}]})
     :master/set
-    (do (require! (and (params/finite-number? (:value command)) (<= 0 (:value command) 1))
-                  :invalid-value "Master must be in [0,1]")
-        {:model (assoc model :master (:value command)) :events [{:type :master/changed :value (:value command)}]})
+    (set-master-level model (:value command))
     :blackout/set
     (do (require! (instance? Boolean (:value command)) :invalid-value "Blackout must be boolean")
         {:model (assoc model :blackout? (:value command)) :events [{:type :blackout/changed :value (:value command)}]})
@@ -788,15 +798,15 @@
              (get-in model [:control :edit-history :open] {})))
 
 (defn- track-external-write [model {:keys [op instance-id param] :as command} result]
-  (if (and (= :param/set op) (get-in model [:control :edit-history :generations]))
-    (let [target (parameter-target command)
-          path [:control :edit-history :generations target]
-          value-path [:instances instance-id :params param]]
-      (if (and (some? (get-in model path))
-               (not= (get-in model value-path) (get-in (:model result) value-path)))
-        (update-in result (into [:model] path) inc)
-        result))
-    result))
+  (let [tracked (get-in model [:control :edit-history :generations])
+        [target path] (when (seq tracked)
+                        (case op
+                          :param/set [(parameter-target command) [:instances instance-id :params param]]
+                          :master/set [master-edit-target [:master]]
+                          nil))]
+    (if (and (some? (get tracked target)) (not= (get-in model path) (get-in (:model result) path)))
+      (update result :model touch-edit-target target)
+      result)))
 
 (defn- receipt [model command status]
   {:command-id (:command-id command) :show-id (:show-id model)
