@@ -233,10 +233,13 @@
         (if (= ::missing value) {:state state :commands []}
             (write-touched-parameter state selection value))))))
 
-(defn- press-pad [grid state event model envelope]
+(defn- press-pad [options grid state event model envelope]
   (if-let [cue (cue-at state model (:note event))]
-    (let [mode (or (:launch-mode cue) (when (:held cue) :held) :persistent)
-          mode (if (and (= :held mode) (:shift? state)) :persistent mode)
+    (let [authored-mode (or (:launch-mode cue) (when (:held cue) :held) :persistent)
+          mode (cond
+                 (launch/requires-hold? options model cue) :held
+                 (and (= :held authored-mode) (:shift? state)) :persistent
+                 :else authored-mode)
           effect (if-let [version (:effect-version cue)]
                    (or (get-in model [:registry :versions [:effects (:effect-id cue) version]])
                        (let [current (get-in model [:registry :effects (:effect-id cue)])]
@@ -346,7 +349,7 @@
         {:state (-> state (update :display-buttons (fnil conj #{}) controller)
                     (display/apply-action model action))}))))
 
-(defn- input [device-id grid operator-gestures? modifier-key parameter-editor state event model envelope]
+(defn- input [options device-id grid operator-gestures? modifier-key parameter-editor state event model envelope]
   (let [state (selected-state state model)
         display-input (display-button state model event)]
    (cond
@@ -384,7 +387,7 @@
     (if (:record? state) (preset-command state model)
         (component-button state model (- (:controller event) 20)))
     (and (= :note-on (:type event)) (codec/pad-coordinates (:note event)))
-    (or (picker-pad state model (:note event)) (press-pad grid state event model envelope))
+    (or (picker-pad state model (:note event)) (press-pad options grid state event model envelope))
     (= :note-off (:type event)) (release-pad state (:note event) envelope)
     (= :poly-pressure (:type event)) (pressure-pad state event model)
     (and (= :control-change (:type event)) (<= 71 (:controller event) 78))
@@ -702,6 +705,8 @@
   without touch use ordinary control after a short release tail.
   :active-cue-grid? enables Select and Duplicate to open separate active
   instance modes, with Page Left/Right for pagination.
+  Optional :requires-held-launch? is a pure predicate of model and cue. A
+  matching cue uses the held gesture even while Shift is down.
   Optional :pad-overlay is a host projection and input pair. :project takes
   local overlay state, the model and its prior projection; return :colors by
   pad coordinate and a :view, or nil to dismiss. :input takes local overlay
@@ -784,7 +789,7 @@
                   :else (or (active-grid-input state event model)
                             (if (and (:target-picker state) x)
                               {:state (targets/pad state (:note event) [x y])}
-                              (targets/launch state (input device-id grid (true? operator-gestures?)
+                              (targets/launch state (input options device-id grid (true? operator-gestures?)
                                                            modifier-key parameter-editor state event model envelope)))))))
      :feedback (partial feedback device-id timeout-ms led-batch-size pad-overlay encoder-overlay)
      :stop (partial stop device-id)

@@ -2,6 +2,12 @@
   "Route Push pad launches through the show owner's optional musical grid."
   (:require [afterglow.time :as time]))
 
+(defn requires-hold?
+  "Whether the host requires this cue's pad to own a momentary launch."
+  [options model cue]
+  (when-let [requires-hold? (:requires-held-launch? options)]
+    (requires-hold? model cue)))
+
 (defn grid [options]
   (let [grid (get options :launch-grid :off)]
     (when-not (= :off grid)

@@ -101,7 +101,9 @@
     (if (get-in state [:pads key])
       {:state state}
       (if-let [cue (cue-at state model (:control-id event))]
-        (let [mode (or (:launch-mode options) (:launch-mode cue) (when (:held cue) :held) :persistent)
+        (let [mode (if (launch/requires-hold? options model cue)
+                     :held
+                     (or (:launch-mode options) (:launch-mode cue) (when (:held cue) :held) :persistent))
               token (:command-id envelope)
               active (last (filter #(= (:id cue) (:cue-id %)) (views/active-instances model)))
               state (-> state
@@ -858,7 +860,10 @@
   or lift. A turn can return {:state selection}; lift can return :commands.
   The overlay requires Poly or Mono Aftertouch, captured pads, a cycle button
   and a display which receipts presentation via control.display/presented!.
-  :launch-grid optionally routes pad launches to a musical grid owned by the host."
+  :launch-grid optionally routes pad launches to a musical grid owned by the host.
+  Optional :requires-held-launch? is a pure predicate of model and cue. A
+  matching cue uses the held gesture immediately, before the launch-mode
+  override or an expressive tap/hold decision."
   [options]
   (doseq [key [:cue-gestures? :operator-gestures?] :when (contains? options key)]
     (valid! (boolean? (get options key)) "Gesture opt-in must be boolean" {:option key}))
