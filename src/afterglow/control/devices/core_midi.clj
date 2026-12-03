@@ -22,8 +22,9 @@
 
 (defn- fail-bridge! [{:keys [ended pending listeners ^ThreadPoolExecutor dispatch ^Process process]} reason]
   (when (compare-and-set! ended nil reason)
-    (when-let [{:keys [done]} @pending] (deliver done {:error reason}))
+    ;; A caller that wakes from the terminal reply can immediately retry.
     (reset! listeners {})
+    (when-let [{:keys [done]} @pending] (deliver done {:error reason}))
     (.shutdownNow dispatch)
     (when (.isAlive process) (.destroyForcibly process))))
 
@@ -77,12 +78,13 @@
 (defn- request! [{:keys [^Writer writer gate pending counter ended] :as bridge} fields register!]
   ;; One command is in flight. Replies and MIDI callbacks are consumed on separate threads.
   (locking gate
-    (when-not (running? bridge)
-      (throw (failure (or @ended :midi/helper-exited) "The CoreMIDI bridge has stopped")))
     (let [id (swap! counter inc)
           done (promise)]
+      ;; An EOF after the liveness read must be able to resolve this command.
       (reset! pending {:id id :rows (atom []) :done done})
       (try
+        (when-not (running? bridge)
+          (throw (failure (or @ended :midi/helper-exited) "The CoreMIDI bridge has stopped")))
         (when register! (register! id))
         (try (.write writer (str (str/join " " (cons id fields)) "\n"))
              (.flush writer)
@@ -171,6 +173,19 @@
       (throw (failure :midi/invalid-message "CoreMIDI requires one complete MIDI message")))
     (.formatHex hex (byte-array (map unchecked-byte bytes)))))
 
+(defn- observe-connection! [{:keys [bridge lease]} invalidate!]
+  (let [{:keys [ended listeners]} bridge
+        key (Object.)
+        wake! #(try (invalidate!) (catch Exception _))]
+    (add-watch ended key (fn [_ _ before after] (when (not= before after) (wake!))))
+    (add-watch listeners key
+               (fn [_ _ before after]
+                 (when (and (nil? @ended) (not= (contains? before lease) (contains? after lease)))
+                   (wake!))))
+    (fn []
+      (remove-watch ended key)
+      (remove-watch listeners key))))
+
 (defn- transport [acquire! {:keys [input-port-id output-port-id input-index output-index
                                   expected-input-name expected-output-name batch-size batch-pause-ms]
                            :or {batch-size 10 batch-pause-ms 5}}]
@@ -195,6 +210,13 @@
                             (swap! (:listeners bridge) assoc lease {:receive! receive! :parser (atom stream/empty-stream)})))
                 {:bridge bridge :lease @id :output? (some? output) :resolved-ports resolved}
                 (catch Exception error (swap! (:listeners bridge) dissoc @id) (throw error)))))
+   :connection-status (fn [{:keys [bridge lease]}]
+                        (let [active? (contains? @(:listeners bridge) lease)
+                              reason @(:ended bridge)]
+                          (if (and active? (nil? reason))
+                            {:state :connected}
+                            {:state :disconnected :reason (or reason :midi/closed-lease)})))
+   :observe-connection! observe-connection!
    :send! (fn [{:keys [bridge lease output?]} messages]
             (when-not output? (throw (failure :midi/no-output "No CoreMIDI output is configured")))
             (when-not (contains? @(:listeners bridge) lease)

@@ -24,7 +24,11 @@
   source names. Each adapter supplies :defaults and :transport (called with
   settings, now-ms and run-id). Optional handlers subscribe through :events.
   MIDI, Beat Link and Ableton Link factories take settings and now-ms.
-  A MIDI handle may report the :resolved-ports actually acquired."
+  A MIDI handle may report the :resolved-ports actually acquired. A MIDI
+  transport can supply a side-effect-free :connection-status function that
+  projects the health of its exact handle. Optional :observe-connection! takes
+  that handle and an invalidation callback, and returns a detach function.
+  The callback only signals status readers and must not perform transport IO."
   ([] (create-manager {}))
   ([options]
    (let [options (merge {:now-ms now-ms :midi-factory midi/transport :beat-link-factory dj/transport
@@ -55,12 +59,16 @@
       (swap! (:binding-generation run) inc))))
 
 (defn status [manager]
-  (let [{:keys [closed? config status peers metrics last-error active] :as state} @(:state manager)]
+  (let [{:keys [closed? config status peers metrics last-error active] :as state} @(:state manager)
+        {midi-transport :transport midi-handle :handle midi-closed? :closed?} (some-> active :resources deref :midi)
+        connection-status (:connection-status midi-transport)]
     (reduce (fn [result adapter]
               (if-let [project (:status adapter)] (merge result (project state)) result))
-            {:closed? closed? :state status :running? (= :running status) :active? (boolean active)
-             :config config :peers (vec (sort-by (juxt :device-number :address) (vals peers)))
-             :metrics metrics :last-error last-error}
+            (cond-> {:closed? closed? :state status :running? (= :running status) :active? (boolean active)
+                     :config config :peers (vec (sort-by (juxt :device-number :address) (vals peers)))
+                     :metrics metrics :last-error last-error}
+              (and connection-status (not @midi-closed?))
+              (assoc :midi-connection (connection-status midi-handle)))
             (vals (:adapters manager)))))
 
 (defn configure! [manager config]
@@ -109,8 +117,10 @@
         (fail! :invalid-event "Unknown synchronization event")))))
 
 (defn- close-resources! [run]
-  (doseq [[_ {:keys [transport handle closed?]}] (reverse (seq @(:resources run)))]
-    (when (compare-and-set! closed? false true) (try ((:close! transport) handle) (catch Exception _)))))
+  (doseq [[_ {:keys [transport handle closed? stop-observing!]}] (reverse (seq @(:resources run)))]
+    (when (compare-and-set! closed? false true)
+      (when stop-observing! (try (stop-observing!) (catch Exception _)))
+      (try ((:close! transport) handle) (catch Exception _)))))
 
 (defn- validate-callbacks! [callbacks]
   (when-not (and (ifn? (:events! callbacks))
@@ -158,6 +168,13 @@
                #(prepare-state (assoc % :active run :status :starting :metrics {} :last-error nil) (:adapters manager) :start))
         run))))
 
+(defn- invalidate-midi-status! [manager run closed?]
+  (swap! (:state manager)
+         (fn [state]
+           (if (and (identical? run (:active state)) (not @closed?) (not @(:cancelled? run)))
+             (update state ::midi-status-revision (fnil inc 0))
+             state))))
+
 (defn- open-resources! [manager run config]
   (let [{:keys [adapters options]} manager
         now! (:now-ms options)]
@@ -167,8 +184,12 @@
             transport (if-let [adapter (get adapters kind)]
                         ((:transport adapter) settings now! (:id run))
                         ((get options (keyword (str (name kind) "-factory"))) settings now!))
-            handle ((:open! transport) #(queue! manager run %))]
-        (swap! (:resources run) assoc kind {:transport transport :handle handle :closed? (atom false)})
+            handle ((:open! transport) #(queue! manager run %))
+            closed? (atom false)]
+        (swap! (:resources run) assoc kind {:transport transport :handle handle :closed? closed?})
+        (when-let [observe! (and (= kind :midi) (:observe-connection! transport))]
+          (let [detach! (observe! handle #(invalidate-midi-status! manager run closed?))]
+            (swap! (:resources run) assoc-in [kind :stop-observing!] detach!)))
         (when-let [ports (and (= kind :midi) (not-empty (:resolved-ports handle)))]
           (locking (:lock manager)
             (when (identical? run (:active @(:state manager)))
