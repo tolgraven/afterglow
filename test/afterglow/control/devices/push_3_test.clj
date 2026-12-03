@@ -459,6 +459,52 @@
         (is (= [:latched :held] (launches)))
         (finally (session/close! device))))))
 
+(deftest presented-mpe-palette-diagnoses-unmapped-notes-without-changing-ownership
+  (doseq [gestures? [false true]]
+    (let [frame (atom nil)
+          display {:presentation-receipts? true :open! (constantly :capture)
+                   :render! (fn [_ view] (reset! frame view)) :close! (constantly nil)}
+          options (-> (overlay-options display)
+                      (assoc :expression-mode :mpe :cue-gestures? gestures?
+                             :zone {:manager-channel 0 :member-channels [1 2]}
+                             :mpe-note-cells {40 [0 0] 41 [1 0]} :note-cues {42 :held})
+                      (assoc-in [:layout :encoder-touches :level :channel] 8)
+                      (assoc-in [:pad-overlay :open-encoder]
+                                (fn [_ id _ _] {:layout :palette :instance-id id})))
+          {:keys [log receive device]} (harness options)
+          diagnostics #(-> (session/snapshot device) :local :mpe :diagnostics)
+          owner #(-> (session/snapshot device) :local :controls :pad-overlay-pads)
+          entry {:code :unmapped-overlay-note :note 42 :channel 1}]
+      (try
+        (session/open! device)
+        (@receive [0x92 41 127])
+        (@receive [0x98 9 127])
+        (let [initial-diagnostics (diagnostics)
+              initial-commands @log]
+          (@receive [0x91 42 100])
+          (presentation/presented! @frame)
+          (@receive [0x91 42 100])
+          (is (= initial-diagnostics (diagnostics)))
+          (@receive [0x81 42 0])
+          ;; Note 40 is mapped but absent from this palette's displayed choices.
+          (@receive [0x91 40 100])
+          (@receive [0x81 40 0])
+          (is (= initial-diagnostics (diagnostics)))
+          (@receive [0x91 42 100])
+          (is (= [entry] (filterv #(= :unmapped-overlay-note (:code %)) (diagnostics))))
+          (is (= #{[1 42]} (into #{} (map #(subvec % 0 2)) (owner))))
+          (@receive [0x91 42 100])
+          (@receive [0xe1 127 127])
+          (@receive [0xb1 74 40])
+          (@receive [0x88 9 0])
+          (presentation/presented! @frame)
+          (@receive [0x91 42 100])
+          (@receive [0x81 42 0])
+          (is (= [entry] (filterv #(= :unmapped-overlay-note (:code %)) (diagnostics))))
+          (is (empty? (owner)))
+          (is (= initial-commands @log)))
+        (finally (session/close! device))))))
+
 (deftest captured-buttons-select-pages-without-launching-cues
   (let [config (assoc options :button-bindings {:blackout :display/pages :right [:display/select-page 1]})
         profile (push/profile config)

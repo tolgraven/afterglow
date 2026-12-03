@@ -460,7 +460,7 @@
           (when (and (= channel owner-channel) (= note owner-note)) voice-id))
         (:pad-overlay-pads state)))
 
-(defn- overlay-mpe-input [options state {:keys [type voice-id note axis reason] :as event} model envelope]
+(defn- overlay-mpe-input [options state {:keys [type voice-id channel note axis reason] :as event} model envelope]
   (let [position (get (:mpe-note-cells options) note)
         present? (:pad-overlay-presented state)
         owner (mpe-pad-owner state event)]
@@ -474,7 +474,9 @@
       (let [state (update state :pad-overlay-pads (fnil conj #{}) voice-id)]
         (if (and position present? (some #(= position (:position %)) (get-in state [:pad-overlay-frame :display :cells])))
           (overlay-transition options state {:type :pad :position position :voice-id voice-id} model envelope)
-          {:state state}))
+          (cond-> {:state state}
+            (and present? (nil? position))
+            (assoc :diagnostic {:code :unmapped-overlay-note :note note :channel channel}))))
 
       (and (= :note-off type) owner)
       (let [state (update state :pad-overlay-pads disj owner)]
@@ -486,6 +488,11 @@
       (if (and present? (#{:glide :slide} axis))
         (overlay-transition options state (assoc event :type :pad-axis :voice-id owner) model envelope)
         {:state state}))))
+
+(defn- apply-mpe-control-result [state commands {controls :state emitted :commands :keys [diagnostic]}]
+  {:state (cond-> (assoc state :controls controls)
+            diagnostic (update :mpe mpe/diagnose [diagnostic]))
+   :commands (into commands emitted)})
 
 (defn- display-presented [state view]
   (let [{:keys [generation projection display] :as frame} (::overlay-frame (meta view))]
@@ -708,7 +715,7 @@
               (let [controls (:controls state)]
                 (if-let [result (or (mpe-picker-input options controls event)
                                     (overlay-mpe-input options controls event model envelope))]
-                  {:state (assoc state :controls (:state result)) :commands (into commands (:commands result))}
+                  (apply-mpe-control-result state commands result)
                   (let [note-state (merge (:mpe state) (select-keys controls [:page-id :origin]))
                         result ((:input-event notes) note-state event model envelope)
                         routed (targets/launch controls (assoc result :state controls))]
@@ -782,7 +789,7 @@
 (defn- mpe-gesture-member [options zone state bytes model envelope]
   (let [{decoder :state :keys [events diagnostics]} (mpe-codec/advance zone (get-in state [:mpe :decoder]) bytes)
         state (-> state (assoc-in [:mpe :decoder] decoder)
-                  (update-in [:mpe :diagnostics] #(vec (take-last 32 (into % diagnostics)))))]
+                  (update :mpe mpe/diagnose diagnostics))]
     (reduce (fn [{:keys [state commands]} {:keys [type voice-id note axis value reason] :as event}]
               (let [controls (:controls state)
                     result (or (when (:pad-overlay options)
@@ -797,7 +804,7 @@
                                           model envelope)
                              :axis (gesture-axis options controls voice-id axis value model envelope)
                              {:state controls}))]
-                {:state (assoc state :controls (:state result)) :commands (into commands (:commands result))}))
+                (apply-mpe-control-result state commands result)))
             {:state state :commands []} events)))
 
 (defn- mpe-gesture-profile [options]
@@ -975,9 +982,11 @@
   Optional :edit-encoder receives the selection and its owning encoder's turn
   or lift. A turn can return {:state selection}; lift can return :commands.
   MPE uses captured :mpe-note-cells and passes :voice-id on a :pad press and
-  subsequent :pad-axis and :pad-lift events. Poly and Mono Aftertouch use
-  :layout :pads. All modes require a captured cycle button and a display which
-  receipts presentation via control.display/presented!.
+  subsequent :pad-axis and :pad-lift events. With a presented overlay, an
+  uncaptured note remains consumed until lift and reports :unmapped-overlay-note
+  under [:local :mpe :diagnostics] in the session snapshot. Poly and Mono
+  Aftertouch use :layout :pads. All modes require a captured cycle button and
+  a display which receipts presentation via control.display/presented!.
   :launch-grid optionally routes pad launches to a musical grid owned by the host.
   Optional :requires-held-launch? is a pure predicate of model and cue. A
   matching cue uses the held gesture immediately, before the launch-mode

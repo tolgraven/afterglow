@@ -15,7 +15,9 @@
 
 (defn- initial [] {:decoder (codec/initial-state) :voices {} :holds {} :diagnostics []})
 
-(defn- diagnose [state entries]
+(defn diagnose
+  "Keep the most recent diagnostics in this device's local MPE state."
+  [state entries]
   (update state :diagnostics #(vec (take-last 32 (into % entries)))))
 
 (defn- cue-id [options state model note]
