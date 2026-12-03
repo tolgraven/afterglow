@@ -18,6 +18,53 @@
     (is (= {:center 1.0 :rim 1.0} (:weights (field/positions (dissoc volume :strength :falloff) fixtures))))
     (is (empty? (:weights (field/positions (assoc volume :selection #{:beam}) fixtures))))))
 
+(deftest fixture-origins-keep-inclusive-sphere-boundaries
+  (let [fixtures [{:id :center :position [0.0 -0.0 0.0]}
+                  {:id :inner :position [0.0 (Math/nextDown 1.0) 0.0]}
+                  {:id :axis-rim :position [0.0 1.0 0.0]}
+                  {:id :diagonal-rim :position [0.6 0.8 0.0]}
+                  {:id :outer :position [0.0 (Math/nextUp 1.0) 0.0]}
+                  {:id :far :position [0.0 Double/MAX_VALUE 0.0]}
+                  {:id :mixed :position [0.0 1/2 0.25M]}]
+        rig (geometry/prepare-rig fixtures)
+        sphere {:shape :sphere :position [0.0 0.0 0.0] :radius 1.0}
+        variants [sphere (assoc sphere :scale [1 1 1] :translation [0.0 -0.0 0.0])]
+        prepare shape/prepare]
+    (doseq [volume variants]
+      (let [checked (atom [])
+            expected (into #{} (keep (fn [{:keys [id position]}]
+                                       (when (geometry/inside? volume position) id))) fixtures)]
+        (is (= #{:center :inner :axis-rim :diagonal-rim :mixed} expected))
+        (with-redefs [shape/prepare (fn [spec]
+                                     (let [{:keys [inside?] :as plan} (prepare spec)]
+                                       (assoc plan :inside? (fn [point]
+                                                             (swap! checked conj point)
+                                                             (inside? point)))))]
+          (is (= expected (geometry/fixtures-in rig volume))))
+        (is (= (into #{} (map :position) (remove #(#{:center :far} (:id %)) fixtures))
+               (set @checked)))))))
+
+(deftest fixture-origins-retain-the-reference-for-other-spheres-and-shapes
+  (let [fixtures [{:id :center :position [0.0 0.0 0.0]}
+                  {:id :tiny :position [0.0 Double/MIN_VALUE 0.0]}
+                  {:id :offset :position [0.0 0.0 0.5]}
+                  {:id :rim :position [1.0 0.0 0.0]}
+                  {:id :far :position [0.0 1.0e180 0.0]}]
+        rig (geometry/prepare-rig fixtures)
+        sphere {:shape :sphere :position [0.0 0.0 0.0] :radius 1.0}]
+    (doseq [volume [(assoc sphere :translation [0.0 0.0 0.5])
+                    (assoc sphere :scale [1.0 2.0 3.0])
+                    (assoc sphere :radius 0.0)
+                    (assoc sphere :radius Double/MIN_VALUE)
+                    (assoc sphere :radius 1.0e180)
+                    (assoc sphere :radius 1M :position [0 0 0])
+                    (assoc sphere :shape :ball)
+                    {:shape :difference :parts [sphere (assoc sphere :radius 0.25)]}]]
+      (let [{:keys [inside? bounds]} (shape/prepare volume)
+            expected (into #{} (keep (fn [[id point]] (when (inside? point) id)))
+                           (geometry/candidates rig bounds))]
+        (is (= expected (geometry/fixtures-in rig volume)) (pr-str volume))))))
+
 (deftest packed-position-admission-retains-inclusive-x-ranked-rows
   (let [a [0.0 -0.0 1.0]
         b [0.0 0.0 -1.0]
