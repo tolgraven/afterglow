@@ -220,13 +220,18 @@
                        (when closed? (throw (failure :midi/closed-provider "The CoreMIDI provider is closed")))
                        (if (and bridge (running? bridge)) bridge
                            (do (when bridge (stop-child! bridge))
-                               (let [next (launch-ready! executable)]
-                                 (swap! owner assoc :bridge next)
-                                 next))))))]
+                               (try
+                                 (let [next (launch-ready! executable)]
+                                   (swap! owner assoc :bridge next :startup-failure nil)
+                                   next)
+                                 (catch clojure.lang.ExceptionInfo error
+                                   (swap! owner assoc :bridge nil :startup-failure (:reason (ex-data error)))
+                                   (throw error))))))))]
     {:list-ports! #(list-ports! (acquire!))
      :transport #(transport acquire! %)
-     :status (fn [] (let [{:keys [closed? bridge]} @owner]
+     :status (fn [] (let [{:keys [closed? bridge startup-failure]} @owner]
                 (cond closed? {:state :closed}
+                      startup-failure {:state :failed :reason startup-failure}
                       (nil? bridge) {:state :idle}
                       (running? bridge) {:state :running :leases (count @(:listeners bridge))}
                       :else {:state :failed :reason (or @(:ended bridge) :midi/helper-exited)})))
