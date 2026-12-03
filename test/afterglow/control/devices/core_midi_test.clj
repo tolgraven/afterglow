@@ -49,6 +49,8 @@
                         "        900400)\n"
                         "          printf '%s ok\\n' \"$req\"\n"
                         "          i=0; while [ \"$i\" -lt 270 ]; do printf 'event %s e00020\\n' \"$a\"; i=$((i+1)); done ;;\n"
+                        "        900500) removed=$a; active=$((active-1)); printf 'retired %s\\n%s ok\\n' \"$removed\" \"$req\" ;;\n"
+                        "        900600) printf 'retired %s\\nretired %s\\n%s ok\\n' \"$removed\" \"$removed\" \"$req\" ;;\n"
                         "        *) printf '%s ok\\n' \"$req\"; printf 'event %s f07e01f8\\nevent %s 0602f7903c643d00\\n' \"$a\" \"$a\" ;;\n"
                         "      esac ;;\n"
                         "    close)\n"
@@ -142,6 +144,56 @@
           (finally
             (deliver release :released)
             (sync/close! manager)
+            (close!)))))))
+
+(deftest removed-endpoint-retires-only-its-active-lease
+  (with-helper
+    (fn [executable _]
+      (let [{:keys [transport status stats! close!]} (core-midi/provider executable)
+            duplex (transport {:input-port-id "coremidi:12" :output-port-id "coremidi:13"})
+            observer (transport {:output-port-id "coremidi:13"})
+            marker ((:open! observer) identity)
+            changes (LinkedBlockingQueue.)
+            opened (LinkedBlockingQueue.)
+            disconnected {:state :disconnected :reason :midi/endpoint-removed}
+            manager (sync/create-manager
+                     {:config {:midi {:enabled? true :input-port-id "coremidi:12" :output-port-id "coremidi:13"}}
+                      :midi-factory
+                      (fn [config now-ms]
+                        (let [{open-clock! :open! :as clock} (core-midi/clock-transport (constantly duplex) config now-ms)]
+                          (assoc clock :open! (fn [receive!]
+                                                (let [handle (open-clock! receive!)]
+                                                  (.offer opened handle)
+                                                  handle)))))})
+            callbacks {:events! identity}]
+        (try
+          (sync/start! manager callbacks)
+          (is (session/flush! manager))
+          (let [original (.poll opened 2 TimeUnit/SECONDS)]
+            (is (= {:state :connected} (:midi-connection (sync/status manager))))
+            (add-watch (:state manager) ::loss
+                       (fn [_ _ _ _]
+                         (.offer changes (or (:midi-connection (sync/status manager)) :no-lease))))
+            ((:send! duplex) original [[0x90 5 0]])
+            (is (= disconnected (.poll changes 2 TimeUnit/SECONDS)))
+            (is (= disconnected (:midi-connection (sync/status manager))))
+            (is (= :midi/closed-lease (reason #((:send! duplex) original [[0xf8]]))))
+            (is (= {:state :connected} ((:connection-status observer) marker)))
+            (is (= {:state :running :leases 1} (status)))
+            (is (= {:native-leases 1 :native-drops 0} (stats!)))
+            (is (:stopped? (sync/stop! manager)))
+            (is (= {:native-leases 1 :native-drops 0} (stats!)))
+            (sync/start! manager callbacks)
+            (is (session/flush! manager))
+            (let [replacement (.poll opened 2 TimeUnit/SECONDS)]
+              (is (identical? (:bridge original) (:bridge replacement)))
+              (is (not= (:lease original) (:lease replacement)))
+              ((:send! observer) marker [[0x90 6 0]])
+              (is (= {:state :connected} (:midi-connection (sync/status manager))))
+              (is (= {:native-leases 2 :native-drops 0} (stats!)))))
+          (finally
+            (sync/close! manager)
+            ((:close! observer) marker)
             (close!)))))))
 
 (deftest native-midi-packets-form-ordered-messages

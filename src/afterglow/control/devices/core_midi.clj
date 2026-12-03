@@ -79,6 +79,11 @@
   (let [[first-word second-word & payload] (str/split line #" ")]
     (case first-word
       "event" (input-event! bridge (parse-long second-word) (first payload))
+      "retired" (let [lease (parse-long second-word)]
+                  (when-not (and (pos-int? lease) (empty? payload))
+                    (throw (failure :midi/helper-protocol "Invalid CoreMIDI lease retirement")))
+                  (when-let [input (get @(:listeners bridge) lease)]
+                    (disarm! bridge lease input :midi/endpoint-removed)))
       "loss" (fail-bridge! bridge :midi/stream-lost)
       (when-let [{:keys [id rows done]} @pending]
         (when (= id (parse-long first-word))
