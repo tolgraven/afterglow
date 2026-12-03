@@ -1,0 +1,682 @@
+[
+  {
+    "state": "untouched",
+    "mode": "parameters",
+    "filename": "untouched-parameters.png",
+    "width": 960,
+    "height": 160,
+    "slots": [
+      {
+        "index": 0,
+        "empty": true,
+        "touched": false,
+        "label": "—",
+        "x": 0
+      },
+      {
+        "index": 1,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Z",
+        "x": 120
+      },
+      {
+        "index": 2,
+        "empty": true,
+        "touched": false,
+        "label": "—",
+        "x": 240
+      },
+      {
+        "index": 3,
+        "empty": true,
+        "touched": false,
+        "label": "—",
+        "x": 360
+      },
+      {
+        "index": 4,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Y",
+        "x": 480
+      },
+      {
+        "index": 5,
+        "empty": true,
+        "touched": false,
+        "label": "—",
+        "x": 600
+      },
+      {
+        "index": 6,
+        "empty": false,
+        "touched": false,
+        "label": "Level",
+        "x": 720
+      },
+      {
+        "index": 7,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Z",
+        "x": 840
+      }
+    ]
+  },
+  {
+    "state": "untouched",
+    "mode": "room",
+    "filename": "untouched-room.png",
+    "width": 960,
+    "height": 160,
+    "slots": [
+      {
+        "index": 0,
+        "empty": true,
+        "touched": false,
+        "x": 0
+      },
+      {
+        "index": 1,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Z",
+        "value": "0.75",
+        "x": 120
+      },
+      {
+        "index": 2,
+        "empty": true,
+        "touched": false,
+        "x": 240
+      },
+      {
+        "index": 3,
+        "empty": true,
+        "touched": false,
+        "x": 360
+      },
+      {
+        "index": 4,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Y",
+        "value": "0.5",
+        "x": 480
+      },
+      {
+        "index": 5,
+        "empty": true,
+        "touched": false,
+        "x": 600
+      },
+      {
+        "index": 6,
+        "empty": false,
+        "touched": false,
+        "label": "Level",
+        "value": "0.7",
+        "x": 720
+      },
+      {
+        "index": 7,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Z",
+        "value": "0.75",
+        "x": 840
+      }
+    ]
+  },
+  {
+    "state": "first-z",
+    "mode": "parameters",
+    "filename": "first-z-parameters.png",
+    "width": 960,
+    "height": 160,
+    "slots": [
+      {
+        "index": 0,
+        "empty": true,
+        "touched": false,
+        "label": "—",
+        "x": 0
+      },
+      {
+        "index": 1,
+        "empty": false,
+        "touched": true,
+        "label": "Offset",
+        "component": "Z",
+        "value": "0.875",
+        "x": 120
+      },
+      {
+        "index": 2,
+        "empty": true,
+        "touched": false,
+        "x": 240
+      },
+      {
+        "index": 3,
+        "empty": true,
+        "touched": false,
+        "x": 360
+      },
+      {
+        "index": 4,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Y",
+        "x": 480
+      },
+      {
+        "index": 5,
+        "empty": true,
+        "touched": false,
+        "label": "—",
+        "x": 600
+      },
+      {
+        "index": 6,
+        "empty": false,
+        "touched": false,
+        "label": "Level",
+        "x": 720
+      },
+      {
+        "index": 7,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Z",
+        "x": 840
+      }
+    ]
+  },
+  {
+    "state": "first-z",
+    "mode": "room",
+    "filename": "first-z-room.png",
+    "width": 960,
+    "height": 160,
+    "slots": [
+      {
+        "index": 0,
+        "empty": true,
+        "touched": false,
+        "x": 0
+      },
+      {
+        "index": 1,
+        "empty": false,
+        "touched": true,
+        "label": "Offset",
+        "component": "Z",
+        "value": "0.875",
+        "x": 120
+      },
+      {
+        "index": 2,
+        "empty": true,
+        "touched": false,
+        "x": 240
+      },
+      {
+        "index": 3,
+        "empty": true,
+        "touched": false,
+        "x": 360
+      },
+      {
+        "index": 4,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Y",
+        "value": "0.5",
+        "x": 480
+      },
+      {
+        "index": 5,
+        "empty": true,
+        "touched": false,
+        "x": 600
+      },
+      {
+        "index": 6,
+        "empty": false,
+        "touched": false,
+        "label": "Level",
+        "value": "0.7",
+        "x": 720
+      },
+      {
+        "index": 7,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Z",
+        "value": "0.875",
+        "x": 840
+      }
+    ]
+  },
+  {
+    "state": "three-touches",
+    "mode": "parameters",
+    "filename": "three-touches-parameters.png",
+    "width": 960,
+    "height": 160,
+    "slots": [
+      {
+        "index": 0,
+        "empty": true,
+        "touched": false,
+        "label": "—",
+        "x": 0
+      },
+      {
+        "index": 1,
+        "empty": false,
+        "touched": true,
+        "label": "Offset",
+        "component": "Z",
+        "value": "0.75",
+        "x": 120
+      },
+      {
+        "index": 2,
+        "empty": true,
+        "touched": false,
+        "x": 240
+      },
+      {
+        "index": 3,
+        "empty": true,
+        "touched": false,
+        "x": 360
+      },
+      {
+        "index": 4,
+        "empty": false,
+        "touched": true,
+        "label": "Offset",
+        "component": "Y",
+        "value": "0.625",
+        "x": 480
+      },
+      {
+        "index": 5,
+        "empty": true,
+        "touched": false,
+        "x": 600
+      },
+      {
+        "index": 6,
+        "empty": false,
+        "touched": false,
+        "label": "Level",
+        "x": 720
+      },
+      {
+        "index": 7,
+        "empty": false,
+        "touched": true,
+        "label": "Offset",
+        "component": "Z",
+        "value": "0.75",
+        "x": 840
+      }
+    ]
+  },
+  {
+    "state": "three-touches",
+    "mode": "room",
+    "filename": "three-touches-room.png",
+    "width": 960,
+    "height": 160,
+    "slots": [
+      {
+        "index": 0,
+        "empty": true,
+        "touched": false,
+        "x": 0
+      },
+      {
+        "index": 1,
+        "empty": false,
+        "touched": true,
+        "label": "Offset",
+        "component": "Z",
+        "value": "0.75",
+        "x": 120
+      },
+      {
+        "index": 2,
+        "empty": true,
+        "touched": false,
+        "x": 240
+      },
+      {
+        "index": 3,
+        "empty": true,
+        "touched": false,
+        "x": 360
+      },
+      {
+        "index": 4,
+        "empty": false,
+        "touched": true,
+        "label": "Offset",
+        "component": "Y",
+        "value": "0.625",
+        "x": 480
+      },
+      {
+        "index": 5,
+        "empty": true,
+        "touched": false,
+        "x": 600
+      },
+      {
+        "index": 6,
+        "empty": false,
+        "touched": false,
+        "label": "Level",
+        "value": "0.7",
+        "x": 720
+      },
+      {
+        "index": 7,
+        "empty": false,
+        "touched": true,
+        "label": "Offset",
+        "component": "Z",
+        "value": "0.75",
+        "x": 840
+      }
+    ]
+  },
+  {
+    "state": "one-lift",
+    "mode": "parameters",
+    "filename": "one-lift-parameters.png",
+    "width": 960,
+    "height": 160,
+    "slots": [
+      {
+        "index": 0,
+        "empty": true,
+        "touched": false,
+        "label": "—",
+        "x": 0
+      },
+      {
+        "index": 1,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Z",
+        "x": 120
+      },
+      {
+        "index": 2,
+        "empty": true,
+        "touched": false,
+        "label": "—",
+        "x": 240
+      },
+      {
+        "index": 3,
+        "empty": true,
+        "touched": false,
+        "label": "—",
+        "x": 360
+      },
+      {
+        "index": 4,
+        "empty": false,
+        "touched": true,
+        "label": "Offset",
+        "component": "Y",
+        "value": "0.625",
+        "x": 480
+      },
+      {
+        "index": 5,
+        "empty": true,
+        "touched": false,
+        "x": 600
+      },
+      {
+        "index": 6,
+        "empty": false,
+        "touched": true,
+        "label": "Level",
+        "x": 720
+      },
+      {
+        "index": 7,
+        "empty": false,
+        "touched": true,
+        "label": "Offset",
+        "component": "Z",
+        "value": "0.75",
+        "x": 840
+      }
+    ]
+  },
+  {
+    "state": "one-lift",
+    "mode": "room",
+    "filename": "one-lift-room.png",
+    "width": 960,
+    "height": 160,
+    "slots": [
+      {
+        "index": 0,
+        "empty": true,
+        "touched": false,
+        "x": 0
+      },
+      {
+        "index": 1,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Z",
+        "value": "0.75",
+        "x": 120
+      },
+      {
+        "index": 2,
+        "empty": true,
+        "touched": false,
+        "x": 240
+      },
+      {
+        "index": 3,
+        "empty": true,
+        "touched": false,
+        "x": 360
+      },
+      {
+        "index": 4,
+        "empty": false,
+        "touched": true,
+        "label": "Offset",
+        "component": "Y",
+        "value": "0.625",
+        "x": 480
+      },
+      {
+        "index": 5,
+        "empty": true,
+        "touched": false,
+        "x": 600
+      },
+      {
+        "index": 6,
+        "empty": false,
+        "touched": true,
+        "label": "Level",
+        "value": "0.825",
+        "x": 720
+      },
+      {
+        "index": 7,
+        "empty": false,
+        "touched": true,
+        "label": "Offset",
+        "component": "Z",
+        "value": "0.75",
+        "x": 840
+      }
+    ]
+  },
+  {
+    "state": "released",
+    "mode": "parameters",
+    "filename": "released-parameters.png",
+    "width": 960,
+    "height": 160,
+    "slots": [
+      {
+        "index": 0,
+        "empty": true,
+        "touched": false,
+        "label": "—",
+        "x": 0
+      },
+      {
+        "index": 1,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Z",
+        "x": 120
+      },
+      {
+        "index": 2,
+        "empty": true,
+        "touched": false,
+        "label": "—",
+        "x": 240
+      },
+      {
+        "index": 3,
+        "empty": true,
+        "touched": false,
+        "label": "—",
+        "x": 360
+      },
+      {
+        "index": 4,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Y",
+        "x": 480
+      },
+      {
+        "index": 5,
+        "empty": true,
+        "touched": false,
+        "label": "—",
+        "x": 600
+      },
+      {
+        "index": 6,
+        "empty": false,
+        "touched": false,
+        "label": "Level",
+        "x": 720
+      },
+      {
+        "index": 7,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Z",
+        "x": 840
+      }
+    ]
+  },
+  {
+    "state": "released",
+    "mode": "room",
+    "filename": "released-room.png",
+    "width": 960,
+    "height": 160,
+    "slots": [
+      {
+        "index": 0,
+        "empty": true,
+        "touched": false,
+        "x": 0
+      },
+      {
+        "index": 1,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Z",
+        "value": "0.75",
+        "x": 120
+      },
+      {
+        "index": 2,
+        "empty": true,
+        "touched": false,
+        "x": 240
+      },
+      {
+        "index": 3,
+        "empty": true,
+        "touched": false,
+        "x": 360
+      },
+      {
+        "index": 4,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Y",
+        "value": "0.625",
+        "x": 480
+      },
+      {
+        "index": 5,
+        "empty": true,
+        "touched": false,
+        "x": 600
+      },
+      {
+        "index": 6,
+        "empty": false,
+        "touched": false,
+        "label": "Level",
+        "value": "0.825",
+        "x": 720
+      },
+      {
+        "index": 7,
+        "empty": false,
+        "touched": false,
+        "label": "Offset",
+        "component": "Z",
+        "value": "0.75",
+        "x": 840
+      }
+    ]
+  }
+]
