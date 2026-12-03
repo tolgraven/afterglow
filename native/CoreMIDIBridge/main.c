@@ -34,7 +34,7 @@ struct Lease {
     MIDIPortRef input, output;
 };
 
-enum EventKind { MIDI_BYTES, OBJECT_REMOVED, OFFLINE_CHANGED };
+enum EventKind { MIDI_BYTES, OBJECT_REMOVED, OFFLINE_CHANGED, LOSS_WAKE };
 
 struct Event {
     unsigned long lease;
@@ -93,7 +93,9 @@ static void *write_events(void *unused) {
         funlockfile(stdout);
 
         bool sweep = atomic_exchange(&topology_pending, false);
-        if (event.kind != MIDI_BYTES || sweep) retire_missing_endpoints(&event, sweep);
+        if (sweep || event.kind == OBJECT_REMOVED || event.kind == OFFLINE_CHANGED) {
+            retire_missing_endpoints(&event, sweep);
+        }
     }
     return NULL;
 }
@@ -277,6 +279,11 @@ static void queue_packet(unsigned long id, const MIDIPacket *packet) {
         memcpy(event.data, data + offset, count);
         if (write(pipefd[1], &event, sizeof event) != sizeof event) {
             atomic_fetch_add_explicit(&drops, 1, memory_order_relaxed);
+            // The writer may have emptied the pipe before the loss was recorded.
+            // A full pipe already has a record to wake it. Never replay these bytes.
+            struct Event wake = {.kind = LOSS_WAKE};
+            ssize_t sent;
+            do { sent = write(pipefd[1], &wake, sizeof wake); } while (sent < 0 && errno == EINTR);
             return;
         }
         offset += count;
