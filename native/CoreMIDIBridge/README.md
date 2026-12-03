@@ -17,7 +17,9 @@ clock connection opens, the synchronization manager saves the resolved port IDs.
 Restoring that configuration resolves the same port after a display name change.
 
 Keep one provider for the lifetime of the host and close it with `:close!`.
-Inventory acquires no controller lease. A child failure or lost MIDI data
+The helper registers its CoreMIDI client at startup, with a separate bounded
+wait from regular commands. Inventory acquires no controller lease.
+A child failure or lost MIDI data
 invalidates that child's leases. A later explicit list or open can start a fresh
 child. Retire affected host sessions before reconnecting them. A lease belongs
 to the child that created it, even when a later child opens the same port.

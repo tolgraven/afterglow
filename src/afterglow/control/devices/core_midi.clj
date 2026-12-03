@@ -11,6 +11,8 @@
 
 (def ^:private deadline-ms 2500)
 
+(def ^:private startup-deadline-ms 4000)
+
 (def ^:private hex (HexFormat/of))
 
 (defn- failure [reason message] (ex-info message {:reason reason}))
@@ -85,7 +87,8 @@
         (try (.write writer (str (str/join " " (cons id fields)) "\n"))
              (.flush writer)
              (catch IOException _ (fail-bridge! bridge :midi/helper-exited)))
-        (let [reply (deref done deadline-ms ::timeout)]
+        (let [timeout-ms (if (= "hello" (first fields)) startup-deadline-ms deadline-ms)
+              reply (deref done timeout-ms ::timeout)]
           (when (= ::timeout reply)
             (fail-bridge! bridge :midi/helper-timeout)
             (throw (failure :midi/helper-timeout "The CoreMIDI bridge did not answer")))
