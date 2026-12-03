@@ -110,13 +110,21 @@
           (throw (ex-info "Invalid beam angle or lens radius" (select-keys beam [:beam-angle :lens-radius-m]))))
         (assoc beam :axis axis :spread (Math/tan (Math/toRadians (/ beam-angle 2.0))))))))
 
+(declare ^:private bounded-radial-pose?)
+
 (defn prepare-fixture
   "Share a fixed emitter's mounted beam across volume samples. Keep its optical
   validation lazy until it actually supplies light."
   [{:keys [channels] :as fixture}]
   (if (some #(contains? channels %) [:pan :tilt :zoom])
     fixture
-    (assoc fixture ::mounted (delay (current-beam fixture {})))))
+    (assoc fixture ::mounted
+           (delay
+             (when-let [beam (current-beam fixture {})]
+               ;; Shared with the mounted pose. Only a dominated mixed query
+               ;; forces the certificate; the frame still supplies emission.
+               (vary-meta beam assoc ::bounded-radial-pose?
+                          (delay (bounded-radial-pose? beam))))))))
 
 (defn- mounted-output? [{:keys [pose direction channels] :as output}]
   (let [pan (get output :pan (:pan channels))
@@ -477,7 +485,34 @@
           (if (some? level) (->Emission id fixture level mounted) (read-fixture fixture))))
       read-fixture)))
 
-(defn- select-emission [fixture level pose volume {:keys [bounds] :as sampling} options]
+(def ^:private radial-coordinate-limit 1.0e32)
+
+(defn- bounded-vector? [position ^double limit]
+  (every? #(and (double? %) (<= (- limit) (double %) limit)) position))
+
+(defn radial-dominance-options?
+  "Allow the mixed sampler to pass positional weights for ordinary clear-air
+  spheres with a normalized response. The probe fallback needs bounded double
+  geometry. An external occluder can have observable behavior."
+  [{:keys [bounds radial]} opts]
+  (let [{:keys [range-m extinction-per-m occluded?] ::keys [room-grid]} opts]
+    (and (::prepared opts) (zero? extinction-per-m)
+         (or (nil? occluded?) (identical? occluded? (:check room-grid)))
+         (<= (:support radial) radial-coordinate-limit)
+         (<= range-m radial-coordinate-limit)
+         (bounded-vector? (:min bounds) radial-coordinate-limit)
+         (bounded-vector? (:max bounds) radial-coordinate-limit))))
+
+(defn- bounded-radial-pose?
+  [{:keys [position axis spread lens-radius-m]}]
+  ;; Keep the cone, cap and probe arithmetic well inside double range. A
+  ;; sphere-contact with an unrepresentable radial ratio rejects its point.
+  (and (<= 1.0e-16 (double spread) 1.0e16)
+       (double? lens-radius-m) (<= (double lens-radius-m) radial-coordinate-limit)
+       (bounded-vector? position radial-coordinate-limit)
+       (bounded-vector? axis 2.0)))
+
+(defn- select-emission [fixture level pose volume {:keys [bounds] :as sampling} options positional id]
   (let [{:keys [selection range-m intensity-threshold] :as opts}
         (if (::prepared options) options (prepare-options options))
         illuminated? (and (:beam selection) (pos? level) (>= level intensity-threshold))
@@ -489,13 +524,23 @@
       (when-let [beam @pose]
         (if (and illuminated? (not aimable?) (:radial sampling) (zero? (:extinction-per-m opts)))
           ;; The exact radial test already rejects points outside the cone.
-          (let [result (radial-beam beam (:radial sampling) opts level)]
-            (if (= ::probe result) (select-points fixture beam volume sampling opts true false level) result))
+          ;; A validated mixed field has weights at most one, and clear air
+          ;; cannot raise the normalized emission on either radial path.
+          (when-not (and positional (< (double level) 1.0)
+                         (identical? pose (::mounted fixture))
+                         (> (double (get positional id 0.0)) (Math/nextUp (double level)))
+                         (force (::bounded-radial-pose? (meta beam))))
+            (let [result (radial-beam beam (:radial sampling) opts level)]
+              (if (= ::probe result) (select-points fixture beam volume sampling opts true false level) result)))
           (let [beam? (and illuminated? (or (nil? bounds) (beam-near-box? beam bounds range-m)))]
             (when (or beam? aimable?) (select-points fixture beam volume sampling opts beam? aimable? level))))))))
 
-(defn observed-contribution [^Emission emission volume sampling options]
-  (select-emission (:fixture emission) (:level emission) (:pose emission) volume sampling options))
+(defn observed-contribution
+  ([^Emission emission volume sampling options]
+   (select-emission (:fixture emission) (:level emission) (:pose emission) volume sampling options nil nil))
+  ([^Emission emission volume sampling options positional]
+   (select-emission (:fixture emission) (:level emission) (:pose emission) volume sampling options positional
+                    (:id emission))))
 
 (defn contribution
   "Return nil or {:weight w, optional :aim [x y z]} for one fixture and volume.
@@ -504,4 +549,4 @@
   occlusion. :aimable can suggest a reachable point for a dark moving head.
   Pass prepared options when querying many fixtures."
   [fixture output volume sampling options]
-  (select-emission fixture (light-level fixture output) (beam-pose fixture output) volume sampling options))
+  (select-emission fixture (light-level fixture output) (beam-pose fixture output) volume sampling options nil nil))

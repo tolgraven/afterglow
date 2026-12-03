@@ -64,6 +64,16 @@
       floating? (fn [point] (.invokePrim ^IFn$DD response (double (distance point))))
       :else (comp response distance))))
 
+(defn- normalized-radial-response?
+  [{:keys [position radius scale translation falloff]} {:keys [radial max-weight]}]
+  (and (instance? IFn$DD (:by-distance radial)) (nil? scale) (nil? translation)
+       (double? radius) (every? double? position)
+       ;; In the transition band the rounded numerator is in [0,width],
+       ;; so x is in [0,1]. Smoothstep's rounded square, subtraction and
+       ;; product can exceed one. Eight ulps at one bound their combined error.
+       (or (= :linear (:curve falloff :linear))
+           (<= (* (double max-weight) (+ 1.0 (* 8.0 (Math/ulp 1.0)))) 1.0))))
+
 (defn prepare
   "Compile resolved metres, strength and blending settings once per shape edit.
   The inner and outer widths specify where a full-strength core starts fading
@@ -146,9 +156,14 @@
             {:keys [fixtures origins]} @(::optical-rig rig)
             opts (beam/volume-options prepared optical sampling origins)
             read-row (or values {})
-            receive (if emissions
-                      #(beam/observed-contribution % volume sampling opts)
-                      #(beam/contribution % (read-row (:id %)) volume sampling opts))
+            receive (cond
+                      (and emissions (seq initial) (= #{:position :beam} (:selection sampling))
+                           (normalized-radial-response? volume sampling)
+                           (beam/radial-dominance-options? sampling opts))
+                      #(beam/observed-contribution % volume sampling opts initial)
+
+                      emissions #(beam/observed-contribution % volume sampling opts)
+                      :else #(beam/contribution % (read-row (:id %)) volume sampling opts))
             aims (volatile! (transient {}))
             add-beam (fn [weights source]
                        (if-let [{:keys [weight aim]} (receive source)]
