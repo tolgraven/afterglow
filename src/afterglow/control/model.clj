@@ -745,7 +745,11 @@
                  (or (= :gesture/end op) vector-write?) (assoc :target-display (edit-target-display model target hooks)))
         proposal (edit-history/apply-action history cells action)
         _ (require! (= :accepted (:status proposal)) (:code proposal)
-                    "Edit history command rejected" (select-keys proposal [:target]))
+                    (if (and (= :history-conflict (:code proposal))
+                             (#{:history/undo :history/redo :history/select} op))
+                      "A parameter changed after this edit was recorded. History kept the current value."
+                      "Edit history command rejected")
+                    (select-keys proposal [:target]))
         next-history (if (and vector-write? (empty? (:writes proposal)))
                        history
                        (retain-history-generations (:history proposal) op target))
