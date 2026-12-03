@@ -22,8 +22,9 @@
 
 (defn- fail-bridge! [{:keys [ended pending listeners ^ThreadPoolExecutor dispatch ^Process process]} reason]
   (when (compare-and-set! ended nil reason)
-    (when-let [{:keys [done]} @pending] (deliver done {:error reason}))
+    ;; A caller that wakes from the terminal reply can immediately retry.
     (reset! listeners {})
+    (when-let [{:keys [done]} @pending] (deliver done {:error reason}))
     (.shutdownNow dispatch)
     (when (.isAlive process) (.destroyForcibly process))))
 

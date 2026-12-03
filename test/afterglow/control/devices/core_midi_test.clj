@@ -131,7 +131,20 @@
             ((:close! input) b)
             ((:close! input) b)
             (is (= 1 (:native-leases (stats!))))
-            (is (= :midi/helper-exited (reason #((:send! both) a [[0x80 1 0]]))))
+            (let [{:keys [pending listeners]} (:bridge a)
+                  watch (Object.)
+                  request (promise)
+                  retired-before-reply? (promise)]
+              (add-watch pending watch
+                         (fn [_ _ _ after] (when-let [done (:done after)] (deliver request done))))
+              (add-watch listeners watch
+                         (fn [_ _ before after]
+                           (when (and (contains? before (:lease a)) (not (contains? after (:lease a))))
+                             (deliver retired-before-reply? (and (realized? request) (not (realized? @request)))))))
+              (try
+                (is (= :midi/helper-exited (reason #((:send! both) a [[0x80 1 0]]))))
+                (is (true? (deref retired-before-reply? 2500 false)))
+                (finally (remove-watch pending watch) (remove-watch listeners watch))))
             (is (= :failed (:state (status))))
             (is (= :midi/closed-lease (reason #((:send! both) a [[0x90 60 100]]))))
             ((:close! both) a)
