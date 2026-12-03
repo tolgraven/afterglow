@@ -1,0 +1,98 @@
+(ns afterglow.control.devices.core-midi-test
+  (:require [afterglow.control.codecs.midi-stream :as stream]
+            [afterglow.control.devices.core-midi :as core-midi]
+            [clojure.java.io :as io]
+            [clojure.test :refer [deftest is testing]])
+  (:import [java.nio.file Files]
+           [java.nio.file.attribute FileAttribute]))
+
+(defn- with-helper [run!]
+  (let [dir (.toFile (Files/createTempDirectory "afterglow-coremidi-" (make-array FileAttribute 0)))
+        binary (io/file dir "midi bridge")
+        reordered (io/file dir "reordered")]
+    (try
+      (spit binary (str "#!/bin/sh\n"
+                        "active=0\n"
+                        "while read -r req op a b; do\n"
+                        "  case \"$op\" in\n"
+                        "    hello) printf '%s ok 1\\n' \"$req\" ;;\n"
+                        "    list)\n"
+                        "      if [ -e \"${0%/*}/reordered\" ]; then first=4; second=5; else first=0; second=1; fi\n"
+                        "      printf '%s port %s input 12 55736572\\n' \"$req\" \"$first\"\n"
+                        "      printf '%s port %s output 13 55736572\\n' \"$req\" \"$second\"\n"
+                        "      printf '%s ok\\n' \"$req\" ;;\n"
+                        "    open)\n"
+                        "      if [ \"$a:$b\" = 12:13 ] || [ \"$a:$b\" = 12:0 ] || [ \"$a:$b\" = 0:13 ]; then\n"
+                        "        active=$((active+1)); printf '%s ok\\n' \"$req\"\n"
+                        "      else printf '%s error endpoint-changed\\n' \"$req\"; fi ;;\n"
+                        "    send)\n"
+                        "      case \"$b\" in\n"
+                        "        800100) exit 4 ;;\n"
+                        "        900100) printf 'loss 1\\n'; exit 4 ;;\n"
+                        "        *) printf '%s ok\\n' \"$req\"; printf 'event %s f07e01f8\\nevent %s 0602f7903c643d00\\n' \"$a\" \"$a\" ;;\n"
+                        "      esac ;;\n"
+                        "    close) active=$((active-1)); printf '%s ok\\n' \"$req\" ;;\n"
+                        "    stats) printf '%s ok %s 0\\n' \"$req\" \"$active\" ;;\n"
+                        "  esac\n"
+                        "done\n"))
+      (assert (.setExecutable binary true))
+      (run! (.getPath binary) reordered)
+      (finally (doseq [file (reverse (file-seq dir))] (io/delete-file file true))))))
+
+(defn- reason [f]
+  (try (f) nil
+       (catch clojure.lang.ExceptionInfo error (:reason (ex-data error)))))
+
+(deftest native-midi-packets-form-ordered-messages
+  (let [[state emitted] (stream/feed stream/empty-stream [0x90 60 0xf8])
+        [continued notes] (stream/feed state [100 61 0 0xf1 0x12 60 100 0xf0 0x7e])
+        [end sysex] (stream/feed continued [1 0xfe 0xf7])]
+    (is (= [[0xf8]] emitted))
+    (is (= [[0x90 60 100] [0x90 61 0] [0xf1 0x12]] notes))
+    (is (= [[0xfe] [0xf0 0x7e 1 0xf7]] sysex))
+    (is (= stream/empty-stream end))
+    (is (= :midi/message-limit
+           (reason #(stream/feed stream/empty-stream (cons 0xf0 (repeat stream/max-message-bytes 1))))))))
+
+(deftest helper-provider-owns-stable-endpoint-leases-and-recovers-on-reacquisition
+  (with-helper
+    (fn [executable reordered]
+      (let [{:keys [list-ports! transport close! status stats!]} (core-midi/provider executable)
+            both (transport {:input-port-id "coremidi:12" :output-port-id "coremidi:13"})
+            input (transport {:input-index 0 :expected-input-name "User"})
+            stale (transport {:input-port-id "coremidi:42"})
+            ordinal (transport {:input-index 0})
+            received (atom [])
+            complete (promise)]
+        (try
+          (is (= {:state :idle} (status)))
+          (is (= {:native-leases 0 :native-drops 0} (stats!)))
+          (is (= [0 1] (mapv :index (list-ports!))))
+          (spit reordered "true")
+          (is (= [4 5] (mapv :index (list-ports!))))
+          (is (= :midi/endpoint-changed (reason #((:open! stale) identity))))
+          (is (= :midi/reselect-port (reason #((:open! ordinal) identity))))
+          (let [a ((:open! both) (fn [message]
+                                  (let [messages (swap! received conj message)]
+                                    (when (= 4 (count messages)) (deliver complete messages)))))
+                b ((:open! input) identity)]
+            (is (= {:native-leases 2 :native-drops 0} (stats!)))
+            (is (= :midi/no-output (reason #((:send! input) b [[0xf8]]))))
+            (is (= :midi/invalid-message (reason #((:send! both) a [[0x90 60]]))))
+            ((:send! both) a [[0x90 60 100]])
+            (is (= [[0xf8] [0xf0 0x7e 1 0x06 0x02 0xf7] [0x90 60 100] [0x90 61 0]]
+                   (deref complete 2500 ::timeout)))
+            ((:close! input) b)
+            ((:close! input) b)
+            (is (= 1 (:native-leases (stats!))))
+            (is (= :midi/helper-exited (reason #((:send! both) a [[0x80 1 0]]))))
+            (is (= :failed (:state (status))))
+            (is (= :midi/closed-lease (reason #((:send! both) a [[0x90 60 100]]))))
+            ((:close! both) a)
+            (is (= [4 5] (mapv :index (list-ports!))))
+            (let [next ((:open! both) identity)]
+              (is (= :midi/stream-lost (reason #((:send! both) next [[0x90 1 0]]))))
+              (is (= :midi/stream-lost (:reason (status))))))
+          (finally (close!)))
+        (is (= {:state :closed} (status)))
+        (is (= :midi/closed-provider (reason list-ports!)))))))

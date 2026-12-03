@@ -28,10 +28,11 @@
 (defn- check-fields! [values allowed]
   (check! (and (map? values) (every? allowed (keys values))) "Unknown synchronization configuration field"))
 
-(defn- check-midi! [{:keys [enabled? control? input-index output-index expected-input-name expected-output-name]}]
+(defn- check-midi! [{:keys [enabled? control? input-index output-index expected-input-name expected-output-name input-port-id output-port-id]}]
   (check! (and (boolean? control?)
                (every? #(or (nil? %) (bounded-int? % 0 4096)) [input-index output-index])
-               (or (not enabled?) (some? input-index) (some? output-index))
+               (every? #(or (nil? %) (text? % 128)) [input-port-id output-port-id])
+               (or (not enabled?) (some some? [input-index output-index input-port-id output-port-id]))
                (every? #(or (nil? %) (and (string? %) (<= (count %) 512))) [expected-input-name expected-output-name]))
           "Invalid MIDI ports or control mode"))
 
@@ -61,7 +62,8 @@
      (let [config (reduce-kv
                    (fn [result id base]
                      (let [settings (get input id {})]
-                       (check-fields! settings (set (keys base)))
+                       (check-fields! settings (cond-> (set (keys base))
+                                                 (= id :midi) (into [:input-port-id :output-port-id])))
                        (let [settings (merge base settings)]
                          (assoc result id
                                 (if (= id :clock)
