@@ -15,6 +15,7 @@
     (try
       (spit binary (str "#!/bin/sh\n"
                         "active=0\n"
+                        "marker=\n"
                         "while read -r req op a b; do\n"
                         "  case \"$op\" in\n"
                         "    hello)\n"
@@ -42,9 +43,16 @@
                         "      case \"$b\" in\n"
                         "        800100) exit 4 ;;\n"
                         "        900100) printf 'loss 1\\n'; exit 4 ;;\n"
+                        "        900200) printf '%s ok\\nevent %s 903c64\\n' \"$req\" \"$a\" ;;\n"
+                        "        900300) marker=$a; printf '%s ok\\nevent %s b07701\\nevent %s b07702\\n' \"$req\" \"$a\" \"$a\" ;;\n"
+                        "        900400)\n"
+                        "          printf '%s ok\\n' \"$req\"\n"
+                        "          i=0; while [ \"$i\" -lt 270 ]; do printf 'event %s e00020\\n' \"$a\"; i=$((i+1)); done ;;\n"
                         "        *) printf '%s ok\\n' \"$req\"; printf 'event %s f07e01f8\\nevent %s 0602f7903c643d00\\n' \"$a\" \"$a\" ;;\n"
                         "      esac ;;\n"
-                        "    close) active=$((active-1)); printf '%s ok\\n' \"$req\" ;;\n"
+                        "    close)\n"
+                        "      active=$((active-1)); printf '%s ok\\n' \"$req\"\n"
+                        "      if [ -n \"$marker\" ] && [ \"$a\" != \"$marker\" ]; then printf 'event %s b07703\\n' \"$marker\"; fi ;;\n"
                         "    stats) printf '%s ok %s 0\\n' \"$req\" \"$active\" ;;\n"
                         "  esac\n"
                         "done\n"))
@@ -55,6 +63,58 @@
 (defn- reason [f]
   (try (f) nil
        (catch clojure.lang.ExceptionInfo error (:reason (ex-data error)))))
+
+(deftest an-overloaded-midi-listener-does-not-delay-or-retire-another-lease
+  (with-helper
+    (fn [executable _]
+      (let [{:keys [transport status stats! close!]} (core-midi/provider executable)
+            {:keys [open! send! connection-status] retire! :close!}
+            (transport {:input-port-id "coremidi:12" :output-port-id "coremidi:13"})
+            waiting (promise)
+            release (promise)
+            cancelled (promise)
+            fast (promise)
+            retired (promise)
+            slow-input (atom [])
+            fast-input (atom [])]
+        (try
+          (let [slow (open! (fn [message]
+                              (swap! slow-input conj message)
+                              (when (= [0x90 60 100] message)
+                                (deliver waiting true)
+                                (try (deref release 12000 ::timeout)
+                                     (catch InterruptedException _ (deliver cancelled true))))))
+                marker (open! (fn [message]
+                                (let [messages (swap! fast-input conj message)]
+                                  (case (count messages)
+                                    2 (deliver fast messages)
+                                    3 (deliver retired messages)
+                                    nil))))]
+            (send! slow [[0x90 2 0]])
+            (is (true? (deref waiting 2000 nil)))
+            (send! marker [[0x90 3 0]])
+            (is (= [[0xb0 119 1] [0xb0 119 2]] (deref fast 2000 ::timeout))
+                "The two marker messages arrive in order while the slow callback is blocked")
+            (send! slow [[0x90 4 0]])
+            (is (= [[0xb0 119 1] [0xb0 119 2] [0xb0 119 3]] (deref retired 2000 ::timeout))
+                "The helper closes just the overloaded input and sends a marker on the surviving lease")
+            (is (= {:state :disconnected :reason :midi/input-overloaded} (connection-status slow)))
+            (is (= {:state :connected} (connection-status marker)))
+            (is (= {:state :running :leases 1} (status)))
+            (when (= :running (:state (status)))
+              (is (= {:native-leases 1 :native-drops 0} (stats!)))
+              (let [replacement (open! identity)]
+                (is (identical? (:bridge marker) (:bridge replacement)))
+                (retire! replacement))
+              (retire! slow)
+              (is (= {:native-leases 1 :native-drops 0} (stats!)))
+              (retire! marker)
+              (is (= {:native-leases 0 :native-drops 0} (stats!))))
+            (is (true? (deref cancelled 2000 nil)))
+            (is (= [[0x90 60 100]] @slow-input)))
+          (finally
+            (deliver release :released)
+            (close!)))))))
 
 (deftest native-midi-packets-form-ordered-messages
   (let [[state emitted] (stream/feed stream/empty-stream [0x90 60 0xf8])

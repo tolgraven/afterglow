@@ -21,10 +21,15 @@ The helper registers its CoreMIDI client at startup, with a separate bounded
 wait from regular commands. If macOS rejects the registration request with
 `MIG_BAD_ARGUMENTS`, the provider tries once with a fresh child before any
 controller lease has opened. Inventory acquires no controller lease.
-A child failure or lost MIDI data
-invalidates that child's leases. A later explicit list or open can start a fresh
-child. Retire affected host sessions before reconnecting them. A lease belongs
-to the child that created it, even when a later child opens the same port.
+A child failure or loss reported by the native helper invalidates that child's
+leases. A later explicit list or open can start a fresh child. Retire affected
+host sessions before reconnecting them. A lease belongs to the child that
+created it, even when a later child opens the same port.
+
+Each lease has its own bounded receive queue. If an input consumer falls behind
+and fills its queue, the provider closes that lease and reports
+`:midi/input-overloaded` through its connection status. The other leases and
+the helper keep running. Explicitly reopen the affected input to resume.
 
 The bridge accepts up to 32 simultaneous leases and complete messages up to
 4,096 bytes. MIDI 1.0 system realtime bytes preserve their order within running
