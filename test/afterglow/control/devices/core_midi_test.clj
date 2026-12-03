@@ -1,6 +1,8 @@
 (ns afterglow.control.devices.core-midi-test
   (:require [afterglow.control.codecs.midi-stream :as stream]
             [afterglow.control.devices.core-midi :as core-midi]
+            [afterglow.sync :as sync]
+            [afterglow.sync.session :as session]
             [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]])
   (:import [java.nio.file Files]
@@ -138,3 +140,39 @@
           (finally (close!)))
         (is (= {:state :closed} (status)))
         (is (= :midi/closed-provider (reason list-ports!)))))))
+
+(deftest sync-status-follows-its-own-midi-lease-across-helper-replacement
+  (with-helper
+    (fn [executable _]
+      (let [{:keys [list-ports! transport close! status]} (core-midi/provider executable)
+            independent (transport {:output-port-id "coremidi:13"})
+            manager (sync/create-manager
+                     {:config {:midi {:enabled? true :input-port-id "coremidi:12"}}
+                      :midi-factory (partial core-midi/clock-transport transport)})
+            callbacks {:events! identity}
+            lease-status #(:midi-connection (sync/status manager))]
+        (try
+          (is (nil? (lease-status)))
+          (sync/start! manager callbacks)
+          (is (session/flush! manager))
+          (is (= {:state :connected} (lease-status)))
+          (let [old ((:open! independent) identity)]
+            (is (= :midi/helper-exited (reason #((:send! independent) old [[0x80 1 0]]))))
+            (is (= {:state :disconnected :reason :midi/helper-exited} (lease-status))))
+          (is (= ["coremidi:12" "coremidi:13"] (mapv :port-id (list-ports!))))
+          (let [other ((:open! independent) identity)]
+            (try
+              (is (= {:state :running :leases 1} (status)))
+              (is (= :running (:state (sync/status manager))))
+              (is (= {:state :disconnected :reason :midi/helper-exited} (lease-status)))
+              (is (:stopped? (sync/stop! manager)))
+              (is (= {:state :running :leases 1} (status)))
+              (is (nil? (lease-status)))
+              (sync/start! manager callbacks)
+              (is (session/flush! manager))
+              (is (= {:state :connected} (lease-status)))
+              (is (= {:state :running :leases 2} (status)))
+              (finally ((:close! independent) other))))
+          (finally
+            (sync/close! manager)
+            (close!)))))))

@@ -24,7 +24,9 @@
   source names. Each adapter supplies :defaults and :transport (called with
   settings, now-ms and run-id). Optional handlers subscribe through :events.
   MIDI, Beat Link and Ableton Link factories take settings and now-ms.
-  A MIDI handle may report the :resolved-ports actually acquired."
+  A MIDI handle may report the :resolved-ports actually acquired. A MIDI
+  transport can supply a side-effect-free :connection-status function that
+  projects the health of its exact handle."
   ([] (create-manager {}))
   ([options]
    (let [options (merge {:now-ms now-ms :midi-factory midi/transport :beat-link-factory dj/transport
@@ -55,12 +57,16 @@
       (swap! (:binding-generation run) inc))))
 
 (defn status [manager]
-  (let [{:keys [closed? config status peers metrics last-error active] :as state} @(:state manager)]
+  (let [{:keys [closed? config status peers metrics last-error active] :as state} @(:state manager)
+        {midi-transport :transport midi-handle :handle midi-closed? :closed?} (some-> active :resources deref :midi)
+        connection-status (:connection-status midi-transport)]
     (reduce (fn [result adapter]
               (if-let [project (:status adapter)] (merge result (project state)) result))
-            {:closed? closed? :state status :running? (= :running status) :active? (boolean active)
-             :config config :peers (vec (sort-by (juxt :device-number :address) (vals peers)))
-             :metrics metrics :last-error last-error}
+            (cond-> {:closed? closed? :state status :running? (= :running status) :active? (boolean active)
+                     :config config :peers (vec (sort-by (juxt :device-number :address) (vals peers)))
+                     :metrics metrics :last-error last-error}
+              (and connection-status (not @midi-closed?))
+              (assoc :midi-connection (connection-status midi-handle)))
             (vals (:adapters manager)))))
 
 (defn configure! [manager config]

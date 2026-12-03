@@ -195,6 +195,12 @@
                             (swap! (:listeners bridge) assoc lease {:receive! receive! :parser (atom stream/empty-stream)})))
                 {:bridge bridge :lease @id :output? (some? output) :resolved-ports resolved}
                 (catch Exception error (swap! (:listeners bridge) dissoc @id) (throw error)))))
+   :connection-status (fn [{:keys [bridge lease]}]
+                        (let [active? (contains? @(:listeners bridge) lease)
+                              reason @(:ended bridge)]
+                          (if (and active? (nil? reason))
+                            {:state :connected}
+                            {:state :disconnected :reason (or reason :midi/closed-lease)})))
    :send! (fn [{:keys [bridge lease output?]} messages]
             (when-not output? (throw (failure :midi/no-output "No CoreMIDI output is configured")))
             (when-not (contains? @(:listeners bridge) lease)
