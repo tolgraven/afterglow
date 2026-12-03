@@ -6,7 +6,8 @@
             [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]])
   (:import [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]))
+           [java.nio.file.attribute FileAttribute]
+           [java.util.concurrent LinkedBlockingQueue TimeUnit]))
 
 (defn- with-helper [run!]
   (let [dir (.toFile (Files/createTempDirectory "afterglow-coremidi-" (make-array FileAttribute 0)))
@@ -68,7 +69,7 @@
   (with-helper
     (fn [executable _]
       (let [{:keys [transport status stats! close!]} (core-midi/provider executable)
-            {:keys [open! send! connection-status] retire! :close!}
+            {:keys [open! send! connection-status] retire! :close! :as duplex}
             (transport {:input-port-id "coremidi:12" :output-port-id "coremidi:13"})
             waiting (promise)
             release (promise)
@@ -76,14 +77,35 @@
             fast (promise)
             retired (promise)
             slow-input (atom [])
-            fast-input (atom [])]
-        (try
-          (let [slow (open! (fn [message]
-                              (swap! slow-input conj message)
-                              (when (= [0x90 60 100] message)
+            fast-input (atom [])
+            slow-lease (promise)
+            status-changes (LinkedBlockingQueue.)
+            lost {:state :disconnected :reason :midi/input-overloaded}
+            slow-callback (fn [receive! {:keys [bytes] :as event}]
+                            (swap! slow-input conj bytes)
+                            (if (= [0x90 60 100] bytes)
+                              (do
                                 (deliver waiting true)
                                 (try (deref release 12000 ::timeout)
-                                     (catch InterruptedException _ (deliver cancelled true))))))
+                                     (catch InterruptedException _ (deliver cancelled true))))
+                              (receive! event)))
+            clock-factory (fn [config now-ms]
+                            (let [{open-clock! :open! :as clock} (core-midi/clock-transport (constantly duplex) config now-ms)]
+                              (assoc clock :open! (fn [receive!]
+                                                    (let [handle (open-clock! (partial slow-callback receive!))]
+                                                      (deliver slow-lease handle)
+                                                      handle)))))
+            manager (sync/create-manager
+                     {:config {:midi {:enabled? true :input-port-id "coremidi:12" :output-port-id "coremidi:13"}}
+                      :midi-factory clock-factory})]
+        (try
+          (sync/start! manager {:events! identity})
+          (is (session/flush! manager))
+          (is (= {:state :connected} (:midi-connection (sync/status manager))))
+          (add-watch (:state manager) ::loss
+                     (fn [_ _ _ _]
+                       (.offer status-changes (or (:midi-connection (sync/status manager)) :no-lease))))
+          (let [slow (deref slow-lease 2000 nil)
                 marker (open! (fn [message]
                                 (let [messages (swap! fast-input conj message)]
                                   (case (count messages)
@@ -98,7 +120,10 @@
             (send! slow [[0x90 4 0]])
             (is (= [[0xb0 119 1] [0xb0 119 2] [0xb0 119 3]] (deref retired 2000 ::timeout))
                 "The helper closes just the overloaded input and sends a marker on the surviving lease")
-            (is (= {:state :disconnected :reason :midi/input-overloaded} (connection-status slow)))
+            (is (= lost (connection-status slow)))
+            (is (= lost (.poll status-changes 2 TimeUnit/SECONDS))
+                "The existing sync status observer receives the loss without another state change")
+            (is (= :running (:state (sync/status manager))))
             (is (= {:state :connected} (connection-status marker)))
             (is (= {:state :running :leases 1} (status)))
             (when (= :running (:state (status)))
@@ -111,9 +136,12 @@
               (retire! marker)
               (is (= {:native-leases 0 :native-drops 0} (stats!))))
             (is (true? (deref cancelled 2000 nil)))
-            (is (= [[0x90 60 100]] @slow-input)))
+            (is (= [[0x90 60 100]] @slow-input))
+            (is (:stopped? (sync/stop! manager)))
+            (is (empty? (.getWatches ^clojure.lang.IRef (get-in slow [:listener :ended])))))
           (finally
             (deliver release :released)
+            (sync/close! manager)
             (close!)))))))
 
 (deftest native-midi-packets-form-ordered-messages
@@ -191,6 +219,37 @@
           (is (= {:state :running :leases 0} (status)))
           (finally (close!)))))))
 
+(deftest helper-exit-after-the-liveness-read-resolves-the-admitted-command
+  (with-helper
+    (fn [executable _]
+      (let [{:keys [transport status stats! close!]} (core-midi/provider executable)
+            output (transport {:output-port-id "coremidi:13"})
+            original-running? @#'core-midi/running?]
+        (try
+          (let [{:keys [bridge] :as handle} ((:open! output) identity)
+                ^Process process (:process bridge)
+                ^Thread reader (:reader bridge)]
+            (with-redefs-fn
+              {#'core-midi/deadline-ms 200
+               #'core-midi/running? (fn [candidate]
+                                     (let [alive? (original-running? candidate)]
+                                       (when (and alive? (identical? bridge candidate))
+                                         (.destroyForcibly process)
+                                         (.join reader 3000)
+                                         (is (not (.isAlive reader))))
+                                       alive?))}
+              #(is (= :midi/helper-exited (reason (fn [] ((:send! output) handle [[0xf8]]))))))
+            (is (nil? @(:pending bridge)))
+            (is (= {:state :failed :reason :midi/helper-exited} (status)))
+            (is (= :midi/closed-lease (reason #((:send! output) handle [[0xf8]]))))
+            (let [replacement ((:open! output) identity)]
+              (try
+                (is (not (identical? bridge (:bridge replacement))))
+                (is (= 1 (:native-leases (stats!))))
+                (finally ((:close! output) replacement))))
+            (is (= 0 (:native-leases (stats!)))))
+          (finally (close!)))))))
+
 (deftest helper-provider-owns-stable-endpoint-leases-and-recovers-on-reacquisition
   (with-helper
     (fn [executable reordered]
@@ -222,7 +281,20 @@
             ((:close! input) b)
             ((:close! input) b)
             (is (= 1 (:native-leases (stats!))))
-            (is (= :midi/helper-exited (reason #((:send! both) a [[0x80 1 0]]))))
+            (let [{:keys [pending listeners]} (:bridge a)
+                  watch (Object.)
+                  request (promise)
+                  retired-before-reply? (promise)]
+              (add-watch pending watch
+                         (fn [_ _ _ after] (when-let [done (:done after)] (deliver request done))))
+              (add-watch listeners watch
+                         (fn [_ _ before after]
+                           (when (and (contains? before (:lease a)) (not (contains? after (:lease a))))
+                             (deliver retired-before-reply? (and (realized? request) (not (realized? @request)))))))
+              (try
+                (is (= :midi/helper-exited (reason #((:send! both) a [[0x80 1 0]]))))
+                (is (true? (deref retired-before-reply? 2500 false)))
+                (finally (remove-watch pending watch) (remove-watch listeners watch))))
             (is (= :failed (:state (status))))
             (is (= :midi/closed-lease (reason #((:send! both) a [[0x90 60 100]]))))
             ((:close! both) a)

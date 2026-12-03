@@ -28,8 +28,9 @@ created it, even when a later child opens the same port.
 
 Each lease has its own bounded receive queue. If an input consumer falls behind
 and fills its queue, the provider closes that lease and reports
-`:midi/input-overloaded` through its connection status. The other leases and
-the helper keep running. Explicitly reopen the affected input to resume.
+`:midi/input-overloaded` through its connection status. The active sync run
+notifies status readers when its own input retires. The other leases and the
+helper keep running. Explicitly reopen the affected input to resume.
 
 The bridge accepts up to 32 simultaneous leases and complete messages up to
 4,096 bytes. MIDI 1.0 system realtime bytes preserve their order within running
