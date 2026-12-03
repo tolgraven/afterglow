@@ -100,6 +100,37 @@
             (is (= "rejected\nrejected\nrejected\n" (slurp attempts)))
             (finally (close!))))))))
 
+(deftest helper-exit-after-the-liveness-read-resolves-the-admitted-command
+  (with-helper
+    (fn [executable _]
+      (let [{:keys [transport status stats! close!]} (core-midi/provider executable)
+            output (transport {:output-port-id "coremidi:13"})
+            original-running? @#'core-midi/running?]
+        (try
+          (let [{:keys [bridge] :as handle} ((:open! output) identity)
+                ^Process process (:process bridge)
+                ^Thread reader (:reader bridge)]
+            (with-redefs-fn
+              {#'core-midi/deadline-ms 200
+               #'core-midi/running? (fn [candidate]
+                                     (let [alive? (original-running? candidate)]
+                                       (when (and alive? (identical? bridge candidate))
+                                         (.destroyForcibly process)
+                                         (.join reader 3000)
+                                         (is (not (.isAlive reader))))
+                                       alive?))}
+              #(is (= :midi/helper-exited (reason (fn [] ((:send! output) handle [[0xf8]]))))))
+            (is (nil? @(:pending bridge)))
+            (is (= {:state :failed :reason :midi/helper-exited} (status)))
+            (is (= :midi/closed-lease (reason #((:send! output) handle [[0xf8]]))))
+            (let [replacement ((:open! output) identity)]
+              (try
+                (is (not (identical? bridge (:bridge replacement))))
+                (is (= 1 (:native-leases (stats!))))
+                (finally ((:close! output) replacement))))
+            (is (= 0 (:native-leases (stats!)))))
+          (finally (close!)))))))
+
 (deftest helper-provider-owns-stable-endpoint-leases-and-recovers-on-reacquisition
   (with-helper
     (fn [executable reordered]

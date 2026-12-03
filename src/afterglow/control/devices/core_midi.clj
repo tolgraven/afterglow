@@ -78,12 +78,13 @@
 (defn- request! [{:keys [^Writer writer gate pending counter ended] :as bridge} fields register!]
   ;; One command is in flight. Replies and MIDI callbacks are consumed on separate threads.
   (locking gate
-    (when-not (running? bridge)
-      (throw (failure (or @ended :midi/helper-exited) "The CoreMIDI bridge has stopped")))
     (let [id (swap! counter inc)
           done (promise)]
+      ;; An EOF after the liveness read must be able to resolve this command.
       (reset! pending {:id id :rows (atom []) :done done})
       (try
+        (when-not (running? bridge)
+          (throw (failure (or @ended :midi/helper-exited) "The CoreMIDI bridge has stopped")))
         (when register! (register! id))
         (try (.write writer (str (str/join " " (cons id fields)) "\n"))
              (.flush writer)
