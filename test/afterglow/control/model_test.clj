@@ -586,6 +586,8 @@
     (is (= 2 (get-in separate-undo [:instances id :params :count])))
     (is (= 0.8 (get-in separate-undo [:instances id :params :level])))
     (is (= :history-conflict (get-in conflict [:ack :code])))
+    (is (= "A parameter changed after this edit was recorded. History kept the current value."
+           (get-in conflict [:ack :message])))
     (is (= target (get-in conflict [:ack :details :target])))
     (is (identical? separate-undo (:model conflict)))
     (is (empty? (:events conflict)))))
