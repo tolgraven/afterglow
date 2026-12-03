@@ -85,18 +85,25 @@
        :commands (into (vec (:commands expression)) (:commands release))})
     {:state state}))
 
+(defn- decode-events [zone state bytes]
+  (let [decoded (codec/advance zone (:decoder state) bytes)]
+    {:state (-> state (assoc :decoder (:state decoded)) (diagnose (:diagnostics decoded)))
+     :events (:events decoded)}))
+
+(defn- input-event [options state event model envelope]
+  (case (:type event)
+    :note-on (note-on options state event model envelope)
+    :note-off (note-off options state event model envelope)
+    :axis (expression options state (:voice-id event) {(:axis event) (:value event)} model)
+    :zone-axis {:state (diagnose state [{:code :zone-expression-unmapped
+                                       :axis (:axis event) :channel (:channel event)}])}))
+
 (defn- input [zone options state bytes model envelope]
-  (let [decoded (codec/advance zone (:decoder state) bytes)
-        state (-> state (assoc :decoder (:state decoded)) (diagnose (:diagnostics decoded)))]
+  (let [{:keys [state events]} (decode-events zone state bytes)]
     (reduce (fn [{:keys [state commands]} event]
-              (let [result (case (:type event)
-                             :note-on (note-on options state event model envelope)
-                             :note-off (note-off options state event model envelope)
-                             :axis (expression options state (:voice-id event) {(:axis event) (:value event)} model)
-                             :zone-axis {:state (diagnose state [{:code :zone-expression-unmapped
-                                                                :axis (:axis event) :channel (:channel event)}])})]
+              (let [result (input-event options state event model envelope)]
                 {:state (:state result) :commands (into commands (:commands result))}))
-            {:state state :commands []} (:events decoded))))
+            {:state state :commands []} events)))
 
 (defn- acknowledge [state command ack]
   (if-let [voice-id (:control/voice-id command)]
@@ -139,6 +146,7 @@
         (throw (ex-info "Invalid MPE note/page cell mapping" {:type ::invalid-options :note note}))))
     {:id :mpe :capabilities (assoc capabilities :available-axes (select-keys codec/axes axes))
      :initial-state (initial) :decode identity :input (partial input zone options)
+     :decode-events (partial decode-events zone) :input-event (partial input-event options)
      :ack acknowledge :reset-model (fn [_] (initial))
      :stop (fn [state _model envelope _disconnected?]
              {:state (initial)

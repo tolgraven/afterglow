@@ -352,6 +352,26 @@
         (is (= 3 (count-shown))))
       (finally (session/close! device)))))
 
+(deftest mpe-pads-crossing-an-epoch-only-settle-voice-ownership
+  (let [display {:presentation-receipts? true}
+        overlay (overlay-options display)
+        profile (push/profile (merge options overlay
+                                      {:expression-mode :mpe :zone {:manager-channel 0 :member-channels [1]}
+                                       :mpe-note-cells {40 [0 0] 41 [1 0]}}))
+        stale (:stale-input profile)
+        model (initial-model)
+        envelope {:command-id "crossing-epoch" :show-id (:show-id model) :epoch (:epoch model)}
+        pressed (stale (:initial-state profile) [0x91 40 127] envelope)
+        reset ((:reset-model profile) pressed)
+        expression ((:input profile) reset [0xe1 127 127] model envelope)
+        released (stale (:state expression) [0x81 40 0] envelope)]
+    (is (= #{[1 40 1]} (get-in pressed [:controls :pad-overlay-pads])))
+    (is (= #{[1 40 1]} (get-in reset [:controls :pad-overlay-pads])))
+    (is (empty? (:commands expression)))
+    (is (empty? (get-in released [:controls :pad-overlay-pads])))
+    (is (empty? (get-in released [:mpe :decoder :voices])))
+    (is (= [:cue/launch] (mapv :op (:commands ((:input profile) released [0x91 40 127] model envelope)))))))
+
 (deftest captured-browse-button-routes-a-single-user-or-mpe-pad-launch
   (doseq [[mode note-a note-b] [[:poly-aftertouch [0x93 12] [0x93 13]] [:mpe [0x91 40] [0x92 41]]]]
     (let [selector {:group-id :wash}
