@@ -1,6 +1,7 @@
 (ns afterglow.control.devices.push-3-test
   (:require [clojure.test :refer [deftest is testing]]
             [afterglow.control.model :as model]
+            [afterglow.control.params :as params]
             [afterglow.control.pages :as pages]
             [afterglow.control.display :as presentation]
             [afterglow.control.devices.push-3 :as push]
@@ -1042,6 +1043,149 @@
         (is (nil? (:touched-parameter (view)))))
       (is (empty? (:errors (session/snapshot device))))
       (finally (session/close! device)))))
+
+(defn- compound-gesture-harness [param schema]
+  (let [controls [[:first 0] [:second 1] [:duplicate 0]]
+        settings {:layout (assoc layout
+                                 :encoder-slots {:first 0 :second 1 :duplicate 2}
+                                 :encoder-touches {:first {:channel 2 :note 9} :second {:channel 2 :note 10}
+                                                   :duplicate {:channel 2 :note 11}}
+                                 :encoders {:first {:channel 2 :controller 19} :second {:channel 2 :controller 20}
+                                            :duplicate {:channel 2 :controller 21}})
+                  :encoder-bindings (into {} (map (fn [[id axis]] [id {:param param :component axis :step 0.125}]))
+                                          controls)
+                  :operator-gestures? true :authority {:operator-id :push-3-test}}
+        {:keys [show] :as result} (harness settings)]
+    (swap! show assoc-in [:registry :effects :wash :params param] schema)
+    result))
+
+(deftest touched-compound-axes-undo-independently-and-external-writes-invalidate-previews
+  (let [{:keys [show receive device]} (compound-gesture-harness
+                                      :position {:type :vector :size 3 :default [0.25 0.5 0.75] :bounds [0 1]})
+        path [:instances "0:1" :params :position]
+        value #(get-in @show path)
+        history #(get-in @show [:control :edit-history])
+        midi! (fn [bytes] (@receive bytes))
+        command! (fn [id payload]
+                   (let [result (model/apply-command @show
+                                                    (merge {:command-id id :show-id (:show-id @show)
+                                                            :epoch (:epoch @show) :source :test} payload)
+                                                    {:operator-id :console})]
+                     (reset! show (:model result))
+                     (:ack result)))
+        travel! (fn [id op & [node]]
+                  (command! id (cond-> {:op op :expected-cursor (:cursor (history))
+                                        :expected-history-position (:position (history))}
+                                 node (assoc :node-id node))))]
+    (try
+      (session/open! device)
+      (midi! [0x93 12 100])
+      (midi! [0x92 10 127])
+      (midi! [0xb0 57 127])
+      (midi! [0x92 9 127])
+      (midi! [0xb0 57 0])
+      (midi! [0x92 11 127])
+      (is (= :gesture-active (get-in (session/snapshot device) [:last-ack :code])))
+      (midi! [0xb2 21 1])
+      (midi! [0xb2 19 1])
+      (midi! [0xb2 20 1])
+      (midi! [0xb2 20 1])
+      (is (= [0.375 0.75 0.75] (value)))
+      (is (= :gesture-active (:code (command! "blocked-whole-edit" {:op :history/set-vector
+                                                                      :instance-id "0:1" :param :position
+                                                                      :control-id :studio
+                                                                      :expected-value (value)
+                                                                      :value [0 0 0]}))))
+      (midi! [0x82 9 0])
+      (midi! [0x82 11 0])
+      (is (= [0.25 0.75 0.75] (value)))
+      (midi! [0x82 10 0])
+      (is (= [:instance-param "0:1" :position 1] (get-in (history) [:nodes 1 :target])))
+      (is (= [0.5 0.75] ((juxt :before :after) (get-in (history) [:nodes 1]))))
+      (is (= 0 (:history-cursor (travel! "undo-y" :history/undo))))
+      (is (= [0.25 0.5 0.75] (value)))
+      (is (= 1 (:history-cursor (travel! "redo-y" :history/redo 1))))
+      (is (= [0.25 0.75 0.75] (value)))
+      (midi! [0x92 11 127])
+      (midi! [0xb2 21 1])
+      (midi! [0x82 11 0])
+      (is (= [0.375 0.75 0.75] (value)))
+      (is (= 3 (:history-cursor (command! "whole-edit" {:op :history/set-vector :instance-id "0:1"
+                                                       :param :position :control-id :studio
+                                                       :expected-value [0.375 0.75 0.75] :value [0 0 0]}))))
+      (is (= 0 (:history-cursor (travel! "select-root" :history/select 0))))
+      (is (= [0.25 0.5 0.75] (value)))
+      (is (= 1 (:history-cursor (travel! "select-y" :history/select 1))))
+      (midi! [0xb0 57 127])
+      (midi! [0x92 9 127])
+      (midi! [0xb2 19 1])
+      (midi! [0x93 13 100])
+      (midi! [0x82 9 0])
+      (is (= [0.25 0.75 0.75] (value)))
+      (is (= [0.25 0.5 0.75] (get-in @show [:instances "0:2" :params :position])))
+      (midi! [0x92 9 127])
+      (midi! [0xb2 19 1])
+      (is (= :accepted (:status (command! "automation" {:op :param/set :instance-id "0:2"
+                                                        :param :position :value [0.4 0.7 0.2]}))))
+      (midi! [0xb2 19 1])
+      (is (= :history-conflict (get-in (session/snapshot device) [:last-ack :code])))
+      (midi! [0x82 9 0])
+      (is (= :history-conflict (get-in (session/snapshot device) [:last-ack :discarded])))
+      (is (= [0.4 0.7 0.2] (get-in @show [:instances "0:2" :params :position])))
+      (is (empty? (:open (history))))
+      (finally (session/close! device)))))
+
+(deftest component-at-an-integer-bound-keeps-its-original-numeric-representation
+  (let [{:keys [show receive device]} (compound-gesture-harness
+                                      :position {:type :vector :size 2 :default [0.0 0.5] :bounds [0 1]})
+        midi! (fn [bytes] (@receive bytes))
+        value #(get-in @show [:instances "0:1" :params :position])
+        history #(get-in @show [:control :edit-history])]
+    (try
+      (session/open! device)
+      (midi! [0x93 12 100])
+      (midi! [0x92 9 127])
+      (midi! [0xb2 19 127])
+      (is (= [0.0 0.5] (value)))
+      (midi! [0xb2 19 1])
+      (is (= [0.125 0.5] (value)))
+      (midi! [0xb2 19 127])
+      (midi! [0x82 9 0])
+      (is (= [0.0 0.5] (value)))
+      (is (= [0 0] ((juxt :cursor :position) (history))))
+      (finally (session/close! device)))))
+
+(deftest compound-accent-restores-valid-range-and-exact-color-coordinates
+  (doseq [[param schema initial temporary ordinary stale restored]
+          [[:window {:type :range :bounds [0 1] :default [0.5 0.75]}
+            [0.5 0.75] 126 124 [0.25 0.5] [0.5 0.5]]
+           [:tint {:type :color :bounds [0 1] :default [0.75 0.75 0.75]}
+            [0.75 0.75 0.75] 25 50 [0.5625 0.75 0.375] [0.75 0.375 0.375]]]]
+    (testing (name param)
+      (let [{:keys [show receive device]} (compound-gesture-harness param schema)
+            value #(get-in @show [:instances "0:1" :params param])
+            midi! (fn [bytes] (@receive bytes))]
+        (try
+          (session/open! device)
+          (midi! [0x93 12 100])
+          (is (= initial (value)))
+          (midi! [0x92 10 127])
+          (midi! [0xb0 57 127])
+          (midi! [0x92 9 127])
+          (midi! [0xb0 57 0])
+          (midi! [0xb2 19 temporary])
+          (midi! [0xb2 20 ordinary])
+          (is (= stale (value)))
+          (is (params/valid-value? schema (value)))
+          (midi! [0x82 9 0])
+          (is (= restored (value)))
+          (is (params/valid-value? schema (value)))
+          (session/close! device)
+          (let [history (get-in @show [:control :edit-history])]
+            (is (= 1 (:cursor history)))
+            (is (= 1 (get-in history [:nodes 1 :target 3])))
+            (is (empty? (:open history))))
+          (finally (session/close! device)))))))
 
 (deftest host-encoder-bindings-route-turns-to-the-host-and-report-the-touch
   (let [config {:layout (-> layout

@@ -47,6 +47,20 @@
   (let [[low high] (params/color-bounds schema)]
     (mapv #(bindings/clamp (+ low (* % (- high low))) [low high]) rgb)))
 
+(defn component-schema?
+  "Whether a schema exposes this exact compound component to an encoder."
+  [schema component]
+  (and (#{:color :range :vector} (:type schema))
+       (integer? component) (<= 0 component) (< component (count (components schema)))))
+
+(defn component-values
+  "Editable coordinates for a valid compound value. Colors use normalized HSV."
+  [schema value]
+  (if (= :color (:type schema)) (rgb->hsv (color-to-control schema value)) value))
+
+(defn from-components [schema coordinates]
+  (if (= :color (:type schema)) (control-to-color schema (hsv->rgb coordinates)) coordinates))
+
 (defn- numeric-range [schema value]
   (or (:bounds schema) [(- (double value) 1.0) (+ (double value) 1.0)]))
 
@@ -78,7 +92,8 @@
   (including waveform selections) are returned unchanged. Range endpoints never
   cross. Color components are HSV editing over the model's linear RGB values.
   Gradients have no scalar control mapping and are returned unchanged."
-  [schema value input {:keys [mode component fine?] :or {mode :relative} :as options}]
+  [schema value input {:keys [mode component fine? coordinates component-value?]
+                       :or {mode :relative} :as options}]
   (when-not (and (params/valid-value? schema value) (params/finite-number? input)
                  (#{:relative :absolute} mode))
     (throw (ex-info "Typed editing needs a valid value, finite input and supported mode" {})))
@@ -104,19 +119,20 @@
                       index (if absolute? (min (dec (count values)) (long (* fraction (count values))))
                                 (+ (discrete-index values value) (long input)))]
                   (nth values (int (bindings/clamp index [0 (dec (count values))]))))
-          :color (let [hsv (rgb->hsv (color-to-control schema value))
+          :color (let [hsv (or coordinates (component-values schema value))
                        changed (if (and (zero? component) (not absolute?))
                                  (mod (+ (nth hsv component) (* input (or (when fine? (resolution/fine-step (:dmx-bits options) [0 1])) (if fine? 0.001 0.01)))) 1.0)
                                  (if absolute? fraction
                                      (bindings/clamp (+ (nth hsv component) (* input (or (when fine? (resolution/fine-step (:dmx-bits options) [0 1])) (if fine? 0.001 0.01)))) [0 1])))]
-                   (control-to-color schema (hsv->rgb (assoc hsv component changed))))
+                   (if component-value? changed (from-components schema (assoc hsv component changed))))
           :gradient value
           (:vector :range)
           (let [bounds (numeric-range schema (nth value component))
                 bounds (if (= :range (:type schema))
                          (if (zero? component) [(first bounds) (second value)] [(first value) (second bounds)]) bounds)]
-            (assoc value component (number-edit (nth value component) bounds))))]
-    (when-not (params/valid-value? schema result)
+            (let [changed (number-edit (nth value component) bounds)]
+              (if component-value? changed (assoc value component changed)))))]
+    (when-not (if component-value? (params/finite-number? result) (params/valid-value? schema result))
       (throw (ex-info "Typed edit did not satisfy its parameter schema" {:type (:type schema)})))
     result))
 

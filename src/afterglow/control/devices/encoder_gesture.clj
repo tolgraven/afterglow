@@ -1,5 +1,6 @@
 (ns afterglow.control.devices.encoder-gesture
-  "Receipt and release state for touch-sensitive scalar encoder edits.")
+  "Receipt and release state for touch-sensitive encoder edits."
+  (:require [afterglow.control.edit-history :as history]))
 
 (def ^:private encoder-release-tail-ms 200)
 
@@ -28,7 +29,8 @@
     (update :temporary-release-tails update-vals #(- % (:temporary-release-time-ms state)))))
 
 (defn- gesture-command [gesture op]
-  (assoc (select-keys gesture [:show-id :epoch :control-id :gesture-id :instance-id :param :edit-target]) :op op))
+  (cond-> (assoc (select-keys gesture [:show-id :epoch :control-id :gesture-id :instance-id :param :edit-target]) :op op)
+    (contains? gesture ::component) (assoc :component (::component gesture))))
 
 (defn- end-encoder-gesture [{:keys [status last-sequence pending-end temporary? final-sample] :as gesture}]
   (when (and (#{:pending :accepted} status) (nil? pending-end))
@@ -186,8 +188,8 @@
               result))
           result (sort-by :control-id (vals (:encoder-gestures state)))))
 
-(defn- detached-gesture-open? [model {:keys [instance-id param edit-target] :as detached}]
-  (let [target (or edit-target [:instance-param instance-id param])
+(defn- detached-gesture-open? [model detached]
+  (let [target (history/gesture-target detached)
         owner (get-in model [:control :edit-history :open target])
         identity-fields [:control-id :gesture-id]]
     (= (select-keys detached identity-fields) (select-keys owner identity-fields))))
