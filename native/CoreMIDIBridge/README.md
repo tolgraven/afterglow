@@ -37,7 +37,22 @@ commands. Removal and offline notifications retire leases bound to the affected
 endpoint, entity, or device. The native helper reports the retired lease ID,
 and the host publishes its loss as `:midi/endpoint-removed`. A source that
 returns under the same stable ID is available for an explicit reopen.
+If the notification queue overflows, the helper reconciles the bound CoreMIDI
+objects and their parents. A virtual endpoint can change its advertised ID
+while its open lease continues receiving from the same object.
 
 The bridge accepts up to 32 simultaneous leases and complete messages up to
 4,096 bytes. MIDI 1.0 system realtime bytes preserve their order within running
 status or fragmented SysEx. Native callbacks enqueue data without blocking.
+
+Run the macOS topology regression with the SDK and its normal CoreMIDI service.
+It fills the actual notification pipe, uses test-owned virtual sources, and
+uses a controlled offline property and lock order for the parent races.
+
+```sh
+test_dir=$(mktemp -d)
+xcrun clang -std=c17 -O2 -Wall -Wextra -Werror -fblocks -mmacosx-version-min=14.0 \
+  -framework CoreMIDI -framework CoreFoundation -o "$test_dir/topology-test" \
+  native/CoreMIDIBridge/topology_test.c
+"$test_dir/topology-test"
+```

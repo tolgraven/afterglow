@@ -1,5 +1,6 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMIDI/CoreMIDI.h>
+#include <CoreServices/CoreServices.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -25,7 +26,6 @@ struct BoundEndpoint {
     MIDIEndpointRef endpoint;
     MIDIEntityRef entity;
     MIDIDeviceRef device;
-    SInt32 uid;
 };
 
 struct Lease {
@@ -215,8 +215,8 @@ static void retire(struct Lease *lease) {
     *lease = (struct Lease){0};
 }
 
-static struct BoundEndpoint bind_endpoint(MIDIEndpointRef endpoint, unsigned long uid) {
-    struct BoundEndpoint bound = {.endpoint = endpoint, .uid = (SInt32)(uint32_t)uid};
+static struct BoundEndpoint bind_endpoint(MIDIEndpointRef endpoint) {
+    struct BoundEndpoint bound = {.endpoint = endpoint};
     if (endpoint && MIDIEndpointGetEntity(endpoint, &bound.entity) == noErr && bound.entity)
         MIDIEntityGetDevice(bound.entity, &bound.device);
     return bound;
@@ -226,30 +226,37 @@ static bool matches_object(const struct BoundEndpoint *bound, MIDIObjectRef obje
     return object && (object == bound->endpoint || object == bound->entity || object == bound->device);
 }
 
-static bool object_offline(MIDIObjectRef object) {
-    SInt32 offline;
-    return object && MIDIObjectGetIntegerProperty(object, kMIDIPropertyOffline, &offline) == noErr && offline != 0;
+static bool object_unavailable(MIDIObjectRef object) {
+    if (!object) return false;
+    SInt32 property;
+    OSStatus status = MIDIObjectGetIntegerProperty(object, kMIDIPropertyOffline, &property);
+    if (status == noErr) return property != 0;
+    if (status == paramErr) {
+        // CoreMIDI can report an invalid reference as paramErr. Confirm it
+        // against the same object's required UID property, whose value may change.
+        status = MIDIObjectGetIntegerProperty(object, kMIDIPropertyUniqueID, &property);
+        if (status == paramErr) return true;
+    }
+    return status == kMIDIObjectNotFound || status == kMIDIUnknownEndpoint;
 }
 
-static bool endpoint_missing(const struct BoundEndpoint *bound) {
-    if (!bound->endpoint) return false;
-    MIDIObjectRef endpoint;
-    MIDIObjectType type;
-    OSStatus status = MIDIObjectFindByUniqueID(bound->uid, &endpoint, &type);
-    return status == kMIDIObjectNotFound ||
-           (status == noErr && (endpoint != bound->endpoint || object_offline(endpoint)));
+static bool endpoint_unavailable(const struct BoundEndpoint *bound) {
+    return object_unavailable(bound->endpoint) || object_unavailable(bound->entity) ||
+           object_unavailable(bound->device);
 }
 
 static void retire_missing_endpoints(const struct Event *event, bool sweep) {
-    bool object_lost = event->kind == OBJECT_REMOVED ||
-                       (event->kind == OFFLINE_CHANGED && object_offline(event->object));
+    // Sample the state while Open is excluded so a pre-reconnect sample cannot
+    // retire a lease installed after the object comes back online.
     pthread_mutex_lock(&lease_mutex);
+    bool object_lost = event->kind == OBJECT_REMOVED ||
+                       (event->kind == OFFLINE_CHANGED && object_unavailable(event->object));
     for (size_t i = 0; i < MAX_LEASES; ++i) {
         struct Lease *lease = &leases[i];
         if (!lease->id) continue;
         bool affected = object_lost && (matches_object(&lease->source, event->object) ||
                                         matches_object(&lease->destination, event->object));
-        if (affected || (sweep && (endpoint_missing(&lease->source) || endpoint_missing(&lease->destination)))) {
+        if (affected || (sweep && (endpoint_unavailable(&lease->source) || endpoint_unavailable(&lease->destination)))) {
             unsigned long id = lease->id;
             retire(lease);
             flockfile(stdout);
@@ -289,8 +296,8 @@ static const char *open_lease(unsigned long id, const char *input, const char *o
     if ((in && !source) || (out && !destination)) return "endpoint-changed";
     struct Lease *lease = find_lease(0);
     if (!lease) return "too-many-leases";
-    *lease = (struct Lease){.id = id, .source = bind_endpoint(source, in),
-                            .destination = bind_endpoint(destination, out)};
+    *lease = (struct Lease){.id = id, .source = bind_endpoint(source),
+                            .destination = bind_endpoint(destination)};
     OSStatus status = noErr;
     if (destination) status = MIDIOutputPortCreate(client, CFSTR("Afterglow MIDI output"), &lease->output);
     if (status == noErr && source) {
