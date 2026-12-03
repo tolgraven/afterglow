@@ -131,6 +131,14 @@
         (try (stop-child! bridge) (catch Exception cleanup (.addSuppressed error cleanup)))
         (throw error)))))
 
+(defn- launch-ready! [executable]
+  (try
+    (launch! executable)
+    (catch clojure.lang.ExceptionInfo error
+      (if (= :midi/client-registration-rejected (:reason (ex-data error)))
+        (launch! executable)
+        (throw error)))))
+
 (defn- list-ports! [bridge]
   (mapv (fn [[index direction uid label]]
           (let [index (parse-long index) uid (parse-long uid)]
@@ -212,7 +220,7 @@
                        (when closed? (throw (failure :midi/closed-provider "The CoreMIDI provider is closed")))
                        (if (and bridge (running? bridge)) bridge
                            (do (when bridge (stop-child! bridge))
-                               (let [next (launch! executable)]
+                               (let [next (launch-ready! executable)]
                                  (swap! owner assoc :bridge next)
                                  next))))))]
     {:list-ports! #(list-ports! (acquire!))

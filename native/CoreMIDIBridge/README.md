@@ -18,7 +18,9 @@ Restoring that configuration resolves the same port after a display name change.
 
 Keep one provider for the lifetime of the host and close it with `:close!`.
 The helper registers its CoreMIDI client at startup, with a separate bounded
-wait from regular commands. Inventory acquires no controller lease.
+wait from regular commands. If macOS rejects the registration request with
+`MIG_BAD_ARGUMENTS`, the provider tries once with a fresh child before any
+controller lease has opened. Inventory acquires no controller lease.
 A child failure or lost MIDI data
 invalidates that child's leases. A later explicit list or open can start a fresh
 child. Retire affected host sessions before reconnecting them. A lease belongs
