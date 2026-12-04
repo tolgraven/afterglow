@@ -83,6 +83,41 @@
         (is (= 16 (resolution/parameter-bits patch (assoc layered :blocks {ref {:base knob :stages []}}) :dry))))
       (is (nil? (resolution/parameter-bits patch (assoc layered :blocks {[:outputs 1] {:base knob :stages []}}) :width))))))
 
+(deftest output-block-precision-follows-the-last-effective-replacement
+  (let [patch (resolution/patch-widths [(fixture {:fog 1})])
+        prior {:block :lfo/saw :mode :add :inputs {:phase {:op :param :key :prior}}}
+        stage {:block :lfo/saw :inputs {:phase {:op :param :key :phase}}}
+        destination {:outputs {:fog {:op :param :key :dry}}}]
+    (doseq [ref [[:outputs 0] [:outputs :fog]]
+            [replacement expected]
+            [[stage [nil nil 8 nil]]
+             [(assoc stage :amount 1.0) [nil nil 8 nil]]
+             [(assoc stage :amount {:op :const :value 1}) [nil nil 8 nil]]
+             [(assoc stage :amount 0.25) [8 8 8 nil]]
+             [(assoc stage :amount {:op :param :key :wet}) [8 8 8 8]]
+             [(assoc stage :amount 0.0) [8 8 nil nil]]
+             [(assoc stage :amount {:op :const :value 0}) [8 8 nil nil]]
+             [(assoc stage :mode :add) [8 8 8 nil]]
+             [(assoc stage :mode :multiply) [8 8 8 nil]]]]
+      (let [definition (assoc destination :blocks {ref {:stages [prior replacement]}})]
+        (is (= expected (mapv #(resolution/parameter-bits patch definition %) [:dry :prior :phase :wet]))
+            (pr-str [ref replacement]))))))
+
+(deftest output-block-precision-uses-the-captured-and-local-prefab-defaults
+  (let [patch (resolution/patch-widths [(fixture {:fog 1})])
+        imported {:mode :add :inputs {:phase {:op :param :key :imported}} :expression {:op :input :key :phase}}
+        local {:mode :replace :inputs {:phase {:op :param :key :local}} :expression {:op :input :key :phase}}
+        binding {:stages [{:block :lfo/saw}]}
+        definition {:outputs {:fog {:op :param :key :dry}}
+                    :blocks {[:outputs 0] binding}
+                    :imported-prefabs {:lfo/saw imported}}
+        with-local (assoc definition :prefabs {:lfo/saw local})
+        with-override (assoc-in with-local [:blocks [:outputs 0] :stages 0 :inputs :phase] knob)
+        widths #(mapv (partial resolution/parameter-bits patch %) [:dry :imported :local :width])]
+    (is (= [8 8 nil nil] (widths definition)))
+    (is (= [nil nil 8 nil] (widths with-local)))
+    (is (= [nil nil nil 8] (widths with-override)))))
+
 (deftest indexed-precision-drives-one-fog-code-and-preserves-component-bounds
   (let [hazer (fixture {:fog 1})
         chain {:base knob :stages []}
