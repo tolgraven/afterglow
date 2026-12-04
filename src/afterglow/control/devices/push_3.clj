@@ -773,22 +773,24 @@
       {:state (targets/pad state key position)})))
 
 (defn- fenced-live-retrigger? [state events]
-  (let [{:keys [voice-id reason]} (first events)]
-    ;; A synthetic release and press cannot transfer a held cue to a palette.
+  (let [{:keys [voice-id reason]} (first events)
+        {:keys [pad-overlay-generation target-picker cue-gesture]} (:controls state)]
+    ;; A synthetic release and press cannot transfer a held cue to a picker or palette.
     ;; Keep the decoder's original voice so motion and a real lift reach it.
     (and (= :retrigger reason)
-         (get-in state [:controls :pad-overlay-generation])
+         (or pad-overlay-generation target-picker)
          (or (get-in state [:mpe :voices voice-id])
-             (get-in state [:controls :cue-gesture :pads voice-id])))))
+             (get-in cue-gesture [:pads voice-id])))))
 
-(defn- mpe-overlay-member [notes options state bytes model envelope]
+(defn- mpe-member-input [notes options state bytes model envelope]
   (let [{note-state :state :keys [events]} ((:decode-events notes) (:mpe state) bytes)]
     (if (fenced-live-retrigger? state events)
       {:state state}
       (reduce (fn [{:keys [state commands]} event]
                 (let [controls (:controls state)]
                   (if-let [result (or (mpe-picker-input options controls event)
-                                      (overlay-mpe-input options controls event model envelope))]
+                                      (when (:pad-overlay options)
+                                        (overlay-mpe-input options controls event model envelope)))]
                     (apply-mpe-control-result state commands result)
                     (let [note-state (merge (:mpe state) (select-keys controls [:page-id :origin]))
                           result ((:input-event notes) note-state event model envelope)
@@ -819,8 +821,7 @@
                           :supported-expression-modes #{:mpe :poly-aftertouch :mono-aftertouch})
      :decode identity
      :input (fn [state bytes model envelope]
-              (let [status (first bytes)
-                    channel (midi-channel bytes)
+              (let [channel (midi-channel bytes)
                     control-event ((:decode controls) bytes)
                     ;; Member channels belong exclusively to the expressive
                     ;; receiver. Do not collapse their rotating channel IDs.
@@ -829,24 +830,7 @@
                                     (get-in state [:mpe :selected-instance])
                                     (assoc :selected-instance (get-in state [:mpe :selected-instance])))]
                 (cond
-                  (and member? (:pad-overlay options))
-                  (mpe-overlay-member notes options (assoc state :controls control-state) bytes model envelope)
-
-                  member? (let [note (second bytes) key [channel note]
-                                cell (get (:mpe-note-cells options) note)
-                                kind (bit-and status 0xf0)
-                                press? (and (= 0x90 kind) (pos? (nth bytes 2 0)))
-                                released? (or (= 0x80 kind) (and (= 0x90 kind) (not press?)))]
-                            (cond
-                              (contains? (:picker-pads control-state) key)
-                              {:state (assoc state :controls (if released? (targets/release-pad control-state key) control-state))}
-                              (and (:target-picker control-state) press? cell)
-                              {:state (assoc state :controls (targets/pad control-state key cell))}
-                              :else
-                              (let [note-state (merge (:mpe state) (select-keys control-state [:page-id :origin]))
-                                    result ((:input notes) note-state bytes model envelope)
-                                    routed (targets/launch control-state (assoc result :state control-state))]
-                                (assoc routed :state (assoc state :controls (:state routed) :mpe (:state result))))))
+                  member? (mpe-member-input notes options (assoc state :controls control-state) bytes model envelope)
                   (and control-event (not (#{:pad :poly-pressure :mono-pressure} (:type control-event))))
                   (let [result (mpe-control-input options (:input controls) control-state control-event model envelope)]
                     (assoc result :state (assoc state :controls (:state result))))
@@ -866,9 +850,9 @@
       {:state state}
       (reduce (fn [{:keys [state commands]} {:keys [type voice-id note axis value reason] :as event}]
                 (let [controls (:controls state)
-                      result (or (when (:pad-overlay options)
-                                   (or (mpe-picker-input options controls event)
-                                       (overlay-mpe-input options controls event model envelope)))
+                      result (or (mpe-picker-input options controls event)
+                                 (when (:pad-overlay options)
+                                   (overlay-mpe-input options controls event model envelope))
                                  (case type
                                    (:note-on :note-off)
                                    (gesture-pad options controls

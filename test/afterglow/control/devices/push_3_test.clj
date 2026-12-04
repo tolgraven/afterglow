@@ -543,6 +543,46 @@
         (is (= :full (get-in @frame [:pad-overlay :layout])))
         (finally (session/close! device))))))
 
+(deftest a-live-mpe-pad-retains-its-lift-when-the-target-picker-opens
+  (doseq [gestures? [false true] palette? [false true]]
+    (testing (str "cue gestures " gestures? ", palette configured " palette?)
+      (let [frame (atom nil)
+            selector {:group-id :wash}
+            settings (cond-> (-> (mpe-palette-options frame gestures?)
+                                 (assoc-in [:button-bindings :right] :target-picker)
+                                 (assoc :target-search (fn [_ _] [{:label "Wash" :kind :group :selector selector}])))
+                       (not palette?) (dissoc :pad-overlay)
+                       (not palette?) (update :button-bindings dissoc :variation))
+            {:keys [show log receive device]} (harness settings)
+            voice #(get-in (session/snapshot device) [:local :mpe :decoder :voices [2 41] :voice-id])
+            armed #(get-in (push/control-view (:local (session/snapshot device)) @show) [:target-picker :armed :label])]
+        (try
+          (session/open! device)
+          (@receive [0x92 41 127])
+          (let [live-voice (voice)
+                instance-id (some (fn [[id instance]] (when (= :running (:phase instance)) id)) (:instances @show))]
+            (is (and (some? live-voice) (some? instance-id)))
+            (@receive [0xb4 23 127])
+            (is (get-in (session/snapshot device) [:local :controls :target-picker]))
+            (let [before @log]
+              (@receive [0x92 41 127])
+              (is (= before @log))
+              (is (nil? (armed)))
+              (is (= live-voice (voice)))
+              (is (= :running (get-in @show [:instances instance-id :phase]))))
+            (let [before (count @log)]
+              (@receive [0x82 41 0])
+              (is (= [{:op :instance/end :instance-id instance-id}]
+                     (mapv #(select-keys % [:op :instance-id]) (drop before @log))))
+              (is (nil? (voice))))
+            (@receive [0x92 41 127])
+            (is (= "Wash" (armed)) "A fresh physical press can choose a target")
+            (@receive [0x82 41 0]))
+          (@receive [0x91 40 127])
+          (is (= selector (get-in (last (filter (comp #{:cue/launch} :op) @log)) [:launch :selector])))
+          (is (empty? (:errors (session/snapshot device))))
+          (finally (session/close! device)))))))
+
 (deftest presented-mpe-palette-diagnoses-unmapped-notes-without-changing-ownership
   (doseq [gestures? [false true]]
     (let [frame (atom nil)
