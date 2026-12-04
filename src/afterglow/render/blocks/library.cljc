@@ -1,6 +1,7 @@
 (ns afterglow.render.blocks.library
   "Portable prefab definitions shared by material compilation and control resolution."
-  (:require [afterglow.render.fog-law :as fog-law]))
+  (:require [afterglow.render.blocks.glsl :as glsl]
+            [afterglow.render.fog-law :as fog-law]))
 
 (defn expression [x] (if (map? x) x {:op :const :value x}))
 
@@ -56,3 +57,39 @@
                :glsl "1.0 - floor(fract(phase) + (1.0 - clamp(duty, 0.0, 1.0)))"}
    :lfo/sine {:name "Sine" :mode :replace :inputs {:phase {:op :beat} :cycles 1.0 :offset 0.0}
               :expression (wave (operation :add (input :offset) (operation :multiply (input :cycles) (input :phase))))}})
+
+(defn- fail! [path message]
+  (throw (ex-info message {:path path :message message})))
+
+(def ^:private axes [:x :y :z])
+
+(defn- coordinate-nodes [mapping]
+  (case mapping
+    (nil :world) (mapv #(hash-map :op :position :axis %) axes)
+    :surface-uv [{:op :surface-uv :axis :u} {:op :surface-uv :axis :v} (expression 0.0)]
+    (do
+      (when-not (and (vector? mapping) (<= 2 (count mapping) 3))
+        (fail! [:coordinates] "Supply :world, :surface-uv, or two or three coordinate expressions"))
+      (mapv expression (take 3 (concat mapping [0.0]))))))
+
+(defn- substitute [tree inputs coordinates]
+  (letfn [(visit [node depth]
+            (when (> depth 64) (fail! [:expression] "Prefab expression exceeds 64 levels"))
+            (let [{:keys [op key axis args] :as node} (expression node)]
+              (case op
+                :input (or (get inputs key) (fail! [:inputs key] "Undeclared prefab input"))
+                :coordinate (case axis :x (coordinates 0) :y (coordinates 1) :z (coordinates 2)
+                                  (fail! [:coordinates] "Coordinate axis must be x, y or z"))
+                (if (contains? node :args)
+                  (do (when-not (and (vector? args) (<= (count args) 64))
+                        (fail! [:args] "Expected a vector of up to 64 arguments"))
+                      (assoc node :args (mapv #(visit % (inc depth)) args)))
+                  node))))]
+    (visit tree 0)))
+
+(defn signal
+  "Substitute a prefab's referenced inputs and coordinates into its numeric expression."
+  [template inputs coordinates]
+  (let [tree (if (contains? template :glsl) (glsl/expression (:glsl template)) (:expression template))
+        bindings (update-vals (merge (:inputs template) inputs) expression)]
+    (substitute tree bindings (coordinate-nodes coordinates))))

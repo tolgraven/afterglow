@@ -1,8 +1,7 @@
 (ns afterglow.render.blocks
   "Portable effect materials and generators. Lower once to the same numeric IR
   used by scalar effects, dense CPU fields, and GLSL transform feedback."
-  (:require [afterglow.render.blocks.glsl :as glsl]
-            [afterglow.render.blocks.library :as materials]
+  (:require [afterglow.render.blocks.library :as materials]
             [afterglow.render.ir :as ir]))
 
 (defn- fail! [path message]
@@ -27,32 +26,6 @@
   Phase is continuous in beats by default. A gel supplies linear RGB transmission."
   materials/built-in)
 
-(def ^:private axes [:x :y :z])
-
-(defn- coordinate-nodes [mapping]
-  (case mapping
-    (nil :world) (mapv #(hash-map :op :position :axis %) axes)
-    :surface-uv [{:op :surface-uv :axis :u} {:op :surface-uv :axis :v} (expr 0.0)]
-    (do
-      (when-not (and (vector? mapping) (<= 2 (count mapping) 3))
-        (fail! [:coordinates] "Supply :world, :surface-uv, or two or three coordinate expressions"))
-      (mapv expr (take 3 (concat mapping [0.0]))))))
-
-(defn- substitute [tree inputs coordinates]
-  (letfn [(visit [node depth]
-            (when (> depth 64) (fail! [:expression] "Prefab expression exceeds 64 levels"))
-            (let [{:keys [op key axis args] :as node} (expr node)]
-              (case op
-                :input (or (get inputs key) (fail! [:inputs key] "Undeclared prefab input"))
-                :coordinate (case axis :x (coordinates 0) :y (coordinates 1) :z (coordinates 2)
-                                  (fail! [:coordinates] "Coordinate axis must be x, y or z"))
-                (if (contains? node :args)
-                  (do (when-not (and (vector? args) (<= (count args) 64))
-                        (fail! [:args] "Expected a vector of up to 64 arguments"))
-                      (assoc node :args (mapv #(visit % (inc depth)) args)))
-                  node))))]
-    (visit tree 0)))
-
 (defn- combine [mode before signal amount]
   (case mode
     :multiply (op :multiply before (if amount (op :mix 1.0 signal amount) signal))
@@ -69,9 +42,7 @@
       (fail! [:inputs] "Unknown prefab input"))
     (when (= (contains? template :glsl) (contains? template :expression))
       (fail! [:block block] "Supply one GLSL or IR expression per prefab"))
-    (let [tree (if (contains? template :glsl) (glsl/expression (:glsl template)) (:expression template))
-          bindings (update-vals (merge (:inputs template) inputs) expr)
-          signal (prepare (substitute tree bindings (coordinate-nodes coordinates)))
+    (let [signal (prepare (materials/signal template inputs coordinates))
           mode (or mode (:mode template))
           wet (when (contains? spec :amount) (prepare (expr amount)))]
       {:block block :signal signal :mode mode :amount wet :expression (combine mode before signal wet)})))

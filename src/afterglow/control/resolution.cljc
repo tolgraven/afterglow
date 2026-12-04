@@ -64,6 +64,12 @@
   (let [value (if (= :const (id-key (field amount :op))) (field amount :value) amount)]
     (when (number? value) value)))
 
+(defn- prefab-signal [template stage]
+  (when template
+    (try
+      (materials/signal template (field stage :inputs) (field stage :coordinates))
+      (catch #?(:clj clojure.lang.ExceptionInfo :cljs :default) _ nil))))
+
 (defn- chain-references? [bindings catalog param binding base visited]
   ;; A full replacement discards the signal before it, including earlier stages.
   (loop [stages (rseq (vec (field binding :stages)))]
@@ -74,9 +80,7 @@
             literal (literal-amount amount)]
         (cond
           (and literal (zero? literal)) (recur (next stages))
-          (references? bindings param [(field template :expression)
-                                       (merge (field template :inputs) (field stage :inputs))
-                                       (field stage :coordinates) amount] visited) true
+          (references? bindings param [(prefab-signal template stage) amount] visited) true
           (and (= :replace mode) (or (= ::absent amount) (and literal (== 1 literal)))) false
           :else (recur (next stages))))
       (references? bindings param base visited))))

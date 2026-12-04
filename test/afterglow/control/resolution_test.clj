@@ -118,6 +118,19 @@
     (is (= [nil nil 8 nil] (widths with-local)))
     (is (= [nil nil nil 8] (widths with-override)))))
 
+(deftest only-consumed-prefab-inputs-and-coordinates-reach-the-patch
+  (let [patch (resolution/patch-widths [(fixture {:fog 1 :pan [2 3]})])
+        prefab {:mode :replace :inputs {:position knob}}
+        definition {:outputs {:fog knob :pan 0.0}
+                    :blocks {[:outputs 1] {:stages [{:block :sample :coordinates [knob 0.25]}]}}}
+        bits (fn [body]
+               (resolution/parameter-bits patch (assoc definition :prefabs {:sample (merge prefab body)}) :width))]
+    (is (= 8 (bits {:expression {:op :coordinate :axis :y}})))
+    (is (= 8 (bits {:glsl "0.5 + position.y"})))
+    (is (= 16 (bits {:expression {:op :input :key :position}})))
+    (is (= 16 (bits {:glsl "position + position.y"})))
+    (is (= 16 (bits {:glsl "position.x"})))))
+
 (deftest indexed-precision-drives-one-fog-code-and-preserves-component-bounds
   (let [hazer (fixture {:fog 1})
         chain {:base knob :stages []}
