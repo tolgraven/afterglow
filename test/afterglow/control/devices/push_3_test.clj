@@ -353,6 +353,30 @@
         (is (= 3 (count-shown))))
       (finally (session/close! device)))))
 
+(deftest mpe-pads-crossing-an-epoch-only-settle-voice-ownership
+  (let [display {:presentation-receipts? true}
+        overlay (overlay-options display)
+        profile (push/profile (merge options overlay
+                                      {:expression-mode :mpe :zone {:manager-channel 0 :member-channels [1]}
+                                       :mpe-note-cells {40 [0 0] 41 [1 0]} :note-cues {42 :held}}))
+        stale (:stale-input profile)
+        model (initial-model)
+        envelope {:command-id "crossing-epoch" :show-id (:show-id model) :epoch (:epoch model)}
+        pressed (stale (:initial-state profile) [0x91 40 127] envelope)
+        reset ((:reset-model profile) pressed)
+        expression ((:input profile) reset [0xe1 127 127] model envelope)
+        released (stale (:state expression) [0x81 40 0] envelope)]
+    (is (= #{[1 40 1]} (get-in pressed [:controls :pad-overlay-pads])))
+    (is (= #{[1 40 1]} (get-in reset [:controls :pad-overlay-pads])))
+    (is (empty? (:commands expression)))
+    (is (empty? (get-in released [:controls :pad-overlay-pads])))
+    (is (empty? (get-in released [:mpe :decoder :voices])))
+    (is (= [:cue/launch] (mapv :op (:commands ((:input profile) released [0x91 40 127] model envelope)))))
+    (let [closing (assoc-in released [:controls :pad-overlay-generation] "closing")
+          unseen ((:input profile) closing [0x91 42 100] model envelope)]
+      (is (empty? (:commands unseen)) "An unmapped pad cannot launch a cue behind the palette")
+      (is (= #{[1 42 2]} (get-in unseen [:state :controls :pad-overlay-pads]))))))
+
 (deftest captured-browse-button-routes-a-single-user-or-mpe-pad-launch
   (doseq [[mode note-a note-b] [[:poly-aftertouch [0x93 12] [0x93 13]] [:mpe [0x91 40] [0x92 41]]]]
     (let [selector {:group-id :wash}
@@ -374,6 +398,112 @@
         (is (= selector (get-in (first (launches)) [:launch :selector])))
         (is (nil? (:target-picker (push/control-view (:local (session/snapshot device)) @show))))
         (is (empty? (:errors (session/snapshot device))))
+        (finally (session/close! device))))))
+
+(deftest repeated-mpe-picker-notes-stay-owned-with-the-palette-enabled
+  (doseq [gestures? [false true]]
+    (let [selector {:group-id :wash}
+          display {:presentation-receipts? true :open! (constantly :capture)
+                   :render! (fn [_ _]) :close! (constantly nil)}
+          choices (overlay-options display)
+          options (-> choices
+                      (assoc :expression-mode :mpe :cue-gestures? gestures?
+                             :zone {:manager-channel 0 :member-channels [1 2]}
+                             :mpe-note-cells {40 [0 0] 41 [1 0]}
+                             :target-search (fn [_ _] [{:label "Wash" :kind :group :selector selector}]))
+                      (assoc-in [:button-bindings :right] :target-picker))
+          {:keys [show log receive device]} (harness options)
+          launches #(filter (comp #{:cue/launch} :op) @log)]
+      (try
+        (session/open! device)
+        (@receive [0xb4 23 127])
+        (@receive [0x92 41 127])
+        (@receive [0x92 41 127])
+        (@receive [0xe2 127 127])
+        (is (empty? (launches)))
+        (is (= "Wash" (get-in (push/control-view (:local (session/snapshot device)) @show) [:target-picker :armed :label])))
+        (@receive [0x82 41 0])
+        (@receive [0x91 40 127])
+        (is (= [:held] (mapv :cue-id (launches))))
+        (is (= selector (get-in (first (launches)) [:launch :selector])))
+        (finally (session/close! device))))))
+
+(deftest repeated-mpe-palette-notes-stay-owned-after-the-closing-receipt
+  (doseq [gestures? [false true]]
+    (let [frame (atom nil)
+          display {:presentation-receipts? true :open! (constantly :capture)
+                   :render! (fn [_ view] (reset! frame view)) :close! (constantly nil)}
+          options (-> (overlay-options display)
+                      (assoc :expression-mode :mpe :cue-gestures? gestures?
+                             :zone {:manager-channel 0 :member-channels [1 2]}
+                             :mpe-note-cells {40 [0 0] 41 [1 0]})
+                      (assoc-in [:layout :encoder-touches :level :channel] 8)
+                      (assoc-in [:pad-overlay :open-encoder]
+                                (fn [_ id _ _] {:layout :palette :instance-id id})))
+          {:keys [log receive device]} (harness options)
+          launches #(mapv :cue-id (filter (comp #{:cue/launch} :op) @log))]
+      (try
+        (session/open! device)
+        (@receive [0x92 41 127])
+        (@receive [0x98 9 127])
+        (is (= :palette (get-in @frame [:pad-overlay :layout])))
+        (presentation/presented! @frame)
+        (@receive [0x91 40 127])
+        (@receive [0x88 9 0])
+        (is (nil? (:pad-overlay @frame)))
+        (presentation/presented! @frame)
+        (@receive [0x91 40 127])
+        (@receive [0xe1 127 127])
+        (is (= [:latched] (launches)))
+        (@receive [0x81 40 0])
+        (@receive [0x91 40 127])
+        (is (= [:latched :held] (launches)))
+        (finally (session/close! device))))))
+
+(deftest presented-mpe-palette-diagnoses-unmapped-notes-without-changing-ownership
+  (doseq [gestures? [false true]]
+    (let [frame (atom nil)
+          display {:presentation-receipts? true :open! (constantly :capture)
+                   :render! (fn [_ view] (reset! frame view)) :close! (constantly nil)}
+          options (-> (overlay-options display)
+                      (assoc :expression-mode :mpe :cue-gestures? gestures?
+                             :zone {:manager-channel 0 :member-channels [1 2]}
+                             :mpe-note-cells {40 [0 0] 41 [1 0]} :note-cues {42 :held})
+                      (assoc-in [:layout :encoder-touches :level :channel] 8)
+                      (assoc-in [:pad-overlay :open-encoder]
+                                (fn [_ id _ _] {:layout :palette :instance-id id})))
+          {:keys [log receive device]} (harness options)
+          diagnostics #(-> (session/snapshot device) :local :mpe :diagnostics)
+          owner #(-> (session/snapshot device) :local :controls :pad-overlay-pads)
+          entry {:code :unmapped-overlay-note :note 42 :channel 1}]
+      (try
+        (session/open! device)
+        (@receive [0x92 41 127])
+        (@receive [0x98 9 127])
+        (let [initial-diagnostics (diagnostics)
+              initial-commands @log]
+          (@receive [0x91 42 100])
+          (presentation/presented! @frame)
+          (@receive [0x91 42 100])
+          (is (= initial-diagnostics (diagnostics)))
+          (@receive [0x81 42 0])
+          ;; Note 40 is mapped but absent from this palette's displayed choices.
+          (@receive [0x91 40 100])
+          (@receive [0x81 40 0])
+          (is (= initial-diagnostics (diagnostics)))
+          (@receive [0x91 42 100])
+          (is (= [entry] (filterv #(= :unmapped-overlay-note (:code %)) (diagnostics))))
+          (is (= #{[1 42]} (into #{} (map #(subvec % 0 2)) (owner))))
+          (@receive [0x91 42 100])
+          (@receive [0xe1 127 127])
+          (@receive [0xb1 74 40])
+          (@receive [0x88 9 0])
+          (presentation/presented! @frame)
+          (@receive [0x91 42 100])
+          (@receive [0x81 42 0])
+          (is (= [entry] (filterv #(= :unmapped-overlay-note (:code %)) (diagnostics))))
+          (is (empty? (owner)))
+          (is (= initial-commands @log)))
         (finally (session/close! device))))))
 
 (deftest captured-buttons-select-pages-without-launching-cues
