@@ -711,14 +711,14 @@
                        (integer? component) (<= 0 component Integer/MAX_VALUE))
                   "A fixed component needs a slotted parameter binding and a nonnegative component index"
                   {:id id :component component}))))
-    (doseq [[id action] button-bindings]
+    (doseq [[id action] button-bindings
+            :let [fixed? (not (contains? (::mpe-members options) (get-in layout [:buttons id :channel])))]]
       (valid! (and (contains? (:buttons layout) id)
                    (or (display/action? action)
                        (#{:shift :blackout :transport :page-left :page-right :page-up :page-down :suspend :target-picker} action)
-                       (and (selection-actions action) (not= id temporary-encoder-modifier)
-                            (not (contains? (::mpe-members options) (get-in layout [:buttons id :channel]))))
+                       (and (selection-actions action) (not= id temporary-encoder-modifier) fixed?)
                        (and (::gesture options) (= action (get-in options [::gesture :gesture-modifier])))
-                       (and (:pad-overlay options) (variation-actions action))))
+                       (and (:pad-overlay options) (variation-actions action) fixed?)))
               "Button bindings need a captured ID and supported semantic action" {:id id}))
     (when (some? temporary-encoder-modifier)
       (let [members (::mpe-members options)]
@@ -772,19 +772,30 @@
       (and (:target-picker state) (= :note-on type) position (not (mpe-pad-owner state event)))
       {:state (targets/pad state key position)})))
 
+(defn- fenced-live-retrigger? [state events]
+  (let [{:keys [voice-id reason]} (first events)]
+    ;; A synthetic release and press cannot transfer a held cue to a palette.
+    ;; Keep the decoder's original voice so motion and a real lift reach it.
+    (and (= :retrigger reason)
+         (get-in state [:controls :pad-overlay-generation])
+         (or (get-in state [:mpe :voices voice-id])
+             (get-in state [:controls :cue-gesture :pads voice-id])))))
+
 (defn- mpe-overlay-member [notes options state bytes model envelope]
   (let [{note-state :state :keys [events]} ((:decode-events notes) (:mpe state) bytes)]
-    (reduce (fn [{:keys [state commands]} event]
-              (let [controls (:controls state)]
-                (if-let [result (or (mpe-picker-input options controls event)
-                                    (overlay-mpe-input options controls event model envelope))]
-                  (apply-mpe-control-result state commands result)
-                  (let [note-state (merge (:mpe state) (select-keys controls [:page-id :origin]))
-                        result ((:input-event notes) note-state event model envelope)
-                        routed (targets/launch controls (assoc result :state controls))]
-                    {:state (assoc state :controls (:state routed) :mpe (:state result))
-                     :commands (into commands (:commands routed))}))))
-            {:state (assoc state :mpe note-state) :commands []} events)))
+    (if (fenced-live-retrigger? state events)
+      {:state state}
+      (reduce (fn [{:keys [state commands]} event]
+                (let [controls (:controls state)]
+                  (if-let [result (or (mpe-picker-input options controls event)
+                                      (overlay-mpe-input options controls event model envelope))]
+                    (apply-mpe-control-result state commands result)
+                    (let [note-state (merge (:mpe state) (select-keys controls [:page-id :origin]))
+                          result ((:input-event notes) note-state event model envelope)
+                          routed (targets/launch controls (assoc result :state controls))]
+                      {:state (assoc state :controls (:state routed) :mpe (:state result))
+                       :commands (into commands (:commands routed))}))))
+              {:state (assoc state :mpe note-state) :commands []} events))))
 
 (defn- mpe-control-input [options input state event model envelope]
   (if (:pad-overlay options)
@@ -850,25 +861,28 @@
                       ((:stop notes) (:mpe state) model envelope disconnected?)))}))
 
 (defn- mpe-gesture-member [options zone state bytes model envelope]
-  (let [{decoder :state :keys [events diagnostics]} (mpe-codec/advance zone (get-in state [:mpe :decoder]) bytes)
-        state (-> state (assoc-in [:mpe :decoder] decoder)
-                  (update :mpe mpe/diagnose diagnostics))]
-    (reduce (fn [{:keys [state commands]} {:keys [type voice-id note axis value reason] :as event}]
-              (let [controls (:controls state)
-                    result (or (when (:pad-overlay options)
-                                 (or (mpe-picker-input options controls event)
-                                     (overlay-mpe-input options controls event model envelope)))
-                               (case type
-                             (:note-on :note-off)
-                             (gesture-pad options controls
-                                          {:type :pad :gesture-key voice-id :cell (get (:mpe-note-cells options) note)
-                                           :pressed? (= :note-on type) :axes (:axes event)
-                                           :cancelled? (and (= :note-off type) (not= :released reason))}
-                                          model envelope)
-                             :axis (gesture-axis options controls voice-id axis value model envelope)
-                             {:state controls}))]
-                (apply-mpe-control-result state commands result)))
-            {:state state :commands []} events)))
+  (let [{decoder :state :keys [events diagnostics]} (mpe-codec/advance zone (get-in state [:mpe :decoder]) bytes)]
+    (if (fenced-live-retrigger? state events)
+      {:state state}
+      (reduce (fn [{:keys [state commands]} {:keys [type voice-id note axis value reason] :as event}]
+                (let [controls (:controls state)
+                      result (or (when (:pad-overlay options)
+                                   (or (mpe-picker-input options controls event)
+                                       (overlay-mpe-input options controls event model envelope)))
+                                 (case type
+                                   (:note-on :note-off)
+                                   (gesture-pad options controls
+                                                {:type :pad :gesture-key voice-id :cell (get (:mpe-note-cells options) note)
+                                                 :pressed? (= :note-on type) :axes (:axes event)
+                                                 :cancelled? (and (= :note-off type) (not= :released reason))}
+                                                model envelope)
+                                   :axis (gesture-axis options controls voice-id axis value model envelope)
+                                   {:state controls}))]
+                  (apply-mpe-control-result state commands result)))
+              {:state (-> state (assoc-in [:mpe :decoder] decoder)
+                          (update :mpe mpe/diagnose diagnostics))
+               :commands []}
+              events))))
 
 (defn- mpe-gesture-profile [options]
   (let [note-cells (:mpe-note-cells options)
@@ -1091,6 +1105,7 @@
   under [:local :mpe :diagnostics] in the session snapshot. Poly and Mono
   Aftertouch use :layout :pads. All modes require a captured cycle button and
   a display which receipts presentation via control.display/presented!.
+  In MPE, variation buttons use fixed channels outside the member zone.
   :launch-grid optionally routes pad launches to a musical grid owned by the host.
   Optional :requires-held-launch? is a pure predicate of model and cue. A
   matching cue uses the held gesture immediately, before the launch-mode

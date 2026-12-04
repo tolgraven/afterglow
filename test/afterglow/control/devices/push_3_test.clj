@@ -460,6 +460,83 @@
         (is (= [:latched :held] (launches)))
         (finally (session/close! device))))))
 
+(defn- mpe-palette-options [frame gestures?]
+  (-> (overlay-options {:presentation-receipts? true :open! (constantly :capture)
+                       :render! (fn [_ view] (reset! frame view)) :close! (constantly nil)})
+      (assoc :expression-mode :mpe :cue-gestures? gestures?
+             :zone {:manager-channel 0 :member-channels [1 2]}
+             :mpe-note-cells {40 [0 0] 41 [1 0]})
+      (assoc-in [:layout :encoder-touches :level :channel] 8)
+      (assoc-in [:pad-overlay :open-encoder] (fn [_ id _ _] {:layout :palette :instance-id id}))))
+
+(deftest a-live-mpe-pad-cannot-retrigger-into-a-palette
+  (doseq [gestures? [false true]]
+    (testing (str "cue gestures " gestures?)
+      (let [frame (atom nil)
+            {:keys [show log receive device]} (harness (mpe-palette-options frame gestures?))
+            voice #(get-in (session/snapshot device) [:local :mpe :decoder :voices [2 41] :voice-id])
+            owners #(get-in (session/snapshot device) [:local :controls :pad-overlay-pads])
+            press! #(@receive [0x92 41 127])
+            lift! #(@receive [0x82 41 0])]
+        (try
+          (session/open! device)
+          (press!)
+          (let [first-voice (voice)]
+            (press!)
+            (is (not= first-voice (voice)) "A live pad can re-articulate on the cue grid")
+            (is (= [:latched :latched] (mapv :cue-id (filter (comp #{:cue/launch} :op) @log)))))
+          (let [live-voice (voice)
+                instance-id (some (fn [[id instance]] (when (= :running (:phase instance)) id)) (:instances @show))]
+            (@receive [0x98 9 127])
+            (is (= :palette (get-in @frame [:pad-overlay :layout])))
+            (presentation/presented! @frame)
+            (let [before @log]
+              (press!)
+              (is (= before @log))
+              (is (= live-voice (voice)))
+              (is (empty? (owners)))
+              (is (= :running (get-in @show [:instances instance-id :phase]))))
+            (@receive [0x88 9 0])
+            (let [before @log]
+              (press!)
+              (is (= before @log) "The closing palette keeps the same ownership fence")
+              (is (= live-voice (voice))))
+            (presentation/presented! @frame)
+            (@receive [0x98 9 127])
+            (presentation/presented! @frame)
+            (let [before (count @log)]
+              (lift!)
+              (is (= [{:op :instance/end :instance-id instance-id}]
+                     (mapv #(select-keys % [:op :instance-id]) (drop before @log))))
+              (is (nil? (voice))))
+            (let [before (count @log)]
+              (press!)
+              (is (= [{:op :param/set :param :count :value 8}]
+                     (mapv #(select-keys % [:op :param :value]) (drop before @log))))
+              (is (= #{(voice)} (owners))))
+            (lift!)
+            (is (empty? (owners))))
+          (is (empty? (:errors (session/snapshot device))))
+          (finally (session/close! device)))))))
+
+(deftest mpe-palette-cycle-keeps-member-slide-and-fixed-button-separate
+  (doseq [gestures? [false true]]
+    (let [frame (atom nil)
+          settings (assoc-in (mpe-palette-options frame gestures?) [:layout :buttons :variation]
+                             {:channel 4 :controller 74})
+          member-button (assoc-in settings [:layout :buttons :variation :channel] 2)
+          {:keys [receive device]} (harness settings)]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Button bindings need a captured ID"
+                            (push/profile (merge options member-button))))
+      (try
+        (session/open! device)
+        (@receive [0x92 41 127])
+        (@receive [0xb2 74 127])
+        (is (nil? (:pad-overlay @frame)))
+        (@receive [0xb4 74 127])
+        (is (= :full (get-in @frame [:pad-overlay :layout])))
+        (finally (session/close! device))))))
+
 (deftest presented-mpe-palette-diagnoses-unmapped-notes-without-changing-ownership
   (doseq [gestures? [false true]]
     (let [frame (atom nil)
