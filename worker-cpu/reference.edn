@@ -1,0 +1,72 @@
+{:environment
+ {:os :linux,
+  :arch :x86-64,
+  :jdk "OpenJDK 21.0.13",
+  :active-jvm-processors 2,
+  :nice 8,
+  :initial-heap-mib 128,
+  :maximum-heap-mib 1024,
+  :collector-selection :jvm-default},
+ :revisions
+ {:tolglow "8d753f839344f0b9fe7f09784648443432f6b8cf",
+  :afterglow "82f36d598577a91eccdb5c46bc70bfca1e6b713c"},
+ :unforced
+ {:trials
+  [{:trial :natural-1, :committed-frames 40}
+   {:trial :trace-disabled, :committed-frames 40}
+   {:trial :trace-only, :committed-frames 40}
+   {:trial :natural-2, :committed-frames 40}
+   {:trial :natural-3, :committed-frames 40}],
+  :timeout-count 0,
+  :packet-match-trials [:natural-1 :trace-only :natural-2 :natural-3],
+  :sampled-max-mapper-ms
+  {:natural-1 109.832586, :natural-2 41.894727, :natural-3 23.313559}},
+ :cold
+ {:frame 1,
+  :logical-ms 25.0,
+  :mapper-wall-ms 109.832586,
+  :jobs
+  [{:observed-worker-wall-ms 99.837335,
+    :cpu-lower-ms 33.40823,
+    :cpu-upper-ms 41.074927,
+    :allocated-lower-bytes 5208560,
+    :unobserved-tail-ms 0.579239,
+    :sampled-states {"RUNNABLE" 3},
+    :effect :keyhole}
+   {:observed-worker-wall-ms 105.995744,
+    :cpu-lower-ms 44.234077,
+    :cpu-upper-ms 55.184671,
+    :allocated-lower-bytes 5071960,
+    :unobserved-tail-ms 3.394042,
+    :sampled-states {"RUNNABLE" 3},
+    :effect :wash}],
+  :jfr-overlaps
+  [{:event "jdk.GCPhasePause", :overlap-ms 28.544295}
+   {:event "jdk.ThreadPark", :overlap-ms 5.996957, :effect :keyhole}
+   {:event "jdk.ThreadPark", :overlap-ms 0.566, :effect :wash}]},
+ :forced-park
+ {:jfr-overlaps
+  [{:event "jdk.ThreadPark", :overlap-ms 508.602405, :effect :keyhole}
+   {:event "jdk.ThreadPark", :overlap-ms 508.602394, :effect :wash}],
+  :mapper-wall-ms 538.638469,
+  :frame 11,
+  :jobs
+  [{:observed-worker-wall-ms 508.884733,
+    :cpu-lower-ms 0.131094,
+    :cpu-upper-ms 22.974604,
+    :allocated-lower-bytes 23560,
+    :unobserved-tail-ms 22.673989,
+    :sampled-states {"WAITING" 23},
+    :effect :keyhole}
+   {:observed-worker-wall-ms 509.108073,
+    :cpu-lower-ms 0.369835,
+    :cpu-upper-ms 23.045473,
+    :allocated-lower-bytes 23896,
+    :unobserved-tail-ms 22.412079,
+    :sampled-states {"WAITING" 23},
+    :effect :wash}],
+  :decision-after-budget-set-ms 509.704168,
+  :held-frame 10,
+  :logical-ms 275.0,
+  :timeout-ms 500,
+  :held-packets-match? true}}

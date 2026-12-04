@@ -1,0 +1,114 @@
+{:environment
+ {:os :linux,
+  :arch :x86-64,
+  :jdk "OpenJDK 21.0.13",
+  :active-jvm-processors 2,
+  :nice 8,
+  :initial-heap-mib 128,
+  :maximum-heap-mib 1024,
+  :collector-selection :jvm-default,
+  :fresh-launch-collector :g1,
+  :host :shared,
+  :one-minute-load-near-end 7.86},
+ :source
+ {:tolglow "8d753f839344f0b9fe7f09784648443432f6b8cf",
+  :afterglow "82f36d598577a91eccdb5c46bc70bfca1e6b713c"},
+ :launcher-check
+ {:working-directory-contained-spaces? true,
+  :sources :public-pins,
+  :maven :offline-cache,
+  :exit 0},
+ :unforced
+ {:trials
+  [{:trial :natural-1, :committed-frames 40}
+   {:trial :trace-disabled, :committed-frames 40}
+   {:trial :trace-only, :committed-frames 2}
+   {:trial :natural-2, :committed-frames 3}
+   {:trial :natural-3, :committed-frames 0}],
+  :timeouts
+  [{:trial :trace-only,
+    :frame 3,
+    :logical-ms 75.0,
+    :held-frame 2,
+    :configured-deadline-ms 500,
+    :decision-after-budget-set-ms 500.925044,
+    :stock-jobs
+    [{:effect :wash,
+      :submit-ms 0.028316,
+      :start-ms 32.559004,
+      :finish-ms 312.456154}
+     {:effect :keyhole,
+      :submit-ms 50.356797,
+      :start-ms 54.843253,
+      :finish-ms nil}]}
+   {:mapper-wall-ms 2517.202193,
+    :frame 4,
+    :batch-jfr-overlaps
+    [{:event "jdk.GCPhasePause", :overlap-ms 2248.685009}
+     {:event "jdk.ThreadPark", :overlap-ms 62.194844, :effect :keyhole}
+     {:event "jdk.ThreadPark", :overlap-ms 18.200758, :effect :wash}],
+    :worker-cpu
+    [{:observed-worker-wall-ms 2405.509267,
+      :cpu-lower-ms 5.7937,
+      :cpu-upper-ms 2349.442782,
+      :allocated-lower-bytes 1147416,
+      :unobserved-tail-ms 2343.227035,
+      :sampled-states {"RUNNABLE" 3},
+      :effect :keyhole}
+     {:observed-worker-wall-ms 2449.390567,
+      :cpu-lower-ms 7.425999,
+      :cpu-upper-ms 2351.867971,
+      :allocated-lower-bytes 1719120,
+      :unobserved-tail-ms 2343.798002,
+      :sampled-states {"RUNNABLE" 4},
+      :effect :wash}],
+    :configured-deadline-ms 500,
+    :decision-after-budget-set-ms 2467.832278,
+    :trial :natural-2,
+    :held-frame 3,
+    :logical-ms 100.0,
+    :stock-jobs
+    [{:effect :wash,
+      :submit-ms 0.06538,
+      :start-ms 18.34118,
+      :finish-ms nil}
+     {:effect :keyhole,
+      :submit-ms 58.124454,
+      :start-ms 62.284812,
+      :finish-ms nil}]}
+   {:mapper-wall-ms 510.326143,
+    :frame 1,
+    :batch-jfr-overlaps
+    [{:event "jdk.ThreadPark",
+      :overlap-ms 175.823698,
+      :effect :keyhole}],
+    :worker-cpu
+    [{:observed-worker-wall-ms 316.968117,
+      :cpu-lower-ms 37.277654,
+      :cpu-upper-ms 38.573643,
+      :allocated-lower-bytes 5017008,
+      :unobserved-tail-ms 0.196168,
+      :sampled-states {"RUNNABLE" 10},
+      :effect :keyhole}
+     {:observed-worker-wall-ms 496.673447,
+      :cpu-lower-ms 30.128974,
+      :cpu-upper-ms 46.291712,
+      :allocated-lower-bytes 3984688,
+      :unobserved-tail-ms 15.286558,
+      :sampled-states {"RUNNABLE" 16},
+      :effect :wash}],
+    :configured-deadline-ms 500,
+    :decision-after-budget-set-ms 504.96513,
+    :trial :natural-3,
+    :held-frame nil,
+    :logical-ms 25.0,
+    :stock-jobs
+    [{:effect :wash,
+      :submit-ms 0.24069,
+      :start-ms 8.21808,
+      :finish-ms nil}
+     {:effect :keyhole,
+      :submit-ms 7.841204,
+      :start-ms 11.663573,
+      :finish-ms 328.73542}]}]},
+ :forced-park {:held-frame 10, :held-packets-match? true}}
