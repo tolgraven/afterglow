@@ -198,12 +198,15 @@
     {:contributions (cond-> (conj lower a) between (into between) b (conj b) true (into later))
      :options options}))
 
+(defn- frame-outcome [result]
+  {:universes (into (sorted-map) (map (fn [[u ^bytes b]] [u (vec b)])) (:universes result))
+   :target-order (:target-order result)
+   :values (:values result)
+   :compact (when-let [compact (:compact result)] (frame/project-compact compact))})
+
 (defn- outcome [contributions options]
   (try
-    (let [result (frame/resolve-contributions patch contributions options)]
-      {:universes (into (sorted-map) (map (fn [[u ^bytes b]] [u (vec b)])) (:universes result))
-       :values (:values result)
-       :compact (when-let [compact (:compact result)] (frame/project-compact compact))})
+    (frame-outcome (frame/resolve-contributions patch contributions options))
     (catch clojure.lang.ExceptionInfo e
       {:error (ex-message e) :data (ex-data e)})))
 
@@ -283,6 +286,127 @@
         "A group outside the typed subset names why the frame took the general path")
     (is (nil? (render {:op :multiply :args [(previous [0.0 0.0 0.0]) incoming]} {:typed-layers? false})))
     (is (nil? (meta (frame/resolve-contributions patch [wash] {}))) "No native layer, nothing to report")))
+
+(defn- color-write [id rgb blend]
+  {:target-id id :attribute :color :value rgb :blend blend})
+
+(defn- rich-color-member [blend]
+  {:kind :assignments
+   :source {:effect-id :modifier :instance-id :m}
+   :native-layer {:id :rich-modifier :member 0
+                  :target-ids [:p0 :p1 :par :w0]
+                  :transforms [(step {:op :multiply :args [field incoming]})]}
+   :assignments [(color-write :par [0.25 0.125 0.375] blend)
+                 (color-write :p1 [0.5 0.25 0.125] blend)
+                 (color-write :p0 [0.25 0.5 0.375] blend)]})
+
+(deftest rich-colour-writes-compose-without-changing-values-or-dmx
+  (let [wash (uniform-batch [:p0 :p1 :par] [0.5 0.25 0.125] :wash)
+        white {:kind :assignments :source {:effect-id :white}
+               :assignments [{:target-id :w0 :attribute :white :value 0.5}
+                             {:target-id :par :attribute :dimmer :value 0.75}]}
+        later (color-batch [:p1] [0.75 0.25 0.5] :source :later)]
+    (doseq [[blend expected] [[:replace [0.0625 0.25 0.140625]]
+                              [:max [0.125 0.25 0.140625]]
+                              [:add [0.1875 0.375 0.1875]]]
+            member-opacity [1.0 0.6]
+            hdr? [false true]
+            :let [modifier (cond-> (assoc-in (rich-color-member blend) [:native-layer :member-opacity] member-opacity)
+                             hdr? (-> (assoc :emission-gain 1.5)
+                                      (assoc-in [:native-layer :opacity] 0.75)
+                                      (assoc-in [:native-layer :target-weights]
+                                                {:p0 0.5 :p1 0.0 :par 1.0 :w0 1.0})))
+                  contributions [wash white modifier later]]
+            rich? [true false]
+            :let [options (cond-> {:include-values? rich? :compact-values? true}
+                            hdr? (assoc :hdr {:fixture-ids [:p0]}))]]
+      (testing (pr-str blend member-opacity options)
+        (let [result (frame/resolve-contributions patch contributions options)
+              actual (frame-outcome result)]
+          (is (= {::typed/typed true} (meta result)))
+          (is (= (outcome contributions (assoc options :typed-layers? false)) actual))
+          (is (= (mapv :id fixtures) (:target-order actual)))
+          (is (= 128 (bit-and 255 (nth (get-in actual [:universes 2]) 9))))
+          (when rich?
+            (is (= [0.75 0.25 0.5] (get-in actual [:values :p1 :color])))
+            (when (and (not hdr?) (= 1.0 member-opacity))
+              (is (= expected (get-in actual [:values :p0 :color]))))))))))
+
+(deftest unsupported-rich-colour-writes-use-the-general-layer-compositor
+  (let [modifier (rich-color-member :replace)
+        [par p1 p0] (:assignments modifier)
+        with-rows #(assoc modifier :assignments %)]
+    (doseq [[label blocks]
+            [["repeated target" [(with-rows [par p1 p0 (assoc p0 :value [0.5 0.5 0.5])])]]
+             ["mixed blends" [(with-rows [par (assoc p1 :blend :max) p0])]]
+             ["row opacity" [(with-rows [par p1 (assoc p0 :opacity 0.5)])]]
+             ["additional row data" [(with-rows [par p1 (assoc p0 :cue :modifier)])]]
+             ["exact components" [(with-rows [par p1 (assoc p0 :value [1/3 0.25 0.5])])]]
+             ["colour record" [(with-rows [par p1 (assoc p0 :value (color/rgba [0.25 0.5 0.375]))])]]
+             ["non-colour field" [(with-rows [par p1 p0 {:target-id :par :attribute :dimmer :value 0.5 :blend :replace}])]]
+             ["two populated assignment blocks" [(with-rows [par p1]) (with-rows [p0])]]
+             ["batch and assignments in one member"
+              [(with-rows [par p1]) (merge (select-keys modifier [:source :native-layer])
+                                          (dissoc (color-batch [:p0] (:value p0)) :source))]]]]
+      (testing label
+        (is (= {::typed/fallback :member-writes} (meta (frame/resolve-contributions patch blocks))))
+        (is (= (outcome blocks {:typed-layers? false}) (outcome blocks {})))))
+    (testing "exact layer opacities stay in the general compositor"
+      (doseq [opacity-key [:opacity :member-opacity]
+              :let [blocks [(assoc-in modifier [:native-layer opacity-key] 1/3)]]]
+        (is (= :exact-opacity (::typed/fallback (meta (frame/resolve-contributions patch blocks)))))
+        (is (= (outcome blocks {:typed-layers? false}) (outcome blocks {})))))))
+
+(deftest rich-colour-member-faults-match-the-general-layer-compositor
+  (let [modifier (rich-color-member :replace)
+        bad-row #(update-in modifier [:assignments 2] merge %)
+        later {:kind :assignments :source {:effect-id :later :instance-id :l}
+               :assignments [{:target-id :p0 :attribute :dimmer :value 1.25}]}]
+    (is (::typed/typed (meta (frame/resolve-contributions patch [modifier]))))
+    (doseq [[label blocks source]
+            [["unknown target" [(bad-row {:target-id :missing})] (:source modifier)]
+             ["white-only write" [(bad-row {:target-id :w0})] (:source modifier)]
+             ["invalid blend" [(bad-row {:blend :multiply})] (:source modifier)]
+             ["malformed triple" [(bad-row {:value [0.5 0.5]})] (:source modifier)]
+             ["non-finite triple" [(bad-row {:value [0.5 Double/POSITIVE_INFINITY 0.5]})] (:source modifier)]
+             ["out of range triple" [(bad-row {:value [0.5 0.5 1.25]})] (:source modifier)]
+             ["range exceeded while blending valid inputs"
+              [(uniform-batch [:p0] [0.9 0.25 0.125] :wash) (rich-color-member :add)] (:source modifier)]
+             ["invalid write after a successful layer composition" [modifier later] (:source later)]]]
+      (testing label
+        (let [expected (outcome blocks {:typed-layers? false})]
+          (is (string? (:error expected)))
+          (is (= source (get-in expected [:data :effect-source])))
+          (is (= expected (outcome blocks {}))))))))
+
+(deftest rich-colour-writes-preserve-exact-opacity-and-backdrop-presence
+  (let [denominator 1000000000000000000000000N
+        near-one (/ (dec denominator) denominator)
+        half-red [0.5 0.0 0.0]
+        member {:kind :assignments :source {:effect-id :modifier}
+                :native-layer {:id :modifier :member 0 :transforms [(step (previous half-red))]}
+                :assignments [(color-write :p0 half-red :replace)]}
+        wash (uniform-batch [:p0] [1.0 0.0 0.0] :wash)
+        faint-red [0.1 0.0 0.0]
+        lower-row {:kind :assignments :source {:effect-id :lower}
+                   :assignments [(assoc (color-write :p0 faint-red :replace) :opacity near-one)]}
+        lower-batch (uniform-batch [:p0] faint-red :lower :opacity near-one)
+        tiny-batch (uniform-batch [:p0] [1.0 0.0 0.0] :lower :opacity 1E-400M)
+        fading-member (update member :native-layer assoc
+                              :member-opacity near-one :transforms [(step faint-red)])]
+    (doseq [[label blocks red-byte fallback]
+            [["near-one lower assignment" [wash lower-row member] 25 :values]
+             ["near-one lower batch" [wash lower-batch member] 25 :values]
+             ["near-one member opacity" [wash fading-member] 25 :exact-opacity]
+             ["positive lower opacity establishes backdrop presence" [tiny-batch member] 0 :values]]
+            rich? [true false]
+            :let [options {:include-values? rich? :compact-values? true}]]
+      (testing (str label ", rich output " rich?)
+        (let [result (frame/resolve-contributions patch blocks options)
+              actual (frame-outcome result)]
+          (is (= fallback (::typed/fallback (meta result))))
+          (is (= red-byte (bit-and 255 (first (get-in actual [:universes 1])))))
+          (is (= (outcome blocks (assoc options :typed-layers? false)) actual)))))))
 
 (deftest typed-colour-layers-carry-one-owned-batch-at-the-layer-position
   (let [wash (color-batch colour-ids (repeat (* 3 (count colour-ids)) 0.5))
