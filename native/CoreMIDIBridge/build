@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$#" -gt 1 ]]; then
+  echo "Usage: $0 [output]" >&2
+  exit 2
+fi
+
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+out="${1:-$root/target/coremidi-bridge/AfterglowCoreMIDIBridge}"
+if [[ "$out" != /* ]]; then
+  out="$PWD/$out"
+fi
+mkdir -p "$(dirname "$out")"
+xcrun clang -std=c17 -O2 -Wall -Wextra -Werror -fblocks -mmacosx-version-min=14.0 \
+  -framework CoreMIDI -framework CoreFoundation -o "$out" "$root/native/CoreMIDIBridge/main.c"
+echo "$out"
