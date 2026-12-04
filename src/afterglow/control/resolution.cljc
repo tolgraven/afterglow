@@ -1,7 +1,8 @@
 (ns afterglow.control.resolution
   "Infer physical channel precision from an immutable fixture patch and authored
   output expressions. A binding with no physical destination stays continuous."
-  (:require [afterglow.render.photometry :as photometry]
+  (:require [afterglow.render.blocks.library :as materials]
+            [afterglow.render.photometry :as photometry]
             [clojure.set :as set]))
 
 (defn- id-key [x] (if (string? x) (keyword x) x))
@@ -38,10 +39,13 @@
   (let [by-id (into {} (map (fn [fixture] [(field fixture :id) (fixture-widths fixture)])) fixtures)]
     (->PatchWidths (reduce (partial merge-with max) {} (vals by-id)) by-id)))
 
-(defn- output-entries [definition]
-  (let [outputs (field definition :outputs)]
-    (concat (if (map? outputs) (map (fn [[attr expr]] {:attribute attr :value expr}) outputs) outputs)
-            (field (field definition :layer) :transforms))))
+(defn- output-entries [outputs bindings]
+  (if (map? outputs)
+    ;; Match Tolglow's registry/output-entries when assigning block indices.
+    (let [indexed? (some (fn [[kind index]] (and (= :outputs kind) (nat-int? index))) (keys bindings))]
+      (map (fn [[attr expr]] {:attribute attr :value expr})
+           (if indexed? (sort-by (comp str key) outputs) outputs)))
+    outputs))
 
 (defn- references? [bindings param expression visited]
   (boolean
@@ -55,6 +59,38 @@
                      (when-let [binding (get bindings ref)]
                        (references? bindings param binding (conj visited ref))))))))
          (tree-seq coll? seq expression))))
+
+(defn- literal-amount [amount]
+  (let [value (if (= :const (id-key (field amount :op))) (field amount :value) amount)]
+    (when (number? value) value)))
+
+(defn- prefab-signal [template stage]
+  (when template
+    (try
+      (materials/signal template (field stage :inputs) (field stage :coordinates))
+      (catch #?(:clj clojure.lang.ExceptionInfo :cljs :default) _ nil))))
+
+(defn- chain-references? [bindings catalog param binding base visited]
+  ;; A full replacement discards the signal before it, including earlier stages.
+  (loop [stages (rseq (vec (field binding :stages)))]
+    (if-let [stage (first stages)]
+      (let [template (get catalog (id-key (field stage :block)))
+            mode (id-key (or (field stage :mode) (field template :mode)))
+            amount (get stage :amount (get stage "amount" ::absent))
+            literal (literal-amount amount)]
+        (cond
+          (and literal (zero? literal)) (recur (next stages))
+          (references? bindings param [(prefab-signal template stage) amount] visited) true
+          (and (= :replace mode) (or (= ::absent amount) (and literal (== 1 literal)))) false
+          :else (recur (next stages))))
+      (references? bindings param base visited))))
+
+(defn- output-references? [bindings catalog param index attr value]
+  (let [[path binding] (when (and (some? index) (seq bindings))
+                         (or (find bindings [:outputs index]) (find bindings [:outputs attr])))]
+    (if binding
+      (chain-references? bindings catalog param binding (get binding :base (get binding "base" value)) #{path})
+      (references? bindings param value #{}))))
 
 (defn- targets [ids] (when (coll? ids) (set ids)))
 
@@ -70,16 +106,18 @@
    (let [patch (if (instance? PatchWidths fixtures) fixtures (patch-widths fixtures))
          param (id-key parameter)
          bindings (field definition :blocks)
-         selected (intersection (targets (field definition :targets)) (targets instance-targets))]
-     (largest
-      (keep (fn [output]
-              (let [attr (id-key (field output :attribute)) ref [:outputs attr]]
-                (when (or (references? bindings param (field output :value) #{})
-                          (when-let [binding (get bindings ref)] (references? bindings param binding #{ref})))
-                  (if-some [ids (intersection selected (targets (field output :targets)))]
-                    (largest (keep #(get-in (:by-id patch) [% attr]) ids))
-                    (get (:all patch) attr)))))
-            (output-entries definition))))))
+         catalog (when (seq bindings)
+                   (merge materials/built-in (field definition :imported-prefabs) (field definition :prefabs)))
+         selected (intersection (targets (field definition :targets)) (targets instance-targets))
+         bits (fn [index output]
+                (let [attr (id-key (field output :attribute))]
+                  (when (output-references? bindings catalog param index attr (field output :value))
+                    (if-some [ids (intersection selected (targets (field output :targets)))]
+                      (largest (keep #(get-in (:by-id patch) [% attr]) ids))
+                      (get (:all patch) attr)))))
+         outputs (output-entries (field definition :outputs) bindings)
+         transforms (field (field definition :layer) :transforms)]
+     (largest (concat (keep identity (map-indexed bits outputs)) (keep (partial bits nil) transforms))))))
 
 (defn fine-step
   "Relative increment for a physical continuous control. Bounds within [0,1]
