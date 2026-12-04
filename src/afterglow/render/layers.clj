@@ -397,9 +397,6 @@
              (recur (next remaining) (into seen columns))))
       true)))
 
-(defn- packed-factor? [x]
-  (or (double? x) (float? x) (integer? x)))
-
 (defn- direct-group [blocks]
   (let [members (ordered-members blocks)
         ordered (vec (mapcat (fn [member] (check-member! member) member) members))
@@ -411,7 +408,7 @@
 
         (or (zero? opacity) (empty? target-weights)) []
 
-        (and (packed-factor? opacity) (every-weight? packed-factor? target-weights)
+        (and (typed/packed-factor? opacity) (every-weight? typed/packed-factor? target-weights)
              (or (= 1 (count ordered)) (independent-columns? ordered)))
         (let [masked (mapv (fn [block]
                              ((if (= :batch (:kind block)) masked-batch masked-assignments)
@@ -455,9 +452,9 @@
 
           (or (some? targets) inherit-backdrop?) {::typed/fallback :previous-targets}
 
-          (not (and (packed-factor? opacity)
-                    (or (nil? assignments) (packed-factor? member-opacity))
-                    (or (nil? target-weights) (every-weight? packed-factor? target-weights))))
+          (not (and (typed/packed-factor? opacity)
+                    (typed/colour-opacity? (some? assignments) member-opacity)
+                    (or (nil? target-weights) (every-weight? typed/packed-factor? target-weights))))
           {::typed/fallback :exact-opacity}
 
           :else
@@ -484,9 +481,7 @@
     (if (keyword? plans)
       plans
       (let [ctx (cond-> ctx
-                  ;; Exact opacities can round to zero or one when packed,
-                  ;; changing whether a lower write is blended or present.
-                  (some :packed-assignments? (vals plans)) (assoc :packed-opacity? packed-factor?))
+                  (some :packed-assignments? (vals plans)) (assoc :packed-assignments? true))
             out (reduce-kv
                  (fn [out i {:keys [native-layer] :as block}]
                    (cond
