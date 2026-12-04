@@ -169,11 +169,27 @@
                 (= :temporary mode) (encoder-gesture/start-temporary-tail note time-ms))]
     (encoder-gesture/release state (encoder-control-id note) time-ms touched?)))
 
-(defn- retain-stale-encoder-input
-  [modifier-cc modifier-key state {:keys [type note controller raw-value]} {:keys [time-ms] :as envelope}]
+(def effect-selection-controls
+  "Push 2 Mute and Solo CCs from the legacy Ableton Push 2 button layout."
+  {60 :mute 61 :solo})
+
+(defn- hold-selection-button [state controller down?]
+  (update state :effect-selection-buttons (fnil (if down? conj disj) #{}) controller))
+
+(defn- shift-button [state down?]
+  (cond-> (assoc state :shift? down?) (not down?) (dissoc :shift-patch)))
+
+(defn- retain-stale-input
+  [selection-buttons modifier-cc modifier-key state {:keys [type note channel controller raw-value]} {:keys [time-ms] :as envelope}]
   (cond
     (and (:ready? state) (= :control-change type) (= modifier-cc controller))
     (assoc state modifier-key (pos? raw-value))
+
+    (and (selection-buttons controller) (:ready? state) (= :control-change type) (= 0 channel))
+    (hold-selection-button state controller (pos? raw-value))
+
+    (and (seq selection-buttons) (:ready? state) (= :control-change type) (= 49 controller))
+    (shift-button state (pos? raw-value))
 
     (and (:ready? state) (= :note-on type) (<= 0 note 7) (get state modifier-key))
     ;; Keep the physical touch suppressed without selecting a new show target.
@@ -370,8 +386,7 @@
     {:state state :lifecycle :suspend}
     (not (:ready? state)) {:state state}
     (and (= :control-change (:type event)) (= 49 (:controller event)))
-    {:state (cond-> (assoc state :shift? (pos? (:raw-value event)))
-              (zero? (:raw-value event)) (dissoc :shift-patch))}
+    {:state (shift-button state (pos? (:raw-value event)))}
     (and (= :control-change (:type event)) (= 86 (:controller event)))
     {:state (assoc state :record? (pos? (:raw-value event)))}
     (and (= :note-on (:type event)) (<= 0 (:note event) 9))
@@ -649,6 +664,7 @@
                                 :pad-overlay-projection :pad-overlay-presented)
                  :pads {} :holds {} :ready? false :last-leds {} :last-display nil
                  :last-touch-strip nil :display-buttons #{}
+                 :effect-selection-buttons #{}
                  :touches {} :touch-order [] :shift? false :shift-patch nil :record? false
                  :temporary-encoder-modifier-down? false :pressed-pads #{} :pad-instances {})
             (:active-grid state) (assoc :active-grid active-grid/initial-state :last-grid-indicator nil))
@@ -705,6 +721,9 @@
   without touch use ordinary control after a short release tail.
   :active-cue-grid? enables Select and Duplicate to open separate active
   instance modes, with Page Left/Right for pagination.
+  :effect-selection? true enables the dedicated Solo and Mute buttons.
+  A host may supply :effect-selection-buttons with only the free selection CCs.
+  Hold Shift while pressing either to toggle the current effect additively.
   Optional :requires-held-launch? is a pure predicate of model and cue. A
   matching cue uses the held gesture even while Shift is down.
   Optional :pad-overlay is a host projection and input pair. :project takes
@@ -725,7 +744,7 @@
   Optional :reset takes the overlay state when Push resets or stops."
   [{:keys [device-id page-id timeout-ms led-batch-size target-search display launch-receipt
            operator-gestures? temporary-encoder-modifier active-cue-grid? pad-overlay parameter-editor
-           encoder-overlay]
+           encoder-overlay effect-selection? effect-selection-buttons]
     :or {device-id 0 page-id :main timeout-ms 1500 led-batch-size 8} :as options}]
   (codec/palette-request device-id 0)
   (when (and pad-overlay (not (every? ifn? ((juxt :input :project) pad-overlay))))
@@ -736,6 +755,8 @@
   (when-not (and (number? timeout-ms) (pos? timeout-ms)
                  (integer? led-batch-size) (<= 1 led-batch-size 16))
     (throw (ex-info "Invalid Push 2 timeout/batch size" {})))
+  (when (and (contains? options :effect-selection?) (not (boolean? effect-selection?)))
+    (throw (ex-info "Push 2 :effect-selection? must be boolean" {})))
   (when (and (some? temporary-encoder-modifier)
              (not (and (true? operator-gestures?)
                        (or (#{:accent :shift} temporary-encoder-modifier)
@@ -746,6 +767,11 @@
                       (if (contains? #{nil :accent :shift 49} temporary-encoder-modifier)
                         accent-cc temporary-encoder-modifier))
         modifier-key (when (some? modifier-cc) :temporary-encoder-modifier-down?)
+        selection-buttons (if (false? effect-selection?) {}
+                              (dissoc (select-keys effect-selection-controls
+                                                   (or effect-selection-buttons
+                                                       (when effect-selection? (keys effect-selection-controls))))
+                                      modifier-cc))
         grid (launch/grid options)
         {:keys [modes actions] :as display-capabilities} (:display-capabilities display)
         _ (when-not (and (or (nil? modes) (and (set? modes) (seq modes) (every? display/modes modes)))
@@ -770,6 +796,8 @@
                     down? (and control (pos? (:raw-value event)))
                     cc (when down? control)
                     modifier-input? (and control (= modifier-cc control))
+                    selection-control (when (and (= 0 (:channel event)) (nil? (:fault state)))
+                                        (selection-buttons control))
                     encoder-input (when-not modifier-input?
                                     (encoder-overlay-input encoder-overlay state event model))
                     overlay-input (when (and pad-overlay (not modifier-input?) (not encoder-input))
@@ -779,6 +807,11 @@
                   modifier-input? {:state (assoc state modifier-key down?)}
                   encoder-input encoder-input
                   overlay-input overlay-input
+                  selection-control
+                  (let [command (when (and down? (not (contains? (:effect-selection-buttons state) control)))
+                                  (push-view/effect-selection-command state model selection-control (:shift? state)))]
+                    (cond-> {:state (hold-selection-button state control down?)}
+                      command (assoc :commands [command])))
                   (and target-search (= 111 cc))
                   {:state (targets/toggle (cond-> state (:active-grid state) (set-active-grid-mode nil))
                                           target-search model)}
@@ -822,7 +855,9 @@
                           (assoc-in [:pad-instances note] (:instance-id ack)))
                  :commands (:commands hold)})))}
       grid launch-receipt)
-      modifier-key (assoc :stale-input (partial retain-stale-encoder-input modifier-cc modifier-key))
+      (seq selection-buttons) (assoc :unique-command-prefix? true :fence-captured-commands? true)
+      (or modifier-key (seq selection-buttons))
+      (assoc :stale-input (partial retain-stale-input selection-buttons modifier-cc modifier-key))
       (:reset encoder-overlay) (with-encoder-overlay-reset (:reset encoder-overlay))
       (true? operator-gestures?) with-encoder-gestures)))
 

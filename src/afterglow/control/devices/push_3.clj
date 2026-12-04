@@ -268,6 +268,25 @@
     (cond-> (update state :buttons (if down? conj disj) id)
       (and (not down?) (= :shift (get-in options [:button-bindings id]))) (dissoc :shift-patch))))
 
+(def ^:private selection-actions
+  {:effect-selection/solo :solo :effect-selection/mute :mute})
+
+(defn- default-selection-bindings [{:keys [button-bindings layout effect-selection? effect-selection-reserved-buttons
+                                           temporary-encoder-modifier] :as options}]
+  (if (and (not (false? effect-selection?)) (map? (get options :button-bindings {})))
+    (reduce-kv (fn [configured action id]
+                 (let [address (get-in layout [:buttons id])]
+                   (cond-> configured
+                     (and address (not (#{shift-address accent-address} address))
+                          (not= id temporary-encoder-modifier)
+                          (not (contains? effect-selection-reserved-buttons id))
+                          (not (contains? (::mpe-members options) (:channel address)))
+                          (not (contains? button-bindings id))
+                          (not (some #{action} (vals button-bindings))))
+                     (assoc-in [:button-bindings id] action))))
+               options selection-actions)
+    options))
+
 (defn- button [options state event model]
   (let [id (:control-id event) down? (:pressed? event)
         previously-down? (contains? (:buttons state) id)
@@ -279,6 +298,9 @@
         (case action
         :blackout {:state state :commands [{:op :blackout/set :value (not (:blackout? model))}]}
         :transport {:state state :commands [{:op :transport/set :transport {:playing? (not (get-in model [:transport :playing?]))}}]}
+        (:effect-selection/solo :effect-selection/mute)
+        (let [command (push-view/effect-selection-command state model (selection-actions action) (shift-held? options state))]
+          (cond-> {:state state} command (assoc :commands [command])))
         :target-picker {:state (targets/toggle state (:target-search options) model)}
         :page-left {:state (if (:target-picker state) (targets/page state -1) (assoc state :origin [(max 0 (- x 8)) y]))}
         :page-right {:state (if (:target-picker state) (targets/page state 1) (assoc state :origin [(+ x 8) y]))}
@@ -621,6 +643,8 @@
       (valid! (and (contains? (:buttons layout) id)
                    (or (display/action? action)
                        (#{:shift :blackout :transport :page-left :page-right :page-up :page-down :suspend :target-picker} action)
+                       (and (selection-actions action) (not= id temporary-encoder-modifier)
+                            (not (contains? (::mpe-members options) (get-in layout [:buttons id :channel]))))
                        (and (::gesture options) (= action (get-in options [::gesture :gesture-modifier])))
                        (and (:pad-overlay options) (variation-actions action))))
               "Button bindings need a captured ID and supported semantic action" {:id id}))
@@ -904,6 +928,21 @@
                      (assoc (stop latest model envelope disconnected?)
                             :gesture-ends (encoder-gesture/detached-terminals resolved)))))))
 
+(defn- keep-selection-button-state [{:keys [stale-input] :as profile} {:keys [layout button-bindings] :as options}]
+  (let [mpe-layout (when (= :mpe (:expression-mode options)) (codec/compile-layout layout))]
+    (assoc profile
+           :unique-command-prefix? true :fence-captured-commands? true
+           :capabilities (update-in (:capabilities profile) [:controls] conj :effect-selection)
+           :stale-input (fn [state input envelope]
+                          (let [state (if stale-input (stale-input state input envelope) state)
+                                {:keys [type control-id pressed?]} (if mpe-layout (codec/decode mpe-layout input) input)
+                                action (button-bindings control-id)]
+                            (if (and (= :button type) (or (= :shift action) (selection-actions action)))
+                              (if mpe-layout
+                                (update state :controls #(set-held-button options % control-id pressed?))
+                                (set-held-button options state control-id pressed?))
+                              state))))))
+
 (defn profile
   "Build Push 3 User Mode controls. :expression-mode :mpe additionally requires
   :zone and :mpe-note-cells {note [x y]} captured across rotating member channels.
@@ -914,6 +953,11 @@
   Accent is the default temporary modifier. A captured logical button ID can
   override it. Legacy :shift settings select Accent. Shift defaults to fine
   adjustment when its factory address is available and no Shift is mapped.
+  Free captured User Mode buttons named :solo and :mute default to effect
+  selection. Bind other captured IDs to :effect-selection/solo and
+  :effect-selection/mute to remap them. :effect-selection? false disables
+  automatic bindings. Hold Shift to make either action additive. In MPE,
+  these buttons must use fixed channels outside the MPE member channels.
   Bind a touch note and turn CC to the same logical encoder ID for temporary edits.
   Captured `:layout :encoder-slots` labels the display columns. A slotted
   parameter binding can set zero-based `:component` for direct compound edits.
@@ -942,7 +986,7 @@
   matching cue uses the held gesture immediately, before the launch-mode
   override or an expressive tap/hold decision."
   [options]
-  (doseq [key [:cue-gestures? :operator-gestures?] :when (contains? options key)]
+  (doseq [key [:cue-gestures? :operator-gestures? :effect-selection?] :when (contains? options key)]
     (valid! (boolean? (get options key)) "Gesture opt-in must be boolean" {:option key}))
   (when (some? (:parameter-editor options))
     (valid! (ifn? (:parameter-editor options)) "Parameter editor must be callable" {}))
@@ -958,7 +1002,7 @@
                                        (:pressure-param options) (update :param-mappings
                                                                         #(merge {(:pressure-param options) :pressure} %))))))
         {:keys [pad-overlay layout button-bindings display temporary-encoder-modifier] :as options}
-        (encoder-modifier-options (shift-options options))
+        (default-selection-bindings (encoder-modifier-options (shift-options options)))
         _ (when pad-overlay
             (let [buttons (when (map? button-bindings)
                             (filter (comp variation-actions val) button-bindings))]
@@ -981,7 +1025,8 @@
     (cond-> (launch/with-grid profile grid (:launch-receipt options))
       (:display options) (assoc :feedback (partial display-feedback options))
       (:operator-gestures? options) (with-encoder-gestures options)
-      pad-overlay (with-pad-overlay options))))
+      pad-overlay (with-pad-overlay options)
+      (some selection-actions (vals button-bindings)) (keep-selection-button-state options))))
 
 (defn connect!
   "Explicitly open an injected MIDI transport. Manual session/suspend! and
