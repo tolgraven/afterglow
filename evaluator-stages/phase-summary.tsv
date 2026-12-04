@@ -1,0 +1,11 @@
+phase	mean_ms	p50_ms	p95_ms	share_of_residual_elapsed_pct
+before-resolve	0.103	0.079	0.164	0.4
+engine-outside-batch	0.699	0.388	0.875	2.6
+input-and-render-prep	0.290	0.242	0.528	1.1
+light-scenes	0.008	0.007	0.011	0.0
+native-layer-composition	20.877	19.708	26.770	77.3
+other-after-resolve	0.101	0.075	0.164	0.4
+other-owner	1.064	0.728	2.353	3.9
+other-resolve	2.627	2.331	4.281	9.7
+output-handoff-with-capture	0.068	0.037	0.078	0.3
+rich-values-and-dmx-packing	1.155	1.060	1.516	4.3

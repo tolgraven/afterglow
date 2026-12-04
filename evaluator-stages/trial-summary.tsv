@@ -1,0 +1,7 @@
+trial	profile	warmup	commits	cpu_matches	packet_matches	owner_p50_ms	batch_p50_ms	outside_batch_p50_ms
+0	control	true	40	40	40	33.231	6.201	26.613
+1	instrumented	true	40	40	40	31.525	5.531	25.828
+2	control	false	40	40	40	29.312	5.327	23.945
+3	instrumented	false	40	40	40	32.561	5.462	26.645
+4	instrumented	false	40	40	40	29.640	5.446	23.935
+5	control	false	40	40	40	31.001	6.252	24.390
