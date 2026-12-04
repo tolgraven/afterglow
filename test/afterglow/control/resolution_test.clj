@@ -1,9 +1,11 @@
 (ns afterglow.control.resolution-test
   (:require [afterglow.control.resolution :as resolution]
             [afterglow.control.parameter-edit :as edit]
+            [afterglow.render.blocks :as blocks]
             [afterglow.render.frame :as frame]
             [afterglow.render.frame-test :refer [assignment bytes-at]]
-            [clojure.test :refer [deftest is]]))
+            [afterglow.render.ir :as ir]
+            [clojure.test :refer [deftest is testing]]))
 
 (defn fixture [chans] {:id :light :address 1 :universe 1 :channels chans})
 
@@ -37,6 +39,74 @@
     (is (= 16 (resolution/parameter-bits [{"id" "spot" "channels" {"pan" [1 2]}}]
                                           {"outputs" {"pan" {"op" "param" "key" "width"}}}
                                           "width" ["spot"])))))
+
+(deftest output-block-indices-follow-registry-order-and-keep-target-types
+  (let [coarse (fixture {:fog 1 :pan [2 3]})
+        fine (assoc (fixture {:fog [1 2]}) :id "light" :address 4)
+        patch (resolution/patch-widths [coarse fine])
+        dry {:op :const :value 0.0}
+        indexed {[:outputs 0] {:base knob :stages []}}]
+    (testing "map shorthand sorts attribute keys, while a vector uses its authored order"
+      (doseq [outputs [(array-map :pan dry :fog dry) (array-map :fog dry :pan dry)]]
+        (is (= 8 (resolution/parameter-bits patch {:outputs outputs :blocks indexed} :width [:light]))))
+      (is (= 16 (resolution/parameter-bits patch {:outputs [{:attribute :pan :value dry}
+                                                           {:attribute :fog :value dry}]
+                                                 :blocks indexed} :width [:light]))))
+    (testing "an indexed binding addresses one output even when two share an attribute"
+      (let [outputs [{:attribute :fog :value dry :targets ["light"]}
+                     {:attribute :fog :value dry :targets [:light]}]
+            definition {:outputs outputs :blocks indexed :targets ["light" :light]}]
+        (is (= 16 (resolution/parameter-bits patch definition :width)))
+        (is (= 16 (resolution/parameter-bits patch definition :width ["light"])))
+        (is (nil? (resolution/parameter-bits patch definition :width [:light])))
+        (is (nil? (resolution/parameter-bits patch (assoc definition :targets [:light]) :width)))))
+    (testing "unrestricted output selection uses the finest channel of a mixed patch"
+      (let [definition {:outputs {:fog dry} :blocks indexed}]
+        (is (= 8 (resolution/parameter-bits patch definition :width [:light])))
+        (is (= 16 (resolution/parameter-bits patch definition :width ["light" :light])))))))
+
+(deftest an-output-block-replaces-its-dry-expression-without-addressing-layer-transforms
+  (let [patch (resolution/patch-widths [(fixture {:fog 1 :pan [2 3]})])
+        dry {:op :param :key :dry}
+        stage {:block :lfo/sine :mode :add :inputs {:phase {:op :param :key :phase}}}
+        output {:outputs {:fog dry}}]
+    (doseq [ref [[:outputs 0] [:outputs :fog]]]
+      (let [explicit (assoc output :blocks {ref {:base knob :stages [stage]}})
+            implicit (assoc output :blocks {ref {:stages [stage]}})]
+        (is (= 8 (resolution/parameter-bits patch explicit :width)))
+        (is (nil? (resolution/parameter-bits patch explicit :dry)))
+        (is (= 8 (resolution/parameter-bits patch explicit :phase)))
+        (is (= 8 (resolution/parameter-bits patch implicit :dry)))))
+    (let [layered (assoc output :layer {:transforms [{:attribute :pan :value dry}]})]
+      (is (= 16 (resolution/parameter-bits patch layered :dry)))
+      (doseq [ref [[:outputs 0] [:outputs :fog]]]
+        (is (= 16 (resolution/parameter-bits patch (assoc layered :blocks {ref {:base knob :stages []}}) :dry))))
+      (is (nil? (resolution/parameter-bits patch (assoc layered :blocks {[:outputs 1] {:base knob :stages []}}) :width))))))
+
+(deftest indexed-precision-drives-one-fog-code-and-preserves-component-bounds
+  (let [hazer (fixture {:fog 1})
+        chain {:base knob :stages []}
+        definition {:outputs [{:attribute :fog :value 0.0}] :blocks {[:outputs 0] chain}}
+        bits (resolution/parameter-bits [hazer] definition :width)
+        schema {:type :number :bounds [0 0.9]}
+        start (/ 127.0 255)
+        next (edit/edit schema start 1 {:fine? true :dmx-bits bits})
+        evaluate (ir/compile-expression (:expression (blocks/plan chain)))
+        capture (fn [value]
+                  (let [fog (evaluate {:params {:width value}})]
+                    (bytes-at (frame/resolve-frame [hazer] [(assignment :light :fog fog)]) 1 1)))]
+    (is (= 8 bits))
+    (is (= (+ start (/ 1.0 255)) next))
+    (is (= [[127] [128]] (mapv capture [start next]))))
+  (let [fixture (fixture {:pan [1 2] :tilt 3})
+        definition {:outputs [{:attribute :aim :value [0 0 0]}]
+                    :blocks {[:outputs 0] {:base knob :stages []}}}
+        bits (resolution/parameter-bits [fixture] definition :width)
+        schema {:type :vector :size 3 :bounds [-2 2]}
+        tweak #(edit/edit schema % 1 {:fine? true :dmx-bits bits :component 1})]
+    (is (= 16 bits))
+    (is (= [0.25 (+ -1.0 (/ 4.0 65535)) 1.5] (tweak [0.25 -1.0 1.5])))
+    (is (= [0.25 2 1.5] (tweak [0.25 2 1.5])))))
 
 (deftest normalized-fine-tick-reaches-the-next-physical-code
   (doseq [attr [:pan :tilt :dimmer] bits [8 16]]

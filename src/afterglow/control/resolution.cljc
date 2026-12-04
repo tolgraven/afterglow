@@ -38,10 +38,13 @@
   (let [by-id (into {} (map (fn [fixture] [(field fixture :id) (fixture-widths fixture)])) fixtures)]
     (->PatchWidths (reduce (partial merge-with max) {} (vals by-id)) by-id)))
 
-(defn- output-entries [definition]
-  (let [outputs (field definition :outputs)]
-    (concat (if (map? outputs) (map (fn [[attr expr]] {:attribute attr :value expr}) outputs) outputs)
-            (field (field definition :layer) :transforms))))
+(defn- output-entries [outputs bindings]
+  (if (map? outputs)
+    ;; Match Tolglow's registry/output-entries when assigning block indices.
+    (let [indexed? (some (fn [[kind index]] (and (= :outputs kind) (nat-int? index))) (keys bindings))]
+      (map (fn [[attr expr]] {:attribute attr :value expr})
+           (if indexed? (sort-by (comp str key) outputs) outputs)))
+    outputs))
 
 (defn- references? [bindings param expression visited]
   (boolean
@@ -55,6 +58,14 @@
                      (when-let [binding (get bindings ref)]
                        (references? bindings param binding (conj visited ref))))))))
          (tree-seq coll? seq expression))))
+
+(defn- output-references? [bindings param index attr value]
+  (let [[path binding] (when (and (some? index) (seq bindings))
+                         (or (find bindings [:outputs index]) (find bindings [:outputs attr])))
+        base (get binding :base (get binding "base" value))
+        visited (if path #{path} #{})]
+    (or (references? bindings param base visited)
+        (and binding (references? bindings param (field binding :stages) visited)))))
 
 (defn- targets [ids] (when (coll? ids) (set ids)))
 
@@ -70,16 +81,17 @@
    (let [patch (if (instance? PatchWidths fixtures) fixtures (patch-widths fixtures))
          param (id-key parameter)
          bindings (field definition :blocks)
-         selected (intersection (targets (field definition :targets)) (targets instance-targets))]
+         selected (intersection (targets (field definition :targets)) (targets instance-targets))
+         outputs (map-indexed vector (output-entries (field definition :outputs) bindings))
+         transforms (map (fn [transform] [nil transform]) (field (field definition :layer) :transforms))]
      (largest
-      (keep (fn [output]
-              (let [attr (id-key (field output :attribute)) ref [:outputs attr]]
-                (when (or (references? bindings param (field output :value) #{})
-                          (when-let [binding (get bindings ref)] (references? bindings param binding #{ref})))
+      (keep (fn [[index output]]
+              (let [attr (id-key (field output :attribute))]
+                (when (output-references? bindings param index attr (field output :value))
                   (if-some [ids (intersection selected (targets (field output :targets)))]
                     (largest (keep #(get-in (:by-id patch) [% attr]) ids))
                     (get (:all patch) attr)))))
-            (output-entries definition))))))
+            (concat outputs transforms))))))
 
 (defn fine-step
   "Relative increment for a physical continuous control. Bounds within [0,1]
