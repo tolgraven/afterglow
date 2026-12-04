@@ -1,0 +1,16 @@
+{"case":"pair","tolglow":"fc2ad9d36b7bbbf0f71f3fc0d315710581dadb92","afterglow":"bf798e99af8ff9f86a67e24d4e17ab58e0107dad","mode":"baseline"}
+{"binding":"params","mode":"direct","output":"ordinary","bits":8,"decimals":3,"step":0.0039215686274509665,"before":[127,128,0],"after":[128,128,0]}
+{"binding":"varyings","mode":"direct","output":"ordinary","bits":8,"decimals":3,"step":0.0039215686274509665,"before":[127,128,0],"after":[128,128,0]}
+{"binding":"params","mode":"replace","output":"ordinary","bits":16,"decimals":5,"step":1.5259021896696368E-5,"before":[127,128,0],"after":[127,128,0]}
+{"binding":"params","mode":"add","output":"ordinary","bits":16,"decimals":5,"step":1.5259021896696368E-5,"before":[127,255,127],"after":[127,255,128]}
+{"binding":"params","mode":"replace","output":"named","bits":16,"decimals":5,"step":1.5259021896696368E-5,"before":[127,128,0],"after":[127,128,0]}
+{"binding":"params","mode":"add","output":"named","bits":16,"decimals":5,"step":1.5259021896696368E-5,"before":[127,255,127],"after":[127,255,128]}
+{"binding":"params","mode":"replace","output":"indexed","bits":16,"decimals":5,"step":1.5259021896696368E-5,"before":[127,128,0],"after":[127,128,0]}
+{"binding":"params","mode":"add","output":"indexed","bits":16,"decimals":5,"step":1.5259021896696368E-5,"before":[127,255,127],"after":[127,255,128]}
+{"binding":"varyings","mode":"replace","output":"ordinary","bits":16,"decimals":5,"step":1.5259021896696368E-5,"before":[127,128,0],"after":[127,128,0]}
+{"binding":"varyings","mode":"add","output":"ordinary","bits":16,"decimals":5,"step":1.5259021896696368E-5,"before":[127,255,127],"after":[127,255,128]}
+{"binding":"varyings","mode":"replace","output":"named","bits":16,"decimals":5,"step":1.5259021896696368E-5,"before":[127,128,0],"after":[127,128,0]}
+{"binding":"varyings","mode":"add","output":"named","bits":16,"decimals":5,"step":1.5259021896696368E-5,"before":[127,255,127],"after":[127,255,128]}
+{"binding":"varyings","mode":"replace","output":"indexed","bits":16,"decimals":5,"step":1.5259021896696368E-5,"before":[127,128,0],"after":[127,128,0]}
+{"binding":"varyings","mode":"add","output":"indexed","bits":16,"decimals":5,"step":1.5259021896696368E-5,"before":[127,255,127],"after":[127,255,128]}
+{"case":"result","passed":14}
