@@ -1,0 +1,12 @@
+tolglow=8d753f839344f0b9fe7f09784648443432f6b8cf afterglow=82f36d598577a91eccdb5c46bc70bfca1e6b713c baseline=3261bae1095ad10cc54da229b08ed29c85299542 candidate=27ed5055fdd1b3dcc9ffcbe6c2d6a7b17a56a927
+baseline_blob=77d309fb1a1f1e5c5062e4a7652e5a9b4953466b candidate_blob=7ca21d19f3ee421b43a44e81cc2178e59c3f36ef
+host=Linux x86_64
+openjdk version "21.0.13" 2026-10-20
+OpenJDK Runtime Environment (build 21.0.13+9-1-deb13u2-Debian)
+OpenJDK 64-Bit Server VM (build 21.0.13+9-1-deb13u2-Debian, mixed mode, sharing)
+candidate-1 cpu full-byte match 40/40
+candidate-1 artdmx full-byte match 40/40
+candidate-2 cpu full-byte match 40/40
+candidate-2 artdmx full-byte match 40/40
+baseline-2 cpu full-byte match 40/40
+baseline-2 artdmx full-byte match 40/40

@@ -1,0 +1,55 @@
+diff --git a/src/afterglow/render/ir.clj b/src/afterglow/render/ir.clj
+index 77d309fb1a..7ca21d19f3 100644
+--- a/src/afterglow/render/ir.clj
++++ b/src/afterglow/render/ir.clj
+@@ -53,6 +53,39 @@
+               {:expected expected :value value}))
+   value)
+ 
++(defn- component [value index]
++  (if (vector? value) (nth value index) value))
++
++(defn- build-vector [type at]
++  (case type
++    :vec2 [(at 0) (at 1)]
++    :vec3 [(at 0) (at 1) (at 2)]
++    :vec4 [(at 0) (at 1) (at 2) (at 3)]))
++
++(defn- broadcast [f type arity]
++  (case arity
++    1 (fn [a] (build-vector type #(f (component a %))))
++    2 (fn [a b] (build-vector type #(f (component a %) (component b %))))
++    3 (fn [a b c]
++        (build-vector type #(f (component a %) (component b %) (component c %))))))
++
++(defn- operation-evaluator [children f type path]
++  (let [operands (mapv :evaluate children)
++        arity (count operands)
++        [a b c d] operands
++        combine (cond
++                  (nil? f) vector
++                  (= :number type) f
++                  (<= arity 3) (broadcast f type arity))]
++    (if (nil? combine)
++      (fn [env] (checked (componentwise f (mapv #(% env) operands)) type path))
++      (case arity
++        1 (fn [env] (checked (combine (a env)) type path))
++        2 (fn [env] (checked (combine (a env) (b env)) type path))
++        3 (fn [env] (checked (combine (a env) (b env) (c env)) type path))
++        4 (fn [env] (checked (combine (a env) (b env) (c env) (d env)) type path))
++        (fn [env] (checked (apply combine (mapv #(% env) operands)) type path))))))
++
+ (defn- decimal [x]
+   (let [s (str (double x))]
+     (str/replace s "E" "e")))
+@@ -137,9 +170,7 @@
+                       (let [prior (previous env)
+                             highest (componentwise max [prior (incoming env)])]
+                         (checked (componentwise numeric-fn [prior highest (amount env)]) type path))))
+-                  (fn [env]
+-                    (let [values (mapv #((:evaluate %) env) children)]
+-                      (checked (if numeric-fn (componentwise numeric-fn values) values) type path))))
++                  (operation-evaluator children numeric-fn type path))
+         expression (case op
+                      :add (fold-glsl "+" exprs false)
+                      :multiply (fold-glsl "*" exprs false)
