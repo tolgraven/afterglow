@@ -42,9 +42,9 @@
 
 (def captures
   {:push-2 {:button [0xb0 90] :wrong-button [0xb1 90] :touch [0x90 0] :wrong-touch [0x91 0]
-            :pad [0x90 36] :launch [0x90 37] :modifier [0xb0 57] :encoder 0}
+            :pad [0x90 36] :wrong-pad [0x91 36] :launch [0x90 37] :modifier [0xb0 57] :encoder 0}
    :push-3 {:button [0xb4 23] :wrong-button [0xb1 23] :touch [0x92 9] :wrong-touch [0x91 9]
-            :pad [0x93 12] :launch [0x93 13] :modifier [0xb0 57] :encoder :level}})
+            :pad [0x93 12] :wrong-pad [0x91 12] :launch [0x93 13] :modifier [0xb0 57] :encoder :level}})
 
 (defn last-frame [{:keys [log]}]
   (some (fn [[kind value]] (when (= kind :display/render) value)) (rseq @log)))
@@ -106,7 +106,10 @@
               (send! :pad 127)
               (is (not (get-in (local h) [:pad-overlay :staged?])))
               (click! :wrong-button)
-              (send! :pad 0) (send! :pad 127)
+              (send! :pad 0)
+              (click! :wrong-pad)
+              (is (not (get-in (local h) [:pad-overlay :staged?])))
+              (send! :pad 127)
               (is (true? (get-in (local h) [:pad-overlay :staged?])))
               (is (= 0.5 (current)))
               (click! :button)
@@ -115,6 +118,11 @@
               (click! :button)
               (is (= 0.75 (current)))
               (is (= 1 (count (filter #{:param/set} (commands)))))
+              (settle! h device)
+              (send! :wrong-pad 0)
+              (is (if (= :push-2 device)
+                    (contains? (:pad-overlay-pressed (local h)) 36)
+                    (contains? (:pad-overlay-pads (local h)) [3 12])))
               (send! :pad 0) (send! :touch 0)
               (settle! h device)
               (is (some #{:gesture/end} (commands)))
@@ -172,6 +180,20 @@
       (is (= :select (get-in (local h) [:active-grid :mode])))
       (is (empty? @calls)))
     {:active-cue-grid? true})
+  (let [custom-owns-button? (atom true)]
+    (run-capture! :push-2 nil
+      (fn [_ calls send!]
+        (send! :launch 127) (send! :launch 0)
+        (send! :touch 127)
+        (send! :button 127)
+        (reset! custom-owns-button? false)
+        (send! :button 127)
+        (is (empty? @calls))
+        (send! :button 0) (send! :button 127)
+        (is (= 1 (count @calls))))
+      {:encoder-overlay {:input (fn [state event _ _]
+                                  (when (and @custom-owns-button? (= 90 (:controller event))) {:state state}))
+                         :project (fn [_ _] {})}}))
   (let [calls (atom []) legacy-lifts (atom 0)]
     (run-capture! :push-3 :poly-aftertouch
       (fn [h _ send!]

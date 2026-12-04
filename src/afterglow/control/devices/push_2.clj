@@ -186,12 +186,20 @@
 (defn- track-note? [{:keys [type note]}]
   (and (#{:note-on :note-off} type) (<= 0 note 7)))
 
+(defn- wrong-host-pad-channel? [state {:keys [type channel note]}]
+  (and (:pad-overlay-host? state) (not= 0 channel)
+       (#{:note-on :note-off :poly-pressure} type) (codec/pad-coordinates note)
+       (or (:pad-overlay-host-target state) (:pad-overlay-clearing? state)
+           (contains? (:pad-overlay-pressed state) note))))
+
 (defn- retain-stale-input
   [selection-buttons modifier-cc modifier-key host-cc state
    {:keys [type note channel controller raw-value] :as event} {:keys [time-ms] :as envelope}]
   (cond
     (and (:ready? state) (host-button? host-cc event))
     (assoc state :pad-overlay-host-button-down? (pos? raw-value))
+
+    (wrong-host-pad-channel? state event) state
 
     (and host-cc (contains? (:pad-overlay-pressed state) note) (= :note-off type))
     (update state :pad-overlay-pressed disj note)
@@ -582,7 +590,8 @@
                   {:state (cond
                             (nil? next-overlay) (close-pad-overlay state)
                             (= next-overlay (:pad-overlay state)) state
-                            :else (-> state (assoc :pad-overlay next-overlay :pad-overlay-host-target target)
+                            :else (-> state (assoc :pad-overlay next-overlay :pad-overlay-host-target target
+                                                  :pad-overlay-host? true)
                                       (dissoc :pad-overlay-presented)))
                    :commands commands})))))
         {:state state})))
@@ -701,6 +710,8 @@
                 (and overlay (not settled?)) (dissoc :pad-overlay-presented)
                 (and (nil? overlay) settled?)
                 (dissoc :pad-overlay-clearing? :pad-overlay-projection :pad-overlay-presented)
+                (and (nil? overlay) settled? (empty? (:pad-overlay-pressed state)))
+                (dissoc :pad-overlay-host?)
                 (and grid settled?) (update :active-grid #(-> (active-grid/capture % grid) (dissoc :clearing?)))
                 (and (nil? grid) settled? (get-in state [:active-grid :clearing?]))
                 (update :active-grid dissoc :clearing?))
@@ -732,7 +743,7 @@
                                 :temporary-release-tails :temporary-release-time-ms
                                 :pad-overlay :pad-overlay-pressed :pad-overlay-clearing?
                                 :pad-overlay-projection :pad-overlay-presented :pad-overlay-host-button-down?
-                                :pad-overlay-host-target :pad-overlay-held-targets)
+                                :pad-overlay-host-target :pad-overlay-held-targets :pad-overlay-host?)
                  :pads {} :holds {} :ready? false :last-leds {} :last-display nil
                  :last-touch-strip nil :display-buttons #{}
                  :effect-selection-buttons #{}
@@ -878,8 +889,8 @@
               (let [state (encoder-gesture/observe-temporary-tails state (:time-ms envelope))
                     host-input? (and (:ready? state) (host-button? host-cc event))
                     track? (and host-cc (:ready? state) (track-note? event))
-                    wrong-track-channel? (and track? (not= 0 (:channel event)))
-                    host-lift? (and track? (not wrong-track-channel?) (= :note-off (:type event))
+                    wrong-channel? (or (and track? (not= 0 (:channel event))) (wrong-host-pad-channel? state event))
+                    host-lift? (and track? (not wrong-channel?) (= :note-off (:type event))
                                     (= (:note event) (get-in state [:pad-overlay-host-target :encoder])))
                     state (if host-lift? (close-pad-overlay state) state)
                     control (when (and (:ready? state) (= :control-change (:type event))) (:controller event))
@@ -888,9 +899,9 @@
                     modifier-input? (and control (= modifier-cc control))
                     selection-control (when (and (= 0 (:channel event)) (nil? (:fault state)))
                                         (selection-buttons control))
-                    encoder-input (when-not (or modifier-input? wrong-track-channel?)
+                    encoder-input (when-not (or modifier-input? wrong-channel?)
                                     (encoder-overlay-input encoder-overlay state event model))
-                    overlay-input (when (and pad-overlay (not wrong-track-channel?) (not modifier-input?)
+                    overlay-input (when (and pad-overlay (not wrong-channel?) (not modifier-input?)
                                             (not encoder-input) (not host-lift?))
                                     (let [selected (selected-state state model)]
                                       (if host-input?
@@ -899,9 +910,10 @@
                     [x y] (when (= :note-on (:type event)) (codec/pad-coordinates (:note event)))
                     result
                     (cond
-                      wrong-track-channel? {:state state}
+                      wrong-channel? {:state state}
                       modifier-input? {:state (assoc state modifier-key down?)}
-                      encoder-input encoder-input
+                      encoder-input (cond-> encoder-input
+                                      host-input? (assoc-in [:state :pad-overlay-host-button-down?] down?))
                       overlay-input
                       (cond-> overlay-input
                         (and (seq (:commands overlay-input)) (or host-input? (:pad-overlay-host-target state)))
@@ -923,7 +935,7 @@
                                   {:state (targets/pad state (:note event) [x y])}
                                   (targets/launch state (input options device-id grid (true? operator-gestures?)
                                                                modifier-key parameter-editor state event model envelope)))))]
-                (if (and track? (not wrong-track-channel?)) (remember-track-touch result event) result)))
+                (if (and track? (not wrong-channel?)) (remember-track-touch result event) result)))
      :feedback (partial feedback device-id timeout-ms led-batch-size pad-overlay encoder-overlay)
      :stop (partial stop device-id)
      :resume-event? #(and (= :control-change (:type %)) (= 59 (:controller %)) (pos? (:raw-value %)))
