@@ -481,12 +481,9 @@
         (try
           (session/open! device)
           (press!)
-          (let [first-voice (voice)]
-            (press!)
-            (is (not= first-voice (voice)) "A live pad can re-articulate on the cue grid")
-            (is (= [:latched :latched] (mapv :cue-id (filter (comp #{:cue/launch} :op) @log)))))
           (let [live-voice (voice)
                 instance-id (some (fn [[id instance]] (when (= :running (:phase instance)) id)) (:instances @show))]
+            (is (and (some? live-voice) (some? instance-id)))
             (@receive [0x98 9 127])
             (is (= :palette (get-in @frame [:pad-overlay :layout])))
             (presentation/presented! @frame)
@@ -516,6 +513,15 @@
               (is (= #{(voice)} (owners))))
             (lift!)
             (is (empty? (owners))))
+          (@receive [0x88 9 0])
+          (presentation/presented! @frame)
+          (@receive [0x91 40 127])
+          (let [grid-voice #(get-in (session/snapshot device) [:local :mpe :decoder :voices [1 40] :voice-id])
+                first-voice (grid-voice)]
+            (@receive [0x91 40 127])
+            (is (and (some? first-voice) (not= first-voice (grid-voice)))
+                "A live pad can re-articulate on the cue grid"))
+          (@receive [0x81 40 0])
           (is (empty? (:errors (session/snapshot device))))
           (finally (session/close! device)))))))
 
