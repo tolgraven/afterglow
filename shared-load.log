@@ -1,0 +1,26 @@
+tolglow=8d753f839344f0b9fe7f09784648443432f6b8cf afterglow=7e2c1273556fa239f803fcab1eb3e132c797c092
+TIMELINE {"control":"started","deadline":500,"decision":507.58279,"jobs":[{"effect":"wash","instance":"0:1","submit":0.053562,"start":0.119586,"finish":null},{"effect":"keyhole","instance":"0:2","submit":19.998977,"start":20.115998,"finish":null}]}
+:control :started :prior-output-identical? true :frame 10 :simulated-deadline-ms 500
+
+FAIL in () (typed_layers_host_test.clj:104)
+expected: (nil? (:error status))
+  actual: (not (nil? {:message "Frame worker deadline exceeded", :details {:type :afterglow.runtime.executor/timeout, :timeout-ms 500, :worker-timing {:deadline-ns 190446415002281, :decision-ns 190446462145422, :jobs [{:submitted-ns 190445915040416, :started-ns 190445920496792, :finished-ns nil, :job-key {:id "0:1", :effect-id :wash}} {:submitted-ns 190445915098462, :started-ns 190445924275497, :finished-ns nil, :job-key {:id "0:2", :effect-id :keyhole}}]}}}))
+
+FAIL in () (typed_layers_host_test.clj:106)
+expected: (= frame-number (:frame-number model))
+  actual: (not (= 3 2))
+:unforced-warmup-status {:error {:message "Frame worker deadline exceeded", :details {:type :afterglow.runtime.executor/timeout, :timeout-ms 500, :worker-timing {:deadline-ns 190446415002281, :decision-ns 190446462145422, :jobs [{:submitted-ns 190445915040416, :started-ns 190445920496792, :finished-ns nil, :job-key {:id "0:1", :effect-id :wash}} {:submitted-ns 190445915098462, :started-ns 190445924275497, :finished-ns nil, :job-key {:id "0:2", :effect-id :keyhole}}]}}}}
+
+FAIL in () (typed_layers_host_test.clj:104)
+expected: (nil? (:error status))
+  actual: (not (nil? {:message "Frame worker deadline exceeded", :details {:type :afterglow.runtime.executor/timeout, :timeout-ms 500, :worker-timing {:deadline-ns 190449002327310, :decision-ns 190449308715487, :jobs [{:submitted-ns 190448502353930, :started-ns 190448502818884, :finished-ns nil, :job-key {:id "0:1", :effect-id :wash}} {:submitted-ns 190448502429766, :started-ns 190448502706460, :finished-ns nil, :job-key {:id "0:2", :effect-id :keyhole}}]}}}))
+
+FAIL in () (typed_layers_host_test.clj:106)
+expected: (= frame-number (:frame-number model))
+  actual: (not (= 9 8))
+:unforced-warmup-status {:error {:message "Frame worker deadline exceeded", :details {:type :afterglow.runtime.executor/timeout, :timeout-ms 500, :worker-timing {:deadline-ns 190449002327310, :decision-ns 190449308715487, :jobs [{:submitted-ns 190448502353930, :started-ns 190448502818884, :finished-ns nil, :job-key {:id "0:1", :effect-id :wash}} {:submitted-ns 190448502429766, :started-ns 190448502706460, :finished-ns nil, :job-key {:id "0:2", :effect-id :keyhole}}]}}}}
+Execution error (ExceptionInfo) at tolglow.perf.pixel-modifiers/captured-packets! (pixel_modifiers.clj:100).
+Expected one complete ArtDMX capture for the current tick
+
+Full report at:
+/dev/shm/afterglow-1016-paired.PsY2UU/java/clojure-4114791119831304969.edn

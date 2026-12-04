@@ -1,0 +1,5 @@
+tolglow=8d753f839344f0b9fe7f09784648443432f6b8cf afterglow=7e2c1273556fa239f803fcab1eb3e132c797c092
+TIMELINE {"control":"started","deadline":500,"decision":544.315103,"jobs":[{"effect":"wash","instance":"0:1","submit":9.775526,"start":17.303366,"finish":null},{"effect":"keyhole","instance":"0:2","submit":15.237535,"start":41.640512,"finish":null}]}
+:control :started :prior-output-identical? true :frame 10 :simulated-deadline-ms 500
+TIMELINE {"control":"queued","deadline":500,"decision":500.185464,"jobs":[{"effect":"wash","instance":"0:1","submit":0.102375,"start":null,"finish":null},{"effect":"keyhole","instance":"0:2","submit":0.122961,"start":null,"finish":null}]}
+:control :queued :prior-output-identical? true :frame 10 :simulated-deadline-ms 500
