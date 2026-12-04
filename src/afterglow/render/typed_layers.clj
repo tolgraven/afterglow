@@ -55,7 +55,7 @@
   general path too: doubles, or small integers whose product is exact."
   [x]
   (or (instance? Double x)
-      (and (instance? Long x) (<= (Math/abs (long x)) 1048576))))
+      (and (instance? Long x) (<= -1048576 (long x) 1048576))))
 
 (defn- literal-triple
   "Components of a literal colour or XYZ triple, or nil."
@@ -63,6 +63,9 @@
   (cond
     (color-record? x) [(:r x) (:g x) (:b x)]
     (and (vector? x) (= 3 (count x)) (every? finite? x)) x))
+
+(defn- double-triple? [value]
+  (and (vector? value) (= 3 (count value)) (every? double? value)))
 
 ;; ------------------------------------------------------------------ program
 
@@ -400,14 +403,15 @@
 
 (defn- lower-batch!
   "Fold one emitted typed batch's colour column into `prior`."
-  [compiled ^ints row-of ^doubles prior ^booleans has ^doubles scratch extended?]
+  [compiled ^ints row-of ^doubles prior ^booleans has ^doubles scratch {:keys [extended? packed-opacity?]}]
   (let [{:keys [target-ids target-indices columns blend opacity]} compiled
         ^ints target-indices target-indices
         ^doubles opacities (:afterglow.render.layers/opacities compiled)
         n (count target-ids)
         blend (blend-code blend)]
     (if-let [{:keys [values source-stride]} (some #(when (= :color (:attribute %)) %) columns)]
-      (let [^doubles values values, stride (long source-stride), scalar (double opacity)]
+      (let [^doubles values values, stride (long source-stride), scalar (double opacity)
+            packed? (or (nil? packed-opacity?) opacities (packed-opacity? opacity))]
         (loop [k 0]
           (if (= k n)
             true
@@ -415,8 +419,11 @@
                   row (if (< fi (alength row-of)) (long (aget row-of fi)) -1)
                   o (if opacities (aget opacities k) scalar)
                   at (* k stride)]
-              (if (or (neg? row) (zero? o))
-                (recur (inc k))
+              (cond
+                (neg? row) (recur (inc k))
+                (not packed?) false
+                (zero? o) (recur (inc k))
+                :else
                 (do (write-rgb! scratch 0 (aget values at) (aget values (+ at 1)) (aget values (+ at 2)))
                     (aset scratch 3 o)
                     (if (blend-color! prior (* 3 row) scratch
@@ -427,27 +434,34 @@
 
 (defn- lower-assignments!
   "Fold one emitted assignment block's colour writes into `prior`."
-  [assignments ^ints row-of ^doubles prior ^booleans has ^doubles scratch {:keys [index-of extended?]}]
+  [assignments ^ints row-of ^doubles prior ^booleans has ^doubles scratch {:keys [index-of extended? packed-opacity?]}]
   (reduce
    (fn [_ {:keys [target-id attribute value] :as a}]
-     (if (not= :color attribute)
-       true
-       (let [fi (index index-of target-id)
-             row (if (and (>= fi 0) (< fi (alength row-of))) (long (aget row-of fi)) -1)]
-         (if (neg? row)
-           true
-           (let [opacity (get a :opacity 1) blend (get a :blend :replace)
-                 v (literal-triple value)]
-             (cond
-               (not (and v (unit? opacity) (blends blend))) (reduced false)
-               (zero? opacity) true
-               :else
-               (do (write-rgb! scratch 0 (double (nth v 0)) (double (nth v 1)) (double (nth v 2)))
-                   (aset scratch 3 (double opacity))
-                   (if (blend-color! prior (* 3 row) scratch
-                                     (bit-or (blend-code blend) (if (aget has row) 4 0) (flag extended? fi)))
-                     (do (aset has row true) true)
-                     (reduced false)))))))))
+     (let [color? (= :color attribute)
+           ;; Compact packing may promote integral HDR fields to doubles. Keep
+           ;; the general layer's exact overflow checks for those fields.
+           integral-hdr? (and packed-opacity? (not color?) (integer? value) (not (<= 0 value 1)))]
+       (cond
+         integral-hdr? (reduced false)
+         color?
+         (let [fi (index index-of target-id)
+               row (if (and (>= fi 0) (< fi (alength row-of))) (long (aget row-of fi)) -1)]
+           (if (neg? row)
+             true
+             (let [opacity (get a :opacity 1) blend (get a :blend :replace)
+                   v (if packed-opacity? (when (double-triple? value) value) (literal-triple value))]
+               (cond
+                 (not (and v (unit? opacity) (blends blend)
+                           (or (nil? packed-opacity?) (packed-opacity? opacity)))) (reduced false)
+                 (zero? opacity) true
+                 :else
+                 (do (write-rgb! scratch 0 (double (nth v 0)) (double (nth v 1)) (double (nth v 2)))
+                     (aset scratch 3 (double opacity))
+                     (if (blend-color! prior (* 3 row) scratch
+                                       (bit-or (blend-code blend) (if (aget has row) 4 0) (flag extended? fi)))
+                       (do (aset has row true) true)
+                       (reduced false)))))))
+         :else true)))
    true assignments))
 
 (defn- lower-colors!
@@ -457,7 +471,7 @@
   [entries ^ints row-of ^doubles prior ^booleans has ^doubles scratch ctx]
   (reduce (fn [_ {:keys [kind compiled assignments]}]
             (if (if (= :batch kind)
-                  (lower-batch! compiled row-of prior has scratch (:extended? ctx))
+                  (lower-batch! compiled row-of prior has scratch ctx)
                   (lower-assignments! assignments row-of prior has scratch ctx))
               true
               (reduced false)))
@@ -566,6 +580,45 @@
           (when (and (>= i 0) (< i fixtures) (not (aget seen i)))
             (aset seen i true) (aset indices row (int i)) (recur (inc row))))))))
 
+(defn- colour-assignment-shape? [row]
+  (and (map? row) (= 4 (count row))
+       (every? #{:target-id :attribute :value :blend} (keys row))))
+
+(defn- assignment-rgb [assignment blend]
+  (when (colour-assignment-shape? assignment)
+    (let [{:keys [attribute value] row-blend :blend} assignment]
+      (when (and (= :color attribute) (= blend row-blend) (double-triple? value))
+        value))))
+
+(defn assignment-batch
+  "Pack one rich colour member's rows into a private compiled column. Return
+  nil for unsupported rows so the original assignments determine any fault."
+  [assignments {:keys [fixtures index-of color? extended?]}]
+  (let [n (count assignments)
+        fixtures (long fixtures)
+        first-row (first assignments)
+        blend (when (colour-assignment-shape? first-row) (:blend first-row))]
+    (when (and (pos? n) (<= n fixtures) (blends blend))
+      (let [indices (int-array n)
+            values (double-array (* 3 n))
+            seen (boolean-array fixtures)]
+        (loop [row 0, ids (transient [])]
+          (if (= row n)
+            {:target-ids (persistent! ids) :target-indices indices
+             :columns [{:attribute :color :components 3 :source-stride 3 :slot 0 :values values}]
+             :blend blend :opacity 1}
+            (let [assignment (nth assignments row)]
+              (when-let [[r g b] (assignment-rgb assignment blend)]
+                (let [id (:target-id assignment)
+                      i (index index-of id)
+                      at (* 3 row)]
+                  (when (and (<= 0 i) (< i fixtures) (not (aget seen i)) (pos? (flag color? i)))
+                    (write-rgb! values at (double r) (double g) (double b))
+                    (when (valid-color? values at (flag extended? i))
+                      (aset seen i true)
+                      (aset indices row (int i))
+                      (recur (inc row) (conj! ids id)))))))))))))
+
 (defn- covered-targets?
   "Whether every explicit target that a colour transform would visit is also
   a row of the member's batch."
@@ -592,13 +645,16 @@
   :fixtures count, :index-of (IFn$OL, -1 when unknown) and, per fixture index,
   :extended? (IFn$LL, nonzero when HDR lets its colour exceed one) and
   :color? (IFn$LL, nonzero when it implements colour)."
-  [{:keys [descriptor batch program source gain gain-target?]} entries high? {:keys [fixtures color? extended?] :as ctx}]
+  [{:keys [descriptor batch program source gain gain-target?]} entries high?
+   {:keys [fixtures color? extended? packed-opacity?] :as ctx}]
   (let [{:keys [member-opacity opacity target-ids target-weights] :or {member-opacity 1 opacity 1}} descriptor
         fixtures (long fixtures)
         weights target-weights]
     (cond
       (or (zero? opacity) (zero? member-opacity)) []
       (and weights (not-any? pos? (vals weights))) []
+      (and packed-opacity? (or (not (packed-opacity? member-opacity))
+                               (and batch (not (packed-opacity? (:opacity batch)))))) nil
       :else
       (let [ids (if batch (:target-ids batch) target-ids)
             ^ints indices (if batch (:target-indices batch) (descriptor-rows target-ids fixtures (:index-of ctx)))]
