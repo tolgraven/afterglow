@@ -379,6 +379,17 @@
           (is (= source (get-in expected [:data :effect-source])))
           (is (= expected (outcome blocks {}))))))))
 
+(deftest rich-colour-member-preserves-exact-hdr-backdrop-faults
+  (let [lower (fn [effect-id]
+                {:kind :assignments :source {:effect-id effect-id}
+                 :assignments [{:target-id :par :attribute :dimmer :value Long/MAX_VALUE :blend :add}]})
+        blocks [(lower :first) (lower :second) (rich-color-member :replace)]
+        expected {:error "long overflow" :data {:effect-source {:effect-id :second}}}]
+    (doseq [rich? [true false]
+            :let [options {:hdr {} :include-values? rich? :compact-values? true}]]
+      (is (= expected (outcome blocks (assoc options :typed-layers? false))))
+      (is (= expected (outcome blocks options))))))
+
 (deftest rich-colour-writes-preserve-exact-opacity-and-backdrop-presence
   (let [denominator 1000000000000000000000000N
         near-one (/ (dec denominator) denominator)
