@@ -1,0 +1,26 @@
+#'user/tests
+
+Testing afterglow.control.devices.held-pad-overlay-test
+
+Testing afterglow.control.devices.push-2-test
+
+Testing afterglow.control.devices.push-3-test
+
+Testing afterglow.control.devices.push-3-cue-gestures-test
+
+Testing afterglow.control.devices.push-3-display-test
+
+Testing afterglow.control.devices.push-cue-gesture-test
+
+Testing afterglow.control.devices.push-view-test
+
+Testing afterglow.control.devices.session-test
+
+Testing afterglow.control.devices.transports-test
+
+Testing afterglow.control.codecs.push-2-test
+
+Testing afterglow.control.codecs.push-3-test
+
+Ran 176 tests containing 2076 assertions.
+0 failures, 0 errors.

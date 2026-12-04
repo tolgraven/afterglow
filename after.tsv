@@ -1,0 +1,19 @@
+device	mode	step	rendered_title	presented	host_calls	level	last_command	parameter_writes
+push-2		Hold encoder		false	0	0.5	:gesture/begin	0
+push-2		Tap configured button	Held parameter	false	1	0.5	:gesture/begin	0
+push-2		Acknowledge feedback	Held parameter	true	1	0.5	:gesture/begin	0
+push-2		Stage shown pad	Choice staged	true	1	0.5	:gesture/begin	0
+push-2		Tap Apply		false	2	0.75	:param/set	1
+push-2		Lift encoder		false	2	0.75	:gesture/end	1
+push-3	poly-aftertouch	Hold encoder		false	0	0.5	:gesture/begin	0
+push-3	poly-aftertouch	Tap configured button	Held parameter	false	1	0.5	:gesture/begin	0
+push-3	poly-aftertouch	Acknowledge feedback	Held parameter	true	1	0.5	:gesture/begin	0
+push-3	poly-aftertouch	Stage shown pad	Choice staged	true	1	0.5	:gesture/begin	0
+push-3	poly-aftertouch	Tap Apply		false	2	0.75	:param/set	1
+push-3	poly-aftertouch	Lift encoder		false	2	0.75	:gesture/end	1
+push-3	mono-aftertouch	Hold encoder		false	0	0.5	:gesture/begin	0
+push-3	mono-aftertouch	Tap configured button	Held parameter	false	1	0.5	:gesture/begin	0
+push-3	mono-aftertouch	Acknowledge feedback	Held parameter	true	1	0.5	:gesture/begin	0
+push-3	mono-aftertouch	Stage shown pad	Choice staged	true	1	0.5	:gesture/begin	0
+push-3	mono-aftertouch	Tap Apply		false	2	0.75	:param/set	1
+push-3	mono-aftertouch	Lift encoder		false	2	0.75	:gesture/end	1
