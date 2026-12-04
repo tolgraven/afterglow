@@ -47,17 +47,28 @@
            (if indexed? (sort-by (comp str key) outputs) outputs)))
     outputs))
 
-(defn- references? [bindings param expression visited]
+(defn- binding-base [binding fallback]
+  (get binding :base (get binding "base" fallback)))
+
+(declare chain-references?)
+
+(defn- references? [bindings catalog param expression current visited]
   (boolean
    (some (fn [node]
            (when (map? node)
              (let [op (id-key (field node :op)) k (id-key (field node :key))
                    ref (case op :param [:params k] :varying [:varyings k]
-                             :variable (into [:variables] (map id-key) (or (field node :path) [k])) nil)]
-               (or (and (= :param op) (= param k))
-                   (when (and ref (not (contains? visited ref)))
-                     (when-let [binding (get bindings ref)]
-                       (references? bindings param binding (conj visited ref))))))))
+                             :variable (into [:variables] (map id-key) (or (field node :path) [k])) nil)
+                   raw-param? (and (= :param op) (= param k))]
+               (if-let [binding (and ref (get bindings ref))]
+                 (cond
+                   ;; Within its own chain, a parameter or variable reads its raw input.
+                   (and (= ref current) (#{:param :variable} op)) raw-param?
+                   (contains? visited ref) false
+                   :else (let [fallback (when (= :param op) {:op :param :key k})]
+                           (chain-references? bindings catalog param binding (binding-base binding fallback)
+                                              ref (conj visited ref))))
+                 raw-param?))))
          (tree-seq coll? seq expression))))
 
 (defn- literal-amount [amount]
@@ -70,7 +81,7 @@
       (materials/signal template (field stage :inputs) (field stage :coordinates))
       (catch #?(:clj clojure.lang.ExceptionInfo :cljs :default) _ nil))))
 
-(defn- chain-references? [bindings catalog param binding base visited]
+(defn- chain-references? [bindings catalog param binding base current visited]
   ;; A full replacement discards the signal before it, including earlier stages.
   (loop [stages (rseq (vec (field binding :stages)))]
     (if-let [stage (first stages)]
@@ -80,17 +91,17 @@
             literal (literal-amount amount)]
         (cond
           (and literal (zero? literal)) (recur (next stages))
-          (references? bindings param [(prefab-signal template stage) amount] visited) true
+          (references? bindings catalog param [(prefab-signal template stage) amount] current visited) true
           (and (= :replace mode) (or (= ::absent amount) (and literal (== 1 literal)))) false
           :else (recur (next stages))))
-      (references? bindings param base visited))))
+      (references? bindings catalog param base current visited))))
 
 (defn- output-references? [bindings catalog param index attr value]
   (let [[path binding] (when (and (some? index) (seq bindings))
                          (or (find bindings [:outputs index]) (find bindings [:outputs attr])))]
     (if binding
-      (chain-references? bindings catalog param binding (get binding :base (get binding "base" value)) #{path})
-      (references? bindings param value #{}))))
+      (chain-references? bindings catalog param binding (binding-base binding value) path #{path})
+      (references? bindings catalog param value nil #{}))))
 
 (defn- targets [ids] (when (coll? ids) (set ids)))
 

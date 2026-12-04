@@ -131,6 +131,37 @@
     (is (= 16 (bits {:glsl "position + position.y"})))
     (is (= 16 (bits {:glsl "position.x"})))))
 
+(deftest nested-block-precision-follows-dry-and-wet-paths
+  (let [patch (resolution/patch-widths [(fixture {:fog 1 :pan [2 3]})])
+        stage {:block :lfo/sine :inputs {:phase {:op :param :key :phase}}}]
+    (doseq [[kind op] [[:params :param] [:varyings :varying]]
+            output-path [nil [:outputs :pan] [:outputs 1]]
+            [replacement expected]
+            [[stage [8 16 nil]]
+             [(assoc stage :amount {:op :const :value 1}) [8 16 nil]]
+             [(assoc stage :amount 0) [16 nil nil]]
+             [(assoc stage :amount 0.25) [16 16 nil]]
+             [(assoc stage :amount {:op :param :key :wet}) [16 16 16]]
+             [(assoc stage :mode :add) [16 16 nil]]]]
+      (let [bridge {:op op :key :bridge}
+            definition (cond-> {:outputs {:fog knob :pan bridge}
+                                :blocks {[kind :bridge] {:base knob :stages [replacement]}}}
+                         output-path (assoc-in [:outputs :pan] 0.0)
+                         output-path (assoc-in [:blocks output-path] {:base bridge :stages []}))]
+        (is (= expected (mapv #(resolution/parameter-bits patch definition %) [:width :phase :wet]))
+            (pr-str [kind output-path replacement]))))))
+
+(deftest a-parameter-binding-uses-the-raw-input-only-inside-its-own-chain
+  (let [patch (resolution/patch-widths [(fixture {:pan [1 2]})])
+        stage {:block :lfo/sine :inputs {:phase 0.0}}
+        definition {:outputs {:pan knob} :blocks {[:params :width] {:stages [stage]}}}
+        bits #(resolution/parameter-bits patch % :width)]
+    (is (nil? (bits definition)))
+    (is (= 16 (bits (assoc-in definition [:blocks [:params :width] :stages 0 :mode] :add))))
+    (is (= 16 (bits (assoc-in definition [:blocks [:params :width] :stages 0 :inputs :phase] knob))))
+    (is (nil? (bits {:outputs {:pan {:op :varying :key :width}}
+                     :blocks {[:varyings :width] {:base 0.5 :stages []}}})))))
+
 (deftest indexed-precision-drives-one-fog-code-and-preserves-component-bounds
   (let [hazer (fixture {:fog 1})
         chain {:base knob :stages []}
