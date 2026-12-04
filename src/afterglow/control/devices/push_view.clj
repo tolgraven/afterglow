@@ -26,9 +26,10 @@
   (when-let [id (or (:selected-instance state)
                     (when-not (get-in state [:cue-gesture :selection])
                       (:id (peek (views/active-instances model)))))]
-    (cond-> (assoc (select-keys model [:show-id :epoch])
-                   :op :effect-selection/toggle :control control :selector {:instance-ids [id]})
-      shift? (assoc :additive? true))))
+    (when (contains? (:instances model) id)
+      (cond-> (assoc (select-keys model [:show-id :epoch])
+                     :op :effect-selection/toggle :control control :selector {:instance-ids [id]})
+        shift? (assoc :additive? true)))))
 
 (defn- cue-at-x [state model x]
   (let [[left bottom] (:origin state)
