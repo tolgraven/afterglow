@@ -3,6 +3,7 @@
   (:require [afterglow.control.bindings :as bindings]
             [afterglow.control.devices.target-picker :as targets]
             [afterglow.control.display :as display]
+            [afterglow.control.effect-selection :as selection]
             [afterglow.control.pages :as pages]
             [afterglow.control.parameter-edit :as parameter-edit]
             [afterglow.control.views :as views]))
@@ -18,6 +19,16 @@
 (defn cue-index [model]
   (let [active (views/active-instances model)]
     {:active active :by-cue (group-by :cue-id active)}))
+
+(defn effect-selection-command
+  "Toggle the current edit target through the shared selection owner."
+  [state model control shift?]
+  (when-let [id (or (:selected-instance state)
+                    (when-not (get-in state [:cue-gesture :selection])
+                      (:id (peek (views/active-instances model)))))]
+    (cond-> (assoc (select-keys model [:show-id :epoch])
+                   :op :effect-selection/toggle :control control :selector {:instance-ids [id]})
+      shift? (assoc :additive? true))))
 
 (defn- cue-at-x [state model x]
   (let [[left bottom] (:origin state)
@@ -70,6 +81,7 @@
       :target-picker (targets/view state)
       :epoch (:epoch model) :frame-number (:frame-number model)
       :instance-id (:id instance) :definition-version (:effect-version instance)
+      :effect-selection (selection/status-for-instance model (:id instance))
       :parameter-bank (dissoc bank :ids)
       :touched-parameter touched-parameter
       :touched-parameters (touched-parameters (if (contains? options :touched-parameters)
