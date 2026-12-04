@@ -390,6 +390,27 @@
       (is (= expected (outcome blocks (assoc options :typed-layers? false))))
       (is (= expected (outcome blocks options))))))
 
+(deftest rich-colour-member-preserves-validation-before-direct-mask-underflow
+  (let [lower (assoc (color-batch [:p0] [2.0 0.0 0.0] :source :weighted-direct)
+                     :native-layer {:id :lower :member 0 :opacity Double/MIN_VALUE
+                                    :target-weights {:p0 0.5}})
+        blocks [lower (rich-color-member :replace)]
+        expected {:error "A light color requires three normalized components"
+                  :data {:attribute :color :value [2.0 0.0 0.0]
+                         :effect-source {:effect-id :weighted-direct}}}]
+    (is (= expected (outcome blocks {:typed-layers? false})))
+    (is (= expected (outcome blocks {})))))
+
+(deftest rich-colour-member-does-not-evaluate-an-unused-exact-default
+  (let [expression {:op :multiply
+                    :args [(assoc incoming :default [Long/MIN_VALUE 0 0]) -1]}
+        member {:kind :assignments :source {:effect-id :modifier}
+                :native-layer {:id :modifier :member 0 :transforms [(step expression)]}
+                :assignments [(color-write :p0 [0.0 0.0 0.0] :replace)]}
+        actual (outcome [member] {})]
+    (is (= [0.0 0.0 0.0] (get-in actual [:values :p0 :color])))
+    (is (= actual (outcome [member] {:typed-layers? false})))))
+
 (deftest rich-colour-writes-preserve-exact-opacity-and-backdrop-presence
   (let [denominator 1000000000000000000000000N
         near-one (/ (dec denominator) denominator)
