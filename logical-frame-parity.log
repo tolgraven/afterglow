@@ -1,0 +1,4 @@
+tolglow=8d753f839344f0b9fe7f09784648443432f6b8cf afterglow=7e2c1273556fa239f803fcab1eb3e132c797c092
+:concert {:options {:max-frames 64}, :baseline {:captured-frames 128, :payload-sha256 "184569b6bbebceb4aa127c234214a0d6dc7a35fe0cc6eb4d5ff0b512c0c1415d"}, :traced {:captured-frames 128, :payload-sha256 "184569b6bbebceb4aa127c234214a0d6dc7a35fe0cc6eb4d5ff0b512c0c1415d"}, :frames [64 64], :baseline-status [{} {}], :traced-status [{} {}], :frames-identical? true, :events-identical? true}
+:concert {:options {}, :baseline {:captured-frames 1024, :payload-sha256 "5226f3991033d0e814f4f95ff521028373c36ea839da73414a38044ef4b470e1"}, :traced {:captured-frames 1024, :payload-sha256 "5226f3991033d0e814f4f95ff521028373c36ea839da73414a38044ef4b470e1"}, :frames [512 512], :baseline-status [{} {}], :traced-status [{} {}], :frames-identical? true, :events-identical? true}
+:concert-test {:test 1, :pass 31, :fail 0, :error 0}
