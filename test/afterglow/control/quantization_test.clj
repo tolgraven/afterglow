@@ -68,6 +68,22 @@
     (is (= [line line line next-line]
            (mapv boundary [(Math/nextDown line) line -2/7 (Math/nextUp line)])))))
 
+(deftest advances-whole-intervals-from-the-selected-boundary
+  (let [grid {:bars 1}
+        clock {:meter {:beats-per-bar 5/7} :grid-origin-beat 1/7}
+        line (quantization/beat-double -4/7)
+        later (fn [beat steps]
+                (quantization/next-grid-beat grid (assoc clock :beat beat) steps))]
+    (doseq [steps [0 1 3 16]
+            [beat boundary] [[(Math/nextDown line) -4/7] [line -4/7]
+                             [(Math/nextUp line) 1/7] [-4/7 -4/7]]]
+      (is (= (quantization/beat-double (+ boundary (* steps 5/7))) (later beat steps))))
+    (is (= (quantization/next-grid-beat grid (assoc clock :beat line)) (later line 0)))
+    (doseq [offset [-1 1/2 1.0 nil]]
+      (is (thrown? clojure.lang.ExceptionInfo (later line offset)))))
+  (is (thrown? clojure.lang.ExceptionInfo
+               (quantization/next-grid-beat {:beats 1.0e308} {:beat 1.0e308} 1))))
+
 (deftest float-grid-samples-use-direct-rounding
   (let [boundary (+ 1 1/16777216 1/18014398509481984)
         midpoint (+ 1.0 (/ 1.0 16777216.0))

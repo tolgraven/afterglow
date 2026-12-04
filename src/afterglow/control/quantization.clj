@@ -134,20 +134,36 @@
                  :due-beat (:exact boundary)}
      :boundary boundary}))
 
+(defn- clock-grid-boundary [grid clock]
+  (when-not (time/finite-number? (:beat clock))
+    (fail! :invalid-clock "Clock requires a finite beat"))
+  (let [coordinates (if (instance? Float (:beat clock))
+                      boundary-coordinates
+                      (fn [beat] {:exact beat :double (beat-double beat)}))]
+    (grid-boundary grid clock coordinates)))
+
 (defn next-grid-beat
   "Return the published double of the grid boundary at or after the clock's beat.
   Grid takes one positive :beats, :bars, or :phrases interval. The clock takes
   the authoritative finite :beat, an optional :meter, and an optional finite
   :grid-origin-beat (default zero). Integer, ratio, and decimal beats compare
   exactly. Double and Float samples compare to the boundary rounded to their
-  own precision, so a sample on the published line selects that line."
-  [grid clock]
-  (when-not (time/finite-number? (:beat clock))
-    (fail! :invalid-clock "Clock requires a finite beat"))
-  (let [coordinates (if (instance? Float (:beat clock))
-                      boundary-coordinates
-                      (fn [beat] {:exact beat :double (beat-double beat)}))]
-    (get-in (grid-boundary grid clock coordinates) [:boundary :double])))
+  own precision, so a sample on the published line selects that line.
+  An optional nonnegative integer advances that many whole grid intervals
+  from the selected boundary before publishing the result."
+  ([grid clock]
+   (get-in (clock-grid-boundary grid clock) [:boundary :double]))
+  ([grid clock intervals-after]
+   (when-not (and (integer? intervals-after) (not (neg? intervals-after)))
+     (fail! :invalid-grid "Offset requires a nonnegative whole number of grid intervals"))
+   (let [{:keys [boundary grid-info]} (clock-grid-boundary grid clock)]
+     (if (zero? intervals-after)
+       (:double boundary)
+       (let [beat (+' (:exact boundary) (*' intervals-after (:interval-beats grid-info)))
+             published (beat-double beat)]
+         (when-not (Double/isFinite published)
+           (fail! :invalid-grid "Grid boundary exceeds finite beat range"))
+         published)))))
 
 (defn- reject [state command-id reason]
   {:state state :due [] :receipt {:command-id command-id :status :rejected :reason reason}})
