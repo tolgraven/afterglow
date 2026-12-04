@@ -1,0 +1,11 @@
+Afterglow baseline 3261bae1095ad10cc54da229b08ed29c85299542
+Afterglow candidate 27ed5055fdd1b3dcc9ffcbe6c2d6a7b17a56a927
+Baseline ir.clj SHA-256 031e6cee7db1e7ce5625f21578f9e38500f55becf5e876456e512c3d26aed470
+Candidate ir.clj SHA-256 ac4a873b25ea2c2789783ffbd625cd0eafbbbe0f7e3ff8ba18ef5b2f8fd06139
+Linux x86_64, Intel Xeon Platinum 8573C, 5 visible CPUs, cgroup quota 4 CPUs
+OpenJDK 64-Bit Server VM 21.0.13+9-1-deb13u2-Debian
+Clojure 1.12.7, spec.alpha 0.5.238, core.specs.alpha 0.4.74
+JVM flags -Xms512m -Xmx512m -XX:ActiveProcessorCount=2 -XX:+UseG1GC -Djava.awt.headless=true
+Each workload per fork: 40 warmup batches, 120 measured batches, 12032 calls per batch
+Fork order: base-1, head-1, head-2, base-2
+Workload order: forward in pair 1, reverse in pair 2
