@@ -245,9 +245,12 @@
     (is (< (* 0.25 frames) @engaged) (str @engaged " typed frames"))
     (is (pos? @stacked) "Two typed groups compose in one frame")))
 
+(defn- transform-only-member [program target-ids]
+  {:kind :assignments :assignments [] :source {:effect-id :m}
+   :native-layer {:id :m :member 0 :target-ids target-ids :transforms [(step program)]}})
+
 (defn- transform-only [program hdr?]
-  {:contributions [{:kind :assignments :assignments [] :source {:effect-id :m}
-                    :native-layer {:id :m :member 0 :target-ids [:p0 :p1] :transforms [(step program)]}}]
+  {:contributions [(transform-only-member program [:p0 :p1])]
    :options (cond-> {} hdr? (assoc :hdr {}))})
 
 (deftest nested-literal-products-stay-exact
@@ -379,16 +382,19 @@
           (is (= source (get-in expected [:data :effect-source])))
           (is (= expected (outcome blocks {}))))))))
 
-(deftest rich-colour-member-preserves-exact-hdr-backdrop-faults
+(deftest colour-layer-members-preserve-exact-hdr-backdrop-faults
   (let [lower (fn [effect-id]
                 {:kind :assignments :source {:effect-id effect-id}
                  :assignments [{:target-id :par :attribute :dimmer :value Long/MAX_VALUE :blend :add}]})
-        blocks [(lower :first) (lower :second) (rich-color-member :replace)]
         expected {:error "long overflow" :data {:effect-source {:effect-id :second}}}]
-    (doseq [rich? [true false]
-            :let [options {:hdr {} :include-values? rich? :compact-values? true}]]
-      (is (= expected (outcome blocks (assoc options :typed-layers? false))))
-      (is (= expected (outcome blocks options))))))
+    (doseq [[shape member] [[:rich (rich-color-member :replace)]
+                            [:transform-only (transform-only-member [0.1 0.0 0.0] [:par])]]
+            rich? [true false]
+            :let [blocks [(lower :first) (lower :second) member]
+                  options {:hdr {} :include-values? rich? :compact-values? true}]]
+      (testing (str shape ", rich output " rich?)
+        (is (= expected (outcome blocks (assoc options :typed-layers? false))))
+        (is (= expected (outcome blocks options)))))))
 
 (deftest rich-colour-member-preserves-validation-before-direct-mask-underflow
   (let [lower (assoc (color-batch [:p0] [2.0 0.0 0.0] :source :weighted-direct)
@@ -411,33 +417,51 @@
     (is (= [0.0 0.0 0.0] (get-in actual [:values :p0 :color])))
     (is (= actual (outcome [member] {:typed-layers? false})))))
 
-(deftest rich-colour-writes-preserve-exact-opacity-and-backdrop-presence
+(deftest colour-layer-members-preserve-exact-opacity-and-backdrop-presence
   (let [denominator 1000000000000000000000000N
         near-one (/ (dec denominator) denominator)
         half-red [0.5 0.0 0.0]
-        member {:kind :assignments :source {:effect-id :modifier}
-                :native-layer {:id :modifier :member 0 :transforms [(step (previous half-red))]}
-                :assignments [(color-write :p0 half-red :replace)]}
+        transform-member (transform-only-member (previous half-red) [:p0])
+        rich-member (assoc transform-member :assignments [(color-write :p0 half-red :replace)])
         wash (uniform-batch [:p0] [1.0 0.0 0.0] :wash)
         faint-red [0.1 0.0 0.0]
         lower-row {:kind :assignments :source {:effect-id :lower}
                    :assignments [(assoc (color-write :p0 faint-red :replace) :opacity near-one)]}
         lower-batch (uniform-batch [:p0] faint-red :lower :opacity near-one)
-        tiny-batch (uniform-batch [:p0] [1.0 0.0 0.0] :lower :opacity 1E-400M)
-        fading-member (update member :native-layer assoc
-                              :member-opacity near-one :transforms [(step faint-red)])]
-    (doseq [[label blocks red-byte fallback]
+        tiny-batch (uniform-batch [:p0] [1.0 0.0 0.0] :lower :opacity 1E-400M)]
+    (doseq [[shape member] [[:rich rich-member] [:transform-only transform-member]]
+            :let [fading-member (update member :native-layer assoc
+                                        :member-opacity near-one :transforms [(step faint-red)])]
+            [label blocks red-byte fallback]
             [["near-one lower assignment" [wash lower-row member] 25 :values]
              ["near-one lower batch" [wash lower-batch member] 25 :values]
              ["near-one member opacity" [wash fading-member] 25 :exact-opacity]
              ["positive lower opacity establishes backdrop presence" [tiny-batch member] 0 :values]]
             rich? [true false]
             :let [options {:include-values? rich? :compact-values? true}]]
-      (testing (str label ", rich output " rich?)
+      (testing (str shape ", " label ", rich output " rich?)
         (let [result (frame/resolve-contributions patch blocks options)
               actual (frame-outcome result)]
-          (is (= fallback (::typed/fallback (meta result))))
+          (when (= :rich shape)
+            (is (= fallback (::typed/fallback (meta result)))))
           (is (= red-byte (bit-and 255 (first (get-in actual [:universes 1])))))
+          (is (= (outcome blocks (assoc options :typed-layers? false)) actual)))))))
+
+(deftest compact-transform-only-colour-layers-stay-typed-with-ordinary-values
+  (let [program {:op :multiply :args [(previous [0.0 0.0 0.0]) 0.5]}
+        member (assoc-in (transform-only-member program [:p0 :par]) [:native-layer :member-opacity] 0.5)
+        wash (uniform-batch [:p0] [0.5 0.0 0.0] :wash :opacity 0.5)]
+    (doseq [[hdr? level] [[false 1] [true 2.0]]
+            :let [dimmer {:kind :assignments :source {:effect-id :dimmer}
+                          :assignments [{:target-id :par :attribute :dimmer :value level :blend :add}]}
+                  blocks [wash dimmer member]
+                  options (cond-> {:include-values? false :compact-values? true}
+                            hdr? (assoc :hdr {}))]]
+      (testing (str "HDR " hdr?)
+        (let [result (frame/resolve-contributions patch blocks options)
+              actual (frame-outcome result)]
+          (is (::typed/typed (meta result)))
+          (is (= [0.1875 0.0 0.0] (get-in actual [:compact 0 :emitted-color])))
           (is (= (outcome blocks (assoc options :typed-layers? false)) actual)))))))
 
 (deftest typed-colour-layers-carry-one-owned-batch-at-the-layer-position
