@@ -361,14 +361,17 @@
      (fail! "Geometry assignments require :replace blend" {:target-id target-id :attribute attribute}))))
 
 (defn- merge-general-value!
-  [^objects targets ^objects geometry-sources source fixture target-id attribute value blend opacity hdr?]
+  [^objects targets ^objects geometry-sources source fixture target-id attribute value blend opacity hdr? detached-replacement?]
   (when (pos? opacity)
     (let [index (int (::index fixture))
           attributes (or (aget targets index) (transient {}))
-          previous (get attributes attribute)
-          blended (blend-field fixture attribute previous value blend opacity)]
-      (when-not (assignment-value? attribute blended (and hdr? (::emission-channels fixture)))
-        (fail! "Blended assignment exceeds its finite attribute range" {:target-id target-id :attribute attribute :value blended}))
+          blended (if detached-replacement?
+                    value
+                    (let [result (blend-field fixture attribute (get attributes attribute) value blend opacity)]
+                      (when-not (assignment-value? attribute result (and hdr? (::emission-channels fixture)))
+                        (fail! "Blended assignment exceeds its finite attribute range"
+                               {:target-id target-id :attribute attribute :value result}))
+                      result))]
       (aset targets index (assoc! attributes attribute blended))
       (when (and geometry-sources (geometric-attributes attribute))
         ;; Nil deliberately clears an earlier attributed write. An unattributed
@@ -381,7 +384,7 @@
     (doseq [{:keys [target-id attribute value blend opacity] :or {blend :replace opacity 1} :as assignment} assignments]
       (let [fixture (get by-id target-id)]
         (validate-assignment! fixture target-id attribute value blend assignment hdr?)
-        (merge-general-value! targets geometry-sources source fixture target-id attribute value blend opacity hdr?)))))
+        (merge-general-value! targets geometry-sources source fixture target-id attribute value blend opacity hdr? false)))))
 
 (defn- persist-assignments! [^objects targets]
   (dotimes [index (alength targets)]
@@ -1405,13 +1408,16 @@
           (let [row-opacity (if opacities (aget ^doubles opacities row) opacity)]
             (when (or (nil? opacities) (pos? row-opacity))
               (let [fixture (nth fixtures index)
-                    target-id (nth target-ids row)]
+                    target-id (nth target-ids row)
+                    ;; column-value already detached each tuple from its source array.
+                    ;; A validated opaque replacement uses it as-is.
+                    detached-replacement? (and (= :replace blend) (== 1 row-opacity))]
                 (dotimes [column-index column-count]
                   (let [{:keys [attribute] :as column} (nth columns column-index)
                         value (column-value column row)]
                     (validate-assignment! fixture target-id attribute value blend row-opacity nil hdr?)
                     (merge-general-value! targets geometry-sources source fixture target-id attribute
-                                          value blend row-opacity hdr?)))))))))))
+                                          value blend row-opacity hdr? detached-replacement?)))))))))))
 
 (defn- geometry-source-storage [patch blocks]
   (when (some #(some? (:source %)) blocks)
