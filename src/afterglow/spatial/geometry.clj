@@ -157,9 +157,43 @@
                     (rf result row)))]
       (reduce admit init (candidates rig bounds)))))
 
+(defn- identity-components? [values component]
+  (or (nil? values)
+      (and (vector? values) (= 3 (count values))
+           (every? #(and (or (double? %) (int? %)) (== component %)) values))))
+
+(defn- sphere-membership
+  "Decide ordinary sphere membership from squared distance away from the boundary."
+  [{:keys [shape position radius scale translation]} inside?]
+  (if (and (= :sphere shape)
+           ;; A live cue supplies explicit unit scale and zero translation.
+           ;; Their inverse can only affect the sign of a zero difference.
+           (identity-components? scale 1.0) (identity-components? translation 0.0)
+           (vector? position) (= 3 (count position)) (every? double? position) (double? radius)
+           (<= 1.0e-100 (double radius)) (<= (double radius) 1.0e100))
+    (let [[cx cy cz] position
+          cx (double cx) cy (double cy) cz (double cz)
+          radius (double radius)
+          limit (* radius radius)
+          ;; Around this normal squared radius, both sums and the nested hypot
+          ;; result agree outside a band far wider than their rounding error.
+          lower (* limit (- 1.0 1.0e-12))
+          upper (* limit (+ 1.0 1.0e-12))]
+      (fn [point]
+        (let [x (nth point 0) y (nth point 1) z (nth point 2)]
+          (if (and (double? x) (double? y) (double? z))
+            (let [dx (- (double x) cx) dy (- (double y) cy) dz (- (double z) cz)
+                  squared (+ (* dx dx) (* dy dy) (* dz dz))]
+              (cond (< squared lower) true
+                    (> squared upper) false
+                    :else (inside? point)))
+            (inside? point)))))
+    inside?))
+
 (defn fixtures-in [rig volume]
-  (let [{:keys [inside? bounds]} (field-shape/prepare volume)]
-    (into #{} (keep (fn [[id point]] (when (inside? point) id)))
+  (let [{:keys [inside? bounds]} (field-shape/prepare volume)
+        includes? (sphere-membership volume inside?)]
+    (into #{} (keep (fn [[id point]] (when (includes? point) id)))
           (candidates rig bounds))))
 
 (defn sweep
