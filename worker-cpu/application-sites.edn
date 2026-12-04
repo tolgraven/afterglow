@@ -1,0 +1,58 @@
+{:capture-receipt "gc-capture.edn"
+ :analysis :offline-existing-jfr
+ :scope :stock-executor-workers-across-five-unforced-rich-keyhole-trials
+ :aggregation {:event "jdk.ObjectAllocationSample"
+               :qualifying-rule :discard-first-sample-per-java-thread
+               :site-selection :nearest-recorded-project-frame-outside-worker-executor
+               :site-key [:compiled-class :method :source-line]
+               :weight :sum-of-jfr-sample-weights
+               :sample-counting :one-site-per-qualified-sample}
+ :coverage
+ {:recorded-samples 622 :qualified-samples 612 :qualified-weighted-bytes 1868973872
+  :max-recorded-stack-frames 64 :truncated-stacks 538
+  :application-frame {:samples 600 :weighted-bytes 1777450952 :truncated-stacks 538}
+  :executor-frame-only {:samples 12 :weighted-bytes 91522920 :truncated-stacks 0}
+  :no-project-frame {:samples 0 :weighted-bytes 0 :truncated-stacks 0}
+  :no-stack {:samples 0 :weighted-bytes 0}}
+ :leading-namespaces
+ [{:namespace "afterglow.render.ir" :samples 528 :weighted-bytes 1539986176}
+  {:namespace "tolglow.compiler" :samples 43 :weighted-bytes 111550960}
+  {:namespace "afterglow.runtime.reuse" :samples 23 :weighted-bytes 106299680}]
+ :afterglow
+ {:revision "82f36d598577a91eccdb5c46bc70bfca1e6b713c"
+  :leading-sites
+  [{:source "src/afterglow/render/ir.clj" :line 141 :form :operation-child-evaluation
+    :compiled-class "afterglow.render.ir$operation$fn__3501" :method "invoke"
+    :samples 229 :weighted-bytes 689729992}
+   {:source "src/afterglow/render/ir.clj" :line 46 :form :componentwise-find-vector
+    :compiled-class "afterglow.render.ir$componentwise" :method "invokeStatic"
+    :samples 169 :weighted-bytes 460338152}
+   {:source "src/afterglow/render/ir.clj" :line 48 :form :componentwise-apply-scalar
+    :compiled-class "afterglow.render.ir$componentwise" :method "invokeStatic"
+    :samples 64 :weighted-bytes 192557656}
+   {:source "src/afterglow/render/ir.clj" :line 27 :form :value-type-vector-validation
+    :compiled-class "afterglow.render.ir$value_type" :method "invokeStatic"
+    :samples 36 :weighted-bytes 60468232}
+   {:source "src/afterglow/render/ir.clj" :line 47 :form :componentwise-vector-map
+    :compiled-class "afterglow.render.ir$componentwise" :method "invokeStatic"
+    :samples 20 :weighted-bytes 45230232}
+   {:source "src/afterglow/render/ir.clj" :line 47 :form :componentwise-broadcast-function
+    :compiled-class "afterglow.render.ir$componentwise$fn__3433" :method "invoke"
+    :samples 4 :weighted-bytes 35394600}
+   {:source "src/afterglow/runtime/reuse.clj" :line 70 :form :capture-snapshot
+    :compiled-class "afterglow.runtime.reuse$capture" :method "invokeStatic"
+    :samples 7 :weighted-bytes 28699368}]}
+ :tolglow
+ {:revision "8d753f839344f0b9fe7f09784648443432f6b8cf"
+  :leading-sites
+  [{:source "src/tolglow/compiler.clj" :line 297 :form :evaluate-with-fixture-context
+    :compiled-class "tolglow.compiler$compile_effect$step__22005$fn__22014$fn__22016$fn__22018"
+    :method "invoke" :samples 24 :weighted-bytes 59544240}
+   {:source "src/tolglow/compiler.clj" :line 119 :form :normalized-color-validation
+    :compiled-class "tolglow.compiler$normalized_output_QMARK_" :method "invokeStatic"
+    :samples 6 :weighted-bytes 19632728}
+   {:source "src/tolglow/compiler.clj" :line 268 :form :prepare-frame-outputs
+    :compiled-class "tolglow.compiler$compile_effect$step__22005" :method "invoke"
+    :samples 1 :weighted-bytes 17648424}]}
+ :interpretation
+ "The nearest surviving application frame is a callsite proxy for the allocation sample. Weights estimate allocation pressure across this recording. The depth limit can hide outer callers even when an application callsite survives. No deadline miss occurred in this run, and the ranking gives no attribution for the previous stall."}
