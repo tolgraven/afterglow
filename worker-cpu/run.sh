@@ -15,6 +15,7 @@ Optional variables:
   TOLGLOW_1016_TOLGLOW_URL            Source mirror with the pinned Tolglow commit.
   TOLGLOW_1016_AFTERGLOW_URL          Source mirror with the pinned Afterglow commit.
   TOLGLOW_1016_LEIN_OFFLINE=1         Resolve dependencies from a populated cache.
+  TOLGLOW_1016_GC_OUTPUT               Keep a private GC/allocations JFR beneath this directory.
   TMPDIR                            Select a writable location for temporary files.
 HELP
 }
@@ -54,6 +55,13 @@ mkdir "$scratch/cache" "$scratch/java"
 export XDG_CACHE_HOME="$scratch/cache"
 export AFTERGLOW_ROOT="$scratch/afterglow"
 export JAVA_CMD="$java_cmd"
+unset TOLGLOW_1016_GC_CAPTURE_FILE
+if [[ -n "${TOLGLOW_1016_GC_OUTPUT:-}" ]]; then
+  capture_parent=$(cd -- "$TOLGLOW_1016_GC_OUTPUT" && pwd -P)
+  capture_dir=$(mktemp -d "$capture_parent/worker-gc.XXXXXX")
+  export TOLGLOW_1016_GC_CAPTURE_FILE="$capture_dir/replay.jfr"
+  printf 'Private JFR destination %s\n' "$TOLGLOW_1016_GC_CAPTURE_FILE" >&2
+fi
 
 prepare_source() {
   local directory=$1 url=$2 commit=$3

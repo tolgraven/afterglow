@@ -20,6 +20,8 @@
 (def selected (atom []))
 (def heights (atom {}))
 (def misses (atom []))
+(def capture-path (System/getenv "TOLGLOW_1016_GC_CAPTURE_FILE"))
+(def job-windows (atom []))
 (def ^:dynamic *frame* nil)
 (def ^:dynamic *forced-gate* nil)
 (def original-map executor/map-work)
@@ -106,6 +108,12 @@
               cutoff (or (:decision-ns info) end)
               trial (:trial *frame*)]
           (swap! heights update trial #(max (or % 0) wall))
+          (when capture-path
+            (swap! job-windows into
+                   (map (fn [{:keys [tid key start end]}]
+                          {:tid tid :effect-id (:effect-id key)
+                           :from (:after start) :through (min cutoff (or (:before @end) cutoff))})
+                        (.values selected-jobs))))
           (when (or @failure (>= wall 100.0))
             (swap! selected conj (assoc *frame* :entry-ns first-ns :cutoff-ns cutoff :wall-ms wall
                                         :stock-timing info
@@ -180,11 +188,23 @@
          (take 12)
          vec)))
 
-(def jfr-file (.toPath (java.io.File. (System/getProperty "java.io.tmpdir") "effect-worker-cpu.jfr")))
+(when capture-path
+  (load-file (str (java.io.File. (.getParent (java.io.File. *file*)) "gc_capture.clj"))))
+(def jfr-file (.toPath (if capture-path
+                       (java.io.File. capture-path)
+                       (java.io.File. (System/getProperty "java.io.tmpdir") "effect-worker-cpu.jfr"))))
+(def unforced-trials [[:natural-1 :sampled] [:trace-disabled :disabled] [:trace-only :trace-only]
+                      [:natural-2 :sampled] [:natural-3 :sampled]])
 (try
   (let [packets (with-open [recording (Recording.)]
                   (.setMaxSize recording (* 8 1024 1024))
                   (.enable recording "jdk.GCPhasePause")
+                  (when capture-path
+                    (.enable recording "jdk.GarbageCollection")
+                    (.enable recording "jdk.GCHeapSummary")
+                    (doto (.enable recording "jdk.ObjectAllocationSample")
+                      (.with "throttle" "150/s")
+                      (.withStackTrace)))
                   (doseq [event ["jdk.ThreadPark" "jdk.ThreadSleep" "jdk.JavaMonitorWait" "jdk.JavaMonitorEnter"]]
                     (.withThreshold (.enable recording event) (Duration/ofMillis 10)))
                   (.start recording)
@@ -194,8 +214,7 @@
                               (prn :trial id :committed-frames (count out))
                               (flush)
                               [id out]))
-                          [[:natural-1 :sampled] [:trace-disabled :disabled] [:trace-only :trace-only]
-                           [:natural-2 :sampled] [:natural-3 :sampled] [:forced-park :parked-control]])
+                          (cond-> unforced-trials (not capture-path) (conj [:forced-park :parked-control])))
                     (finally (.stop recording) (.dump recording jfr-file))))
         events (RecordingFile/readAllEvents jfr-file)
         disabled (second (first (filter #(= :trace-disabled (first %)) packets)))]
@@ -207,5 +226,7 @@
       (prn :sample (assoc record :jfr (jfr-summary events record))))
     (prn :largest-mapper-walls-ms @heights :jfr-event-count (count events)
          :jfr-clock-uncertainty-ms (msec (last recording-origin)))
-    (assert (= 1 (count (filter #(= :forced-park (:trial %)) @misses)))))
+    (if capture-path
+      ((resolve 'print-gc-capture) events @misses @job-windows)
+      (assert (= 1 (count (filter #(= :forced-park (:trial %)) @misses))))))
   (finally (reset! alive false) (.join sampler 1000) (shutdown-agents)))

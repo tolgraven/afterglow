@@ -1,0 +1,33 @@
+{:source {:tolglow "8d753f839344f0b9fe7f09784648443432f6b8cf"
+          :afterglow "82f36d598577a91eccdb5c46bc70bfca1e6b713c"}
+ :environment {:os :linux :arch :x86-64 :host :shared
+               :java "OpenJDK 21.0.13" :active-jvm-processors 2
+               :nice 8 :initial-heap-mib 128 :maximum-heap-mib 1024
+               :collector-selection :jvm-default}
+ :launcher {:exit 0 :sources :pinned-local-mirrors :dependencies :offline-cache
+            :jvm-limit-seconds 145}
+ :offline-deadline-window-check :passed-with-synthetic-deadline-in-recorded-pause
+ :deadline-ms 500
+ :trials {:natural-1 40 :trace-disabled 40 :trace-only 40 :natural-2 40 :natural-3 40}
+ :trials-matching-trace-disabled-packets [:natural-1 :trace-only :natural-2 :natural-3]
+ :unforced-timeouts []
+ :maximum-sampled-mapper-ms {:natural-1 64.818541 :natural-2 21.48933 :natural-3 16.444396}
+ :capture {:gc-phase-pause-events 28 :garbage-collection-events 27
+           :gc-heap-summary-events 54 :allocation-sample-events 1310
+           :allocation-samples-with-stacks 1305}
+ :longest-recorded-pause
+ {:gc-id 86 :phase "Pause Remark" :pause-ms 52.098024
+  :collector "G1Old" :cause "CodeCache GC Threshold"
+  :cycle-ms 257.020533 :pause-after-cycle-start-ms 107.715435
+  :cycle-heap-used-bytes {"Before GC" 84020688 "After GC" 87166416}
+  :second-before-cycle-start {:recorded-allocation-samples 45 :qualified-allocation-samples 43
+                              :sample-weight-bytes 23667808
+                              :stock-runtime-worker-samples 0}}
+ :recording-worker-allocation
+ {:recorded-samples 622 :qualified-samples 612 :sample-weight-bytes 1868973872
+  :top-sites [{:class "clojure.lang.PersistentVector$TransientVector" :method "editableTail"
+               :samples 68 :sample-weight-bytes 240582504}
+              {:class "clojure.lang.PersistentVector" :method "chunkedSeq"
+               :samples 63 :sample-weight-bytes 240170640}
+              {:class "clojure.lang.PersistentVector$TransientVector" :method "editableRoot"
+               :samples 70 :sample-weight-bytes 127341184}]}}
