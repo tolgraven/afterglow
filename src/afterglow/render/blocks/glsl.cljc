@@ -3,7 +3,8 @@
   (:require [clojure.string :as str]))
 
 (def ^:private token-pattern
-  #"\G\s*(?:((?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)|([A-Za-z_][A-Za-z_0-9]*(?:\.[xyz])?)|([()+*/,-]))")
+  (let [pattern "\\s*(?:((?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?)|([A-Za-z_][A-Za-z_0-9]*(?:\\.[xyz])?)|([()+*/,-]))"]
+    #?(:clj (re-pattern (str "\\G" pattern)) :cljs pattern)))
 
 (def ^:private operators {"+" [1 :add] "-" [1 :subtract] "*" [2 :multiply] "/" [2 :divide]})
 
@@ -13,18 +14,33 @@
 (defn- invalid [message offset]
   (throw (ex-info message {:path [:glsl] :offset offset :message message})))
 
+(defn- token-reader [source]
+  #?(:clj
+     (let [matcher (re-matcher token-pattern source)]
+       (fn [_]
+         (when (.find matcher)
+           [(if-let [number (.group matcher 1)] (Double/parseDouble number)
+              (or (.group matcher 2) (.group matcher 3)))
+            (.start matcher) (.end matcher)])))
+     :cljs
+     (let [matcher (js/RegExp. token-pattern "y")]
+       (fn [offset]
+         (set! (.-lastIndex matcher) offset)
+         (when-let [parts (.exec matcher source)]
+           [(if-let [number (aget parts 1)] (js/Number number)
+              (or (aget parts 2) (aget parts 3)))
+            offset (.-lastIndex matcher)])))))
+
 (defn- tokenize [source]
   (when-not (and (string? source) (<= (count source) 4096))
     (invalid "Expected a GLSL expression of up to 4096 characters" 0))
-  (let [s (str/trim source) matcher (re-matcher token-pattern s)]
+  (let [s (str/trim source) read-token (token-reader s)]
     (loop [tokens [] offset 0]
       (cond (= offset (count s)) tokens
             (>= (count tokens) 512) (invalid "GLSL expression exceeds 512 tokens" offset)
-            (.find matcher) (let [number (.group matcher 1)]
-                              (recur (conj tokens [(if number (Double/parseDouble number)
-                                                     (or (.group matcher 2) (.group matcher 3)))
-                                                   (.start matcher)]) (.end matcher)))
-            :else (invalid "Unsupported GLSL syntax" offset)))))
+            :else (if-let [[value start end] (read-token offset)]
+                    (recur (conj tokens [value start]) end)
+                    (invalid "Unsupported GLSL syntax" offset))))))
 
 (defn expression
   "Accept arithmetic, supported numeric GLSL functions, prefab input names,
