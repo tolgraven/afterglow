@@ -15,7 +15,9 @@
             [afterglow.render.hdr.packed :as packed-hdr]
             [afterglow.render.optics :as optics]
             [afterglow.render.photometry :as photometry]
-            [afterglow.runtime.faults :as faults]))
+            [afterglow.render.typed-layers :as typed-layers]
+            [afterglow.runtime.faults :as faults])
+  (:import [java.util.concurrent.atomic AtomicReferenceArray]))
 
 (def ^:private emitter-attributes (set (keys photometry/emitter-spectrum)))
 
@@ -25,6 +27,8 @@
 
 (def ^:private rgb-attributes [:red :green :blue])
 
+(def ^:private rgbw-attributes (conj rgb-attributes :white))
+
 ;; Final fields, no mutable buffers: safe to share between render workers/frames.
 (deftype ChannelScatter [^long universe ^long index ^long fineUniverse ^long fineIndex ^double pivot ^boolean coarseRange])
 
@@ -32,7 +36,22 @@
 
 (deftype EmitterTint [attribute ^long slot ^double red ^double green ^double blue])
 
-(deftype DenseFixture [^boolean emitter ^boolean dimmer ^boolean extractMin emission channels tints])
+(deftype ColorCorrection [^double red ^double green ^double blue ^double white])
+
+(deftype DenseFixture [^boolean emitter ^boolean dimmer ^boolean extractMin emission channels tints correction])
+
+;; The patch's bounded memo of typed batch target plans (see target-plan). It
+;; prints as one short line, not as its slots.
+(deftype TargetPlans [^java.util.concurrent.atomic.AtomicReference table
+                      ^java.util.concurrent.atomic.AtomicInteger sweep]
+  Object
+  (toString [_] (str "TargetPlans["
+                     (.length ^java.util.concurrent.atomic.AtomicReferenceArray (.get table)) " slots]")))
+
+(defn- compile-color-correction [trims]
+  (when (seq trims)
+    (ColorCorrection. (double (get trims :red 1.0)) (double (get trims :green 1.0))
+                      (double (get trims :blue 1.0)) (double (get trims :white 1.0)))))
 
 (def ^:private compact-specs
   [[:pan :number 1] [:tilt :number 1] [:focus :number 1] [:zoom :number 1] [:strobe :number 1]
@@ -136,6 +155,10 @@
         (when (<= (:start right) (:end left))
           (fail! "Fixture physical footprints overlap" {:left left :right right}))))))
 
+(def ^:private ^:const target-plan-slots 128)
+
+(def ^:private ^:const target-plan-max-slots 2048)
+
 (defn compile-patch
   "Validate and compile fixtures to reusable immutable channel scatter metadata.
 
@@ -143,6 +166,7 @@
   advances the universe, including fine channels. Channel values are an offset,
   [coarse fine], or {:offset n :fine-offset n :inverted-from 0|1|...255}.
   :rgbw-policy is :none or :extract-min (requires a white channel).
+  :color-correction may trim generated RGBW drives after extraction.
   Optional :rotation-deg is [x y z], applied X then Y then Z.
   Axis calibration is {:min-deg a :max-deg b}, or legacy [center half-circle]
   values in DMX units. Optional :footprint reserves every physical channel in
@@ -152,7 +176,8 @@
   (when-not (vector? fixtures) (fail! "Fixtures must be a vector" {:path [:fixtures]}))
   (when-not (= (count fixtures) (count (set (map :id fixtures))))
     (fail! "Fixture IDs must be unique" {:path [:fixtures]}))
-  (let [compiled
+  (let [supported-sets (java.util.HashMap.)
+        compiled
         (mapv
          (fn [index fixture]
            (let [{:keys [id position surface-uv universe address channels calibration]} fixture]
@@ -186,9 +211,12 @@
                     ::emitter? (boolean (some #(contains? channels %) emitter-attributes))
                     ::dimmer? (contains? channels :dimmer)
                     ::rgb? (every? #(contains? channels %) rgb-attributes)
-                    ::supported (cond-> (conj (set (keys channels)) :dimmer)
-                                  (every? #(contains? channels %) rgb-attributes) (conj :color)
-                                  (and (contains? channels :pan) (contains? channels :tilt)) (conj :aim :direction))
+                    ;; Equal support sets share one instance, so a scan over
+                    ;; many like fixtures can compare them by identity.
+                    ::supported (let [supported (cond-> (conj (set (keys channels)) :dimmer)
+                                                  (every? #(contains? channels %) rgb-attributes) (conj :color)
+                                                  (and (contains? channels :pan) (contains? channels :tilt)) (conj :aim :direction))]
+                                  (or (.putIfAbsent supported-sets supported supported) supported))
                     :compiled-channels
                     (into {}
                           (for [[attribute spec] channels]
@@ -241,6 +269,7 @@
           fog-off-bytes (into {} (mapcat #(get-in % [:compiled-channels :fog ::fog-off])) compiled)]
       {:type ::patch ::hdr-layout (delay (hdr/layout compiled attribute-slots))
        ::emission-layout (emission/compile-layout compiled universes ::emission-channels)
+       ::corrected-targets (into [] (keep #(when (seq (:color-correction %)) (::index %))) compiled)
        :fog-off-bytes fog-off-bytes
        ::idle-off-bytes (into fog-off-bytes (emission-off-bytes compiled))
        :fixtures compiled :by-id (into {} (map (juxt :id identity) compiled))
@@ -257,7 +286,12 @@
                                        (long (get attribute-slots attribute))
                                        (long (or (::compact-index channel) -1))
                                        (::scatter channel) channel)) (:compiled-channels fixture))
-                (::tints fixture))) compiled)
+                (::tints fixture) (compile-color-correction (:color-correction fixture)))) compiled)
+       ;; A bounded memo of batch target plans (see target-plan). It holds only
+       ;; derived, immutable answers; a lost race or eviction just recomputes one.
+       ::target-plans (TargetPlans. (java.util.concurrent.atomic.AtomicReference.
+                                     (AtomicReferenceArray. (int target-plan-slots)))
+                                    (java.util.concurrent.atomic.AtomicInteger.))
        ::common-attributes (if (seq compiled)
                              (reduce (fn [common fixture] (into #{} (filter (::supported fixture)) common))
                                      (::supported (first compiled)) (rest compiled)) #{})
@@ -307,36 +341,50 @@
       (:aim :direction) (vec3? value)
       (level? value))))
 
-(defn- validate-assignment! [fixture target-id attribute value blend assignment hdr?]
-  (when-not (and (map? assignment) fixture
-                 (keyword? attribute) (#{:replace :max :add} blend)
-                 (assignment-value? attribute value (and hdr? (::emission-channels fixture))) (unit? (:opacity assignment 1)))
-    (fail! "Invalid assignment target, attribute, blend or value" {:assignment assignment}))
-  (when (and (= attribute :color) (not (::rgb? fixture)))
-    (fail! "Color assignment requires red, green and blue channels" {:target-id target-id}))
-  (when-not (contains? (::supported fixture) attribute)
-    (fail! "Fixture does not implement assigned attribute" {:target-id target-id :attribute attribute}))
-  (when (and (contains? geometric-attributes attribute) (not= :replace blend))
-    (fail! "Geometry assignments require :replace blend" {:target-id target-id :attribute attribute})))
+(defn- validate-assignment!
+  ([fixture target-id attribute value blend assignment hdr?]
+   (when-not (map? assignment)
+     (fail! "Invalid assignment target, attribute, blend or value" {:assignment assignment}))
+   (validate-assignment! fixture target-id attribute value blend (:opacity assignment 1) assignment hdr?))
+  ([fixture target-id attribute value blend opacity assignment hdr?]
+   (when-not (and fixture (keyword? attribute) (#{:replace :max :add} blend)
+                  (assignment-value? attribute value (and hdr? (::emission-channels fixture))) (unit? opacity))
+     ;; A typed row needs an assignment map only when reporting an invalid value.
+     (fail! "Invalid assignment target, attribute, blend or value"
+            {:assignment (or assignment {:target-id target-id :attribute attribute :value value
+                                         :blend blend :opacity opacity})}))
+   (when (and (= attribute :color) (not (::rgb? fixture)))
+     (fail! "Color assignment requires red, green and blue channels" {:target-id target-id}))
+   (when-not (contains? (::supported fixture) attribute)
+     (fail! "Fixture does not implement assigned attribute" {:target-id target-id :attribute attribute}))
+   (when (and (contains? geometric-attributes attribute) (not= :replace blend))
+     (fail! "Geometry assignments require :replace blend" {:target-id target-id :attribute attribute}))))
+
+(defn- merge-general-value!
+  [^objects targets ^objects geometry-sources source fixture target-id attribute value blend opacity hdr? detached-replacement?]
+  (when (pos? opacity)
+    (let [index (int (::index fixture))
+          attributes (or (aget targets index) (transient {}))
+          blended (if detached-replacement?
+                    value
+                    (let [result (blend-field fixture attribute (get attributes attribute) value blend opacity)]
+                      (when-not (assignment-value? attribute result (and hdr? (::emission-channels fixture)))
+                        (fail! "Blended assignment exceeds its finite attribute range"
+                               {:target-id target-id :attribute attribute :value result}))
+                      result))]
+      (aset targets index (assoc! attributes attribute blended))
+      (when (and geometry-sources (geometric-attributes attribute))
+        ;; Nil deliberately clears an earlier attributed write. An unattributed
+        ;; replacement must not blame the effect that it superseded.
+        (aset geometry-sources index (assoc (aget geometry-sources index) attribute source))))))
 
 (defn- merge-general-assignments!
   [patch ^objects targets assignments ^objects geometry-sources source]
-  (let [by-id (:by-id patch)]
+  (let [by-id (:by-id patch), hdr? (::hdr? patch)]
     (doseq [{:keys [target-id attribute value blend opacity] :or {blend :replace opacity 1} :as assignment} assignments]
       (let [fixture (get by-id target-id)]
-        (validate-assignment! fixture target-id attribute value blend assignment (::hdr? patch))
-        (when (pos? opacity)
-          (let [index (int (::index fixture))
-                attributes (or (aget targets index) (transient {}))
-                previous (get attributes attribute)
-                blended (blend-field fixture attribute previous value blend opacity)]
-            (when-not (assignment-value? attribute blended (and (::hdr? patch) (::emission-channels fixture)))
-              (fail! "Blended assignment exceeds its finite attribute range" {:target-id target-id :attribute attribute :value blended}))
-            (aset targets index (assoc! attributes attribute blended))
-            (when (and geometry-sources (geometric-attributes attribute))
-              ;; Nil deliberately clears an earlier attributed write. An unattributed
-              ;; replacement must not blame the effect that it superseded.
-              (aset geometry-sources index (assoc (aget geometry-sources index) attribute source)))))))))
+        (validate-assignment! fixture target-id attribute value blend assignment hdr?)
+        (merge-general-value! targets geometry-sources source fixture target-id attribute value blend opacity hdr? false)))))
 
 (defn- persist-assignments! [^objects targets]
   (dotimes [index (alength targets)]
@@ -605,8 +653,38 @@
                       (double (get assigned (.-attribute tint) 0.0)))]
         (recur (inc i) (+ r (* level (.-red tint))) (+ g (* level (.-green tint))) (+ b (* level (.-blue tint))))))))
 
+(defn- color-drive [assigned overrides trims attribute generated]
+  (let [level (get assigned attribute generated)]
+    (if (and trims (not (contains? overrides attribute)))
+      (photometry/corrected-level trims attribute level) level)))
+
+(defn- with-dark-heads
+  "Resolve :blackout-ids, heads blacked out individually, into a mask by patch
+  index. Packing treats a masked head as the global blackout treats every head:
+  after composition and HDR, its dimmer and every emitter drive are zero, so
+  no later contribution or spilled light can relight it, and an overdriven
+  masked head casts no spill or whitening onto its neighbours. Like the global
+  blackout, the mask zeros the dimmer and the emitter channels
+  `photometry/emitter-spectrum` names; any other channel, such as an
+  unlisted :indigo or a combined shutter-intensity control, passes raw. IDs
+  the patch does not contain are ignored, so a rig edit cannot fault a frame."
+  [patch options]
+  (let [ids (:blackout-ids options)]
+    (cond
+      (nil? ids) (dissoc options ::dark)
+      (not (or (set? ids) (sequential? ids))) (fail! "Blackout IDs must be a set or sequence of target IDs" {:blackout-ids ids})
+      (empty? ids) (dissoc options ::dark)
+      :else (let [mask (boolean-array (count (:fixtures patch))) by-id (:by-id patch)]
+              (doseq [id ids]
+                (when-let [fixture (get by-id id)] (aset mask (int (::index fixture)) true)))
+              (assoc options ::dark mask)))))
+
+(defn- dark? [options index]
+  (if-let [^booleans mask (::dark options)] (aget mask (int index)) false))
+
 (defn- pack-target! [fixture assigned {:keys [master blackout? include-values?] :as options} universes indexed compact]
   (let [id (:id fixture)
+        blackout? (or blackout? (dark? options (::index fixture)))
         source (when-let [^objects sources (::geometry-sources options)]
                  (get (aget sources (int (::index fixture))) (if (:aim assigned) :aim :direction)))
         previous (previous-for-target options fixture)
@@ -618,10 +696,12 @@
         dimmer (:dimmer assigned (if has-emitters? 1.0 0.0))
         intensity (if blackout? 0.0 (* master dimmer))
         extracted (if (= :extract-min (:rgbw-policy fixture)) (apply min color) 0.0)
-        red (get assigned :red (- (nth color 0) extracted))
-        green (get assigned :green (- (nth color 1) extracted))
-        blue (get assigned :blue (- (nth color 2) extracted))
-        white (get assigned :white extracted)
+        trims (:color-correction fixture)
+        overrides (when trims (or (get (::explicit-emitter-overrides options) (::index fixture)) assigned))
+        red (color-drive assigned overrides trims :red (- (nth color 0) extracted))
+        green (color-drive assigned overrides trims :green (- (nth color 1) extracted))
+        blue (color-drive assigned overrides trims :blue (- (nth color 2) extracted))
+        white (color-drive assigned overrides trims :white extracted)
         ;; Devices with a real dimmer apply intensity there; RGB-only devices
         ;; require scaling emitter channels. Blackout zeros both paths.
         scale (if (and (not blackout?) (::dimmer? fixture)) 1.0 intensity)
@@ -672,21 +752,32 @@
   (let [^bytes buffer (get universes universe)]
     (aset-byte buffer (int index) (unchecked-byte (int value)))))
 
+(defn- encoded-channel-code ^long [{:keys [fine inverted-from] :as channel} ^double value]
+  (let [value (if (and (some? inverted-from) (>= value (double inverted-from)))
+                (- 255.0 (- value (double inverted-from))) value)]
+    (if fine (dmx/fine-word value (::coarse-range? channel)) (Math/round value))))
+
+(defn stable-channel-code?
+  "Whether a compiled channel keeps one physical code within the supplied
+  normalized margin. Treat an inversion pivot as a reference-solver boundary."
+  [{:keys [inverted-from] :as channel} level margin]
+  (let [low (* 255.0 (max 0.0 (- (double level) (double margin))))
+        high (* 255.0 (min 1.0 (+ (double level) (double margin))))]
+    (and (not (and (some? inverted-from) (<= low (double inverted-from) high)))
+         (= (encoded-channel-code channel low) (encoded-channel-code channel high)))))
+
 (defn pack-value!
   "Write normalized [0,1] channel level to exclusively owned byte arrays.
   This low-level function mutates supplied buffers; resolve-frame creates and
   owns them. Continuous coarse/fine pairs span codes 0 through 65535. Profiled
   function ranges retain their physical coarse-byte boundaries."
-  [universes {:keys [coarse fine inverted-from] :as channel} level]
+  [universes {:keys [coarse fine] :as channel} level]
   (when-not (unit? level) (fail! "Channel level must be finite and within [0,1]" {:value level}))
-  (let [value (* 255.0 (double level))
-        value (if (and (some? inverted-from) (>= value inverted-from))
-                (- 255.0 (- value inverted-from)) value)]
+  (let [code (encoded-channel-code channel (* 255.0 (double level)))]
     (if fine
-      (let [code (dmx/fine-word value (::coarse-range? channel))]
-        (put-byte! universes coarse (unsigned-bit-shift-right code 8))
-        (put-byte! universes fine (bit-and code 255)))
-      (put-byte! universes coarse (Math/round value)))))
+      (do (put-byte! universes coarse (unsigned-bit-shift-right code 8))
+          (put-byte! universes fine (bit-and code 255)))
+      (put-byte! universes coarse code))))
 
 (defn- write-packed-assignment!
   [^doubles values ^booleans present index value blend opacity target-id attribute extended?]
@@ -701,7 +792,11 @@
     (aset-boolean present index true))))
 
 (defn- apply-hdr! [patch options ^doubles values ^booleans present ^objects general]
-  (when-let [settings (:hdr options)]
+  (when-let [settings (cond-> (:hdr options)
+                        (::hdr-falloff options) (assoc ::hdr/falloff-weight (::hdr-falloff options))
+                        ;; A blacked-out head is dark, so it casts no spill or whitening.
+                        (::dark options) (assoc ::hdr/dark? (let [^booleans mask (::dark options)]
+                                                              (fn [i] (aget mask (int i))))))]
     (let [slots (::attribute-slots patch)
           stride (long (::stride patch))
           rich? (fn [i] (or (nil? values) (and general (some? (aget general (int i))))))
@@ -742,6 +837,7 @@
   (let [stride (int (::stride patch)), master (double master)
         fixtures (::dense-fixtures patch), fixture-count (count fixtures)
         ^objects general (::general-assigned options)
+        explicit-overrides (::explicit-emitter-overrides options)
         {:keys [universes indexed]} (create-buffers patch)
         compact (when compact-values? (create-compact patch))
         ^objects compact-arrays (:arrays compact), ^objects compact-masks (:masks compact)
@@ -754,15 +850,28 @@
       (if-let [assigned (when general (aget general index))]
         (pack-target! (nth (:fixtures patch) index) assigned options universes indexed compact)
         (let [^DenseFixture fixture (nth fixtures index)
+              blackout? (or blackout? (dark? options index))
               base (* stride index)
               dimmer (if (aget present (+ base 3)) (aget values (+ base 3)) (if (.-emitter fixture) 1.0 0.0))
               intensity (if blackout? 0.0 (* master dimmer))
               extracted (if (.-extractMin fixture)
                           (min (aget values base) (min (aget values (inc base)) (aget values (+ base 2)))) 0.0)
-              red (if (aget present (+ base 4)) (aget values (+ base 4)) (- (aget values base) extracted))
-              green (if (aget present (+ base 5)) (aget values (+ base 5)) (- (aget values (inc base)) extracted))
-              blue (if (aget present (+ base 6)) (aget values (+ base 6)) (- (aget values (+ base 2)) extracted))
-              white (if (aget present (+ base 7)) (aget values (+ base 7)) extracted)
+              red? (aget present (+ base 4)), green? (aget present (+ base 5))
+              blue? (aget present (+ base 6)), white? (aget present (+ base 7))
+              red (if red? (aget values (+ base 4)) (- (aget values base) extracted))
+              green (if green? (aget values (+ base 5)) (- (aget values (inc base)) extracted))
+              blue (if blue? (aget values (+ base 6)) (- (aget values (+ base 2)) extracted))
+              white (if white? (aget values (+ base 7)) extracted)
+              ^ColorCorrection correction (.-correction fixture)
+              overrides (when (and correction explicit-overrides) (get explicit-overrides index))
+              red (if (and correction (not (if overrides (contains? overrides :red) red?)))
+                    (* red (.-red correction)) red)
+              green (if (and correction (not (if overrides (contains? overrides :green) green?)))
+                      (* green (.-green correction)) green)
+              blue (if (and correction (not (if overrides (contains? overrides :blue) blue?)))
+                     (* blue (.-blue correction)) blue)
+              white (if (and correction (not (if overrides (contains? overrides :white) white?)))
+                      (* white (.-white correction)) white)
               scale (if (and (not blackout?) (.-dimmer fixture)) 1.0 intensity)
               channels (.-channels fixture)]
           (dotimes [channel-index (count channels)]
@@ -854,7 +963,8 @@
   "Resolve an ordered assignment vector to per-target values and fresh DMX bytes.
 
   First argument is a fixture vector or immutable compile-patch result. Options:
-  :master [0,1] (default 1), :blackout? (default false), :previous-values for aim
+  :master [0,1] (default 1), :blackout? (default false), :blackout-ids (heads
+  blacked out individually after composition and HDR), :previous-values for aim
   continuity, or :previous-compact to read pan/tilt history directly from typed
   fields. History remaps by stable ID when target order changes, without full UI
   projection. Returned :target-order preserves fixture order. :values includes
@@ -877,15 +987,16 @@
                     (map? (:previous-values options)))
        (fail! "Invalid render options" {:options options}))
      (when-not (vector? assignments) (fail! "Assignments must be a vector" {}))
-     (cond
-       (or (:hdr options) (:observe-hdr? options) (seq (:edge-tracking options)))
-       (resolve-contributions patch [{:kind :assignments :assignments assignments}] options)
+     (let [options (with-dark-heads patch options)]
+       (cond
+         (or (:hdr options) (:observe-hdr? options) (seq (:edge-tracking options)))
+         (resolve-contributions patch [{:kind :assignments :assignments assignments}] options)
 
-       (and (not (:include-values? options)) (packed-plan? patch) (packed-number? (:master options))
-            (every? (partial packed-assignment? patch) assignments))
-       (resolve-packed-only patch assignments options)
+         (and (not (:include-values? options)) (packed-plan? patch) (packed-number? (:master options))
+              (every? (partial packed-assignment? patch) assignments))
+         (resolve-packed-only patch assignments options)
 
-       :else (pack-general-state patch (reduce-assignments patch assignments) options)))))
+         :else (pack-general-state patch (reduce-assignments patch assignments) options))))))
 
 (defn- compact-view! [compact]
   (when-not (and (map? compact) (integer? (:count compact)) (not (neg? (:count compact)))
@@ -970,6 +1081,145 @@
             (aset indices row (int (if (< row prefix) row (fixture-index by-id (nth ids row))))))
           indices)))))
 
+;; Immutable once published. `indices` is shared by every frame and worker that
+;; hits this plan, so readers must never write to it. `supported` holds the
+;; attributes every target implements; nil means no targets (nothing to check).
+;; The key vector is held weakly so a retired effect's targets can be collected.
+(deftype ^:private TargetPlan [^java.lang.ref.WeakReference key by-id target-order indices supported])
+
+(def ^:private ^:const target-plan-probes 8)
+
+(def ^:private ^:const target-plan-sweep
+  "Slots a miss clears of stale plans, continuing where the last miss stopped."
+  32)
+
+(defn- common-support
+  "Attributes every target supports. Runs of fixtures share one interned
+  support set, so only a set instance not seen on the previous row is
+  intersected; the scan itself allocates nothing."
+  [by-id ids]
+  (let [n (count ids)]
+    (when (pos? n)
+      (loop [row 0, common nil, previous nil]
+        (if (= row n)
+          common
+          (let [supported (::supported (get by-id (.nth ^clojure.lang.Indexed ids (unchecked-int row))))]
+            (cond
+              (identical? supported previous) (recur (inc row) common previous)
+              (nil? common) (recur (inc row) supported supported)
+              (every? supported common) (recur (inc row) common supported)
+              :else (recur (inc row) (into #{} (filter supported) common) supported))))))))
+
+(defn- compute-target-plan [patch ids]
+  ;; batch-target-indices faults on the first unknown ID before support is read.
+  (let [indices (batch-target-indices patch ids)]
+    (TargetPlan. (java.lang.ref.WeakReference. ids) (:by-id patch) (:target-order patch)
+                 indices (common-support (:by-id patch) ids))))
+
+(defn- rows-match?
+  "Whether every row still names the patch row the plan maps it to. `vec` of a
+  small Object[] aliases that array, so a vector's identity does not prove its
+  contents; equality with the mapped target-order ID does, because :by-id is
+  an ordinary hash map over the same IDs."
+  [^TargetPlan plan ^clojure.lang.PersistentVector ids]
+  (let [^ints indices (.-indices plan)
+        ^clojure.lang.PersistentVector order (.-target-order plan)
+        n (.count ids)
+        rows (.iterator ids)
+        ;; A prefix plan walks the patch order alongside the rows.
+        prefix (when-not indices (.iterator order))]
+    (loop [row 0]
+      (or (= row n)
+          (let [id (.next rows)
+                expected (if prefix (.next ^java.util.Iterator prefix) (.nth order (aget indices row)))]
+            (and (or (identical? id expected) (= id expected))
+                 (recur (inc row))))))))
+
+(defn- plan-key [^TargetPlan plan] (.get ^java.lang.ref.WeakReference (.-key plan)))
+
+(defn- probe-slot
+  "The first slot in the probe window that is free, stale or already holds
+  this key, or nil when every slot holds another live plan."
+  [^AtomicReferenceArray table hash ids current?]
+  (let [mask (dec (.length table))]
+    (loop [probe 0]
+      (when (< probe target-plan-probes)
+        (let [slot (bit-and (+ hash probe) mask)
+              entry (.get table slot)]
+          (if (or (nil? entry) (not (current? entry)) (identical? ids (plan-key entry)))
+            slot
+            (recur (inc probe))))))))
+
+(defn- grown-table
+  "A table twice the size holding the live plans of `table`."
+  [^AtomicReferenceArray table current?]
+  (let [bigger (AtomicReferenceArray. (* 2 (.length table)))]
+    (dotimes [slot (.length table)]
+      (let [entry (.get table slot)]
+        (when (current? entry)
+          (let [key (plan-key entry)]
+            (when-let [free (probe-slot bigger (System/identityHashCode key) key current?)]
+              (.set bigger (int free) entry))))))
+    bigger))
+
+(defn- remember-plan!
+  "Publish a plan without evicting another live one. A full probe window
+  doubles the table up to its limit; past that the plan is simply not cached."
+  [^TargetPlans plans plan ids hash current?]
+  (loop []
+    (let [^java.util.concurrent.atomic.AtomicReference holder (.-table plans)
+          ^AtomicReferenceArray table (.get holder)]
+      (if-let [slot (probe-slot table hash ids current?)]
+        (.set table (int slot) plan)
+        (when (< (.length table) target-plan-max-slots)
+          (.compareAndSet holder table (grown-table table current?))
+          (recur))))))
+
+(defn- target-plan
+  "Target indices and common support for a batch's target IDs. Only a
+  persistent vector is memoized. A hit needs the same vector instance, the same
+  fixture map and order, and rows that still match the plan, so a recompiled,
+  reassembled or aliased input recomputes. A miss also clears the next
+  `target-plan-sweep` slots of entries whose vectors were collected or whose
+  patch fields changed, so the whole table is swept once per
+  length/`target-plan-sweep` misses. A frame that launches many instances
+  misses once for each, and sweeping the whole table (up to 2,048 slots) on
+  every one of those misses cost more than computing their plans
+  (tolgraven/tolglow#810). Stale entries never block a probe; they only wait
+  for the sweep to release their memory."
+  ^TargetPlan [patch ids]
+  (let [^TargetPlans plans (::target-plans patch)]
+    (if-not (and plans (instance? clojure.lang.PersistentVector ids))
+      (compute-target-plan patch ids)
+      (let [^AtomicReferenceArray table (.get ^java.util.concurrent.atomic.AtomicReference (.-table plans))
+            by-id (:by-id patch), order (:target-order patch)
+            mask (dec (.length table)), hash (System/identityHashCode ids)
+            current? (fn [^TargetPlan plan]
+                       (and plan (identical? by-id (.-by-id plan)) (identical? order (.-target-order plan))
+                            (some? (plan-key plan))))]
+        (or (loop [probe 0]
+              (when (< probe target-plan-probes)
+                (let [^TargetPlan plan (.get table (bit-and (+ hash probe) mask))]
+                  (if (and plan (identical? ids (plan-key plan)) (current? plan) (rows-match? plan ids))
+                    plan
+                    (recur (inc probe))))))
+            (let [plan (compute-target-plan patch ids)
+                  start (.getAndAdd ^java.util.concurrent.atomic.AtomicInteger (.-sweep plans) target-plan-sweep)]
+              (dotimes [i (min target-plan-sweep (.length table))]
+                (let [slot (bit-and (+ start i) mask)
+                      entry (.get table slot)]
+                  (when (and entry (not (current? entry)))
+                    (.compareAndSet table slot entry nil))))
+              (remember-plan! plans plan ids hash current?)
+              plan))))))
+
+(defn- memoized-target-plans
+  "The number of plans a compiled patch currently retains (for tests)."
+  [patch]
+  (let [^AtomicReferenceArray table (.get ^java.util.concurrent.atomic.AtomicReference
+                                          (.-table ^TargetPlans (::target-plans patch)))]
+    (count (filter #(.get table %) (range (.length table))))))
+
 (defn batch-field-type
   "The native field type required for one fixture assignment column."
   [attribute]
@@ -982,7 +1232,9 @@
      (when-not (and (map? batch) (vector? target-ids) (map? outputs) (seq outputs)
                     (#{:replace :max :add} blend) (unit? opacity) (or (nil? count) (= count (clojure.core/count target-ids))))
        (fail! "Invalid batch shape, count or blend" {}))
-     (let [target-indices (batch-target-indices patch target-ids)
+     (let [^TargetPlan plan (target-plan patch target-ids)
+           target-indices (.-indices plan)
+           supported (.-supported plan)
            columns (mapv
                     (fn [[attribute {:keys [type components values] :as field}]]
                       (let [expected-type (batch-field-type attribute)
@@ -997,7 +1249,9 @@
                         (when (and (geometric-attributes attribute) (not= :replace blend))
                           (fail! "Geometry assignments require :replace blend" {:attribute attribute}))
                         (when-not (or (and layer? (= :beat-ratio attribute))
-                                      (contains? (::common-attributes patch) attribute))
+                                      (contains? (::common-attributes patch) attribute)
+                                      (nil? supported) (contains? supported attribute))
+                          ;; Report the first row that lacks it, as an uncached check would.
                           (doseq [id target-ids]
                             (when-not (contains? (::supported (get (:by-id patch) id)) attribute)
                               (fail! "Fixture does not implement batch attribute" {:target-id id :attribute attribute}))))
@@ -1143,22 +1397,27 @@
 
                          :else targets)))) #{} blocks))
 
-(defn- expand-general-rows [{:keys [target-ids target-indices columns blend opacity ::layers/opacities]} ^booleans general]
-  ;; A large pixel batch may have only a few geometric targets. Scan the mask
-  ;; with a primitive index, retaining only selected row indices. Assignment
-  ;; maps remain streamed in row order, including repeated/reordered IDs.
-  (let [row-count (count target-ids)
-        rows (loop [row 0, selected (transient [])]
-               (if (< row row-count)
-                 (let [index (if target-indices (aget ^ints target-indices row) (int row))]
-                   (recur (inc row)
-                          (if (and (aget general index)
-                                   (or (nil? opacities) (pos? (aget ^doubles opacities row))))
-                            (conj! selected row) selected)))
-                 (persistent! selected)))]
-    (for [row rows, {:keys [attribute] :as column} columns]
-      {:target-id (nth target-ids row) :attribute attribute :blend blend :opacity (if opacities (aget ^doubles opacities row) opacity)
-       :value (column-value column row)})))
+(defn- merge-general-batch!
+  [patch targets {:keys [target-ids target-indices columns blend opacity ::layers/opacities]}
+   ^booleans general geometry-sources source]
+  ;; Preserve row and column order, even when a batch visits a fixture twice.
+  (let [fixtures (:fixtures patch), hdr? (::hdr? patch), column-count (count columns)]
+    (dotimes [row (count target-ids)]
+      (let [index (if target-indices (aget ^ints target-indices row) (int row))]
+        (when (aget general index)
+          (let [row-opacity (if opacities (aget ^doubles opacities row) opacity)]
+            (when (or (nil? opacities) (pos? row-opacity))
+              (let [fixture (nth fixtures index)
+                    target-id (nth target-ids row)
+                    ;; column-value already detached each tuple from its source array.
+                    ;; A validated opaque replacement uses it as-is.
+                    detached-replacement? (and (= :replace blend) (== 1 row-opacity))]
+                (dotimes [column-index column-count]
+                  (let [{:keys [attribute] :as column} (nth columns column-index)
+                        value (column-value column row)]
+                    (validate-assignment! fixture target-id attribute value blend row-opacity nil hdr?)
+                    (merge-general-value! targets geometry-sources source fixture target-id attribute
+                                          value blend row-opacity hdr? detached-replacement?)))))))))))
 
 (defn- geometry-source-storage [patch blocks]
   (when (some #(some? (:source %)) blocks)
@@ -1264,9 +1523,26 @@
                                 occupied (:footprints result)))))
           reports)))))
 
+(defn- explicit-emitter-overrides
+  "HDR can create physical emitter values from color when combining it with an
+  explicit override. Preserve the original lane ownership for color trims."
+  [patch ^objects assigned ^booleans present]
+  (let [stride (int (::stride patch))]
+    (into {}
+          (map (fn [i]
+                 (let [target (when assigned (aget assigned (int i)))
+                       explicit? (if (or target (nil? present)) #(contains? target %)
+                                   (let [base (* (int i) stride), slots (::attribute-slots patch)]
+                                     #(aget present (+ base (int (slots %))))))]
+                   [i (into #{} (filter explicit?) rgbw-attributes)])))
+          (::corrected-targets patch))))
+
 (defn- finish-contributions [patch ^objects assigned options values present pack]
   (let [links (:edge-tracking options)
         reports (when (seq links) (apply-tracking! patch assigned (prepare-previous-compact patch options)))
+        options (cond-> options
+                  (and (:hdr options) (seq (::corrected-targets patch)))
+                  (assoc ::explicit-emitter-overrides (explicit-emitter-overrides patch assigned present)))
         contacts (when (:hdr options) (apply-hdr! patch options values present assigned))
         _ (when (:hdr options)
             ;; A tracked head that cannot reach its receiver stays dark even
@@ -1339,8 +1615,7 @@
                 (merge-general-assignments! patch assigned (get groups true) sources (:source block)))
               :batch
               (do (merge-packed-batches! patch values present [(:compiled block)] general)
-                  (merge-general-assignments! patch assigned (expand-general-rows (:compiled block) general)
-                                             sources (:source block))))))
+                  (merge-general-batch! patch assigned (:compiled block) general sources (:source block))))))
         (persist-assignments! assigned)
         ;; Mark zero-opacity targets too: their absent attributes and history use
         ;; the same reference path. Each target is packed once into private output.
@@ -1352,7 +1627,21 @@
                                      ::general-assigned assigned ::geometry-sources sources)
                               values present #(pack-dense-state patch values present %))))))
 
-(defn- reduce-contributions [fixtures contributions options]
+(defn- typed-layer-context
+  "Patch lookups for `afterglow.render.typed-layers/compose-group`, as
+  primitive functions so its per-head loop does not box indices."
+  [patch]
+  (let [by-id (:by-id patch) fixtures (:fixtures patch) hdr? (::hdr? patch)]
+    {:fixtures (count fixtures)
+     :index-of (fn ^long [id] (if-let [fixture (get by-id id)] (long (::index fixture)) -1))
+     ;; As validate-assignment!: HDR lets a colour exceed one on a head with emitters.
+     :extended? (fn ^long [^long i] (if (and hdr? (::emission-channels (nth fixtures i))) 1 0))
+     :color? (fn ^long [^long i] (if (contains? (::supported (nth fixtures i)) :color) 1 0))}))
+
+(defn- prepare-contributions
+  "Normalize the options, set the patch's HDR mode and validate every block
+  ahead of native layer composition. Returns [patch options blocks]."
+  [fixtures contributions options]
   (let [patch (if (and (map? fixtures) (= ::patch (:type fixtures))) fixtures (compile-patch fixtures))
         options (merge {:master 1.0 :blackout? false :previous-values {} :include-values? true :compact-values? false} options)
         options (cond
@@ -1360,33 +1649,68 @@
                   (some :emission-gain contributions) (assoc options :hdr {:white-mix 1.0})
                   (:observe-hdr? options) (assoc options :hdr {})
                   :else options)
-        patch (if (:hdr options) (assoc patch ::hdr? true) patch)]
+        patch (if (:hdr options) (assoc patch ::hdr? true) patch)
+        options (with-dark-heads patch options)]
     (when-not (and (unit? (:master options)) (instance? Boolean (:blackout? options))
                    (instance? Boolean (:include-values? options)) (instance? Boolean (:compact-values? options))
                    (map? (:previous-values options)))
       (fail! "Invalid render options" {:options options}))
     (when-not (vector? contributions) (fail! "Contributions must be an ordered vector" {}))
-    (when (:hdr options) (hdr/validate! (:hdr options)))
-    (let [blocks (mapv (fn [block]
+    (let [options (cond-> options (:hdr options) (assoc ::hdr-falloff (hdr/compile! (:hdr options))))
+          blocks (mapv (fn [block]
                          (when-not (map? block) (fail! "Invalid contribution block" {}))
                          (with-effect-source (:source block)
                            (case (:kind block)
                              :assignments (do (when-not (vector? (:assignments block))
                                                 (fail! "Assignment contribution needs a vector" {})) block)
                              :batch (assoc block :compiled (first (validate-batches patch [(:batch block)] (:native-layer block))))
-                             (fail! "Unknown contribution kind" {:kind (:kind block)})))) contributions)
-          blocks (hdr/apply-contribution-gains blocks (:hdr options) #(get-in patch [:by-id % ::emission-channels]))
-          blocks (layers/compose-fields blocks layer-rows
-                                 (fn [id attribute previous value blend opacity]
-                                   (blend-field (when (= :fog attribute) (get (:by-id patch) id))
-                                                attribute previous value blend opacity))
-                                 (fn [{:keys [target-id attribute value] :as a}]
-                                   (validate-assignment! (get (:by-id patch) target-id) target-id attribute value
-                                                         (:blend a :replace) a (::hdr? patch))) (::hdr? patch))
-          partitioned? (and (not (:include-values? options)) (packed-plan? patch) (packed-number? (:master options)))]
-      (if partitioned?
-        (resolve-partitioned patch blocks options)
-        (resolve-general-contributions patch blocks options)))))
+                             (fail! "Unknown contribution kind" {:kind (:kind block)})))) contributions)]
+      [patch options (hdr/apply-contribution-gains blocks (:hdr options) #(get-in patch [:by-id % ::emission-channels]))])))
+
+(defn- compose-layers
+  "Compose native layers in validated blocks, with typed colour groups when
+  `typed?` and otherwise wholly on the general path."
+  [patch blocks typed?]
+  (layers/compose-fields blocks layer-rows
+                         (fn [id attribute previous value blend opacity]
+                           (blend-field (when (= :fog attribute) (get (:by-id patch) id))
+                                        attribute previous value blend opacity))
+                         (fn [{:keys [target-id attribute value] :as a}]
+                           (validate-assignment! (get (:by-id patch) target-id) target-id attribute value
+                                                 (:blend a :replace) a (::hdr? patch))) (::hdr? patch)
+                         ;; An unknown head still faults in validation.
+                         (fn [id attribute]
+                           (if-let [fixture (get (:by-id patch) id)]
+                             (contains? (::supported fixture) attribute)
+                             true))
+                         (when typed? (typed-layer-context patch))))
+
+(defn- reduce-contributions [fixtures contributions options]
+  (let [[patch options blocks] (prepare-contributions fixtures contributions options)
+        partitioned? (and (not (:include-values? options)) (packed-plan? patch) (packed-number? (:master options)))
+        resolve (fn [blocks]
+                  (if partitioned?
+                    (resolve-partitioned patch blocks options)
+                    (resolve-general-contributions patch blocks options)))
+        composed (compose-layers patch blocks (:typed-layers? options true))
+        composition (meta composed)
+        ;; Report how native layers were composed, for profiling and tests.
+        report (fn [frame data] (if (instance? clojure.lang.IObj frame) (vary-meta frame merge data) frame))]
+    (cond
+      (::typed-layers/typed composition)
+      ;; Typed colour groups skip the general path's validation of the
+      ;; layer's lower rows. Should the frame fault, compose it again on the
+      ;; general path so the fault keeps its message, data and source.
+      (let [frame (try (resolve composed)
+                       (catch Exception _ ::fault))]
+        (if (= ::fault frame)
+          (report (resolve (compose-layers patch blocks false)) {::typed-layers/fallback :fault-replay})
+          (report frame {::typed-layers/typed true})))
+
+      (::typed-layers/fallback composition)
+      (report (resolve composed) (select-keys composition [::typed-layers/fallback]))
+
+      :else (resolve composed))))
 
 (defn resolve-contributions
   "Resolve the kernel's ordered mixed contribution stream exactly once.
@@ -1416,6 +1740,13 @@
   on shared receivers, including where a follower leads another link. A missed,
   unreachable, or overlapping spot suppresses that follower's light for the
   frame and the returned :edge-tracking reports its reason.
+  Native layer groups whose transforms only grade, guard, multiply or turn the
+  hue of colour compose from typed colour columns into one owned batch, with
+  the general path's bytes; `:typed-layers? false` composes every group on the
+  general path. The returned frame's metadata then holds
+  `:afterglow.render.typed-layers/typed` true, or the reason the typed
+  attempt fell back under `:afterglow.render.typed-layers/fallback`
+  (including :fault-replay when a typed frame faulted and was composed again).
   Options and ownership match resolve-frame. Typed arrays must remain read-only
   throughout this call; failed validation returns no frame or partial output."
   ([fixtures contributions] (resolve-contributions fixtures contributions {}))

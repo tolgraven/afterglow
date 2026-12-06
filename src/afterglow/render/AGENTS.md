@@ -49,11 +49,33 @@ and readback. Effect steps return data to the renderer.
   paths byte-equivalent. No input arrays may be mutated during a call.
 - Dense fixture/channel plans contain only final fields and persistent values.
   Owned mutable scratch belongs to an invocation, never to these shared plans.
+  The one exception is `::target-plans`, a bounded memo of each typed batch's
+  target indices and the attributes all its targets support. Only a
+  `PersistentVector` of target IDs is memoized, keyed weakly by its identity.
+  A hit also needs the patch's own `:by-id` and `:target-order` and rows that
+  still match the plan, because `vec` of a small `Object[]` aliases the array.
+  Hold one vector per compiled effect to hit it. Entries are immutable once
+  published; never write to their shared `int[]` indices. A failed check is not
+  cached and still reports the first row. A new plan never evicts a live one:
+  a full 8-slot probe window doubles the table (128 slots, up to 2048), and
+  past that the plan is not cached. A miss clears entries whose vectors were
+  collected, so retired effects free their plans on the next new vector. Until
+  then the memo retains the index arrays of recently dropped vectors: measured
+  4.9 MB for 127 stale 10,000-row reordered subsets on JDK 25 (prefix groups
+  hold none). Fixtures with equal support share one interned set, so
+  computing a plan intersects only distinct sets and allocates nothing else.
 - `ir/compile-batch` compiles scalar float64 components without eval or generated
   Clojure code. `evaluate-batch` returns independent named fields, including aim
   (vec3) and focus (number). It is CPU batching, not SIMD. Exact numeric inputs
   convert to doubles; use appropriate oracle tolerances and quantized-output
   comparison. Preserve per-operator finite/domain rejection.
+  A batch is one register program: a structurally equal subexpression is one
+  instruction across all fields, coordinate-free instructions run once per call
+  and coordinate-free components are filled once. Results must stay
+  bit-identical to `afterglow.render.ir-reference` (the unshared evaluator in
+  `test/`), and faults keep their message, data and order: a hoisted fault
+  replays the first head unhoisted. Do not change emitted GLSL with it; the
+  golden test in `ir-test` pins `emit-glsl` and `emit-glsl-batch`.
 - Musical nodes `:beat`, `:bar`, and `:phrase` use captured `:beat` or
   `:elapsed-beats` and explicit positive finite `:meter` divisions. They return
   continuous phases. `:time` remains explicitly milliseconds. GLSL declares only
@@ -113,11 +135,27 @@ For physical native output, feed the ordered contribution stream to
 before rotation. Keep one bounded owner per show and pass only accepted movement
 history. Native results must stay with their submitting frame. Check the
 published rich and compact poses and coarse/fine DMX, including fallback.
+The rounding guard takes its margin from `native-gpu/rounding-margins` by
+`GL_RENDERER`. Add or narrow a row only from the seeded sweep's measured error
+on that driver, and keep unmeasured drivers on the final row. Pan error grows
+without bound toward the pan axis, so compare the scaled error with a margin.
 
 Keep compound cue members in their declared order through native composition.
 Resolve fields and group opacity before edge tracking, pan/tilt solving, RGBW
 extraction and DMX packing. Preserve untouched attributes and the final
 contributing member's fault source. Cover both rich and compact output.
+
+`typed-layers` composes colour-only transform groups from typed columns.
+Keep it byte-equal with `layers/compose-fields`, including validation and
+faults, and fall back to the general path instead of approximating. Run
+`afterglow.render.typed-layers-test` after changing either path. Keep the
+per-head methods small enough for the JIT to compile. A method over 8,000
+bytes of bytecode stays interpreted. That was about twenty times slower here.
+On OpenJDK 25.0.2, `run-segment` is 4,652 bytes, `Rows.composeRow` 2,421 and
+`grade!` 1,067. To recheck, AOT-compile the namespace into a scratch
+`*compile-path*` and read the last instruction offset from `javap -c -p`.
+Each new opcode's macro expansion grows `run-segment` by roughly 500 bytes.
+[Typed colour layers](../../../doc/architecture/native-layers.md#typed-colour-layers)
 
 A full-opacity compound containing only physical replacement writes can move
 the original typed buffers to its anchor in slot order. Native colors, musical

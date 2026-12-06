@@ -108,6 +108,39 @@
     (is (= [64 0 128 128] (bytes-at override 1 1 2 3 4)))
     (is (seq (frame/validate-patch [(assoc rgb :rgbw-policy :extract-min)])))))
 
+(deftest color-correction-serves-rich-and-compact-rgb-output
+  (let [assignments [(assignment :rgb :color [1.0 0.5 0.25])]
+        fixture (assoc rgb :color-correction {:red 0.5 :green 0.0})]
+    (doseq [include-values? [true false]
+            :let [options {:include-values? include-values? :compact-values? true}
+                  output (frame/resolve-frame [fixture] assignments options)
+                  projected (frame/project-compact (:compact output) [0])
+                  untrimmed (frame/resolve-frame [rgb] assignments options)
+                  identity-trim (frame/resolve-frame [(assoc rgb :color-correction {:red 1 :green 1 :blue 1})]
+                                                     assignments options)]]
+      (is (= [128 0 64] (bytes-at output 1 1 2 3)))
+      (is (= [0.5 0.0 0.25] (get-in projected [0 :emitted-color])))
+      (is (= [255 128 64] (bytes-at untrimmed 1 1 2 3) (bytes-at identity-trim 1 1 2 3))))))
+
+(deftest color-correction-happens-after-native-blending-and-rgbw-extraction
+  (let [fixture (assoc rgb :channels {:red 1 :green 2 :blue 3 :white 4} :rgbw-policy :extract-min
+                       :color-correction {:red 0.0 :blue 0.5 :white 0.5})
+        blocks [{:kind :assignments :assignments [(assignment :rgb :color [0.5 0.5 1.0])]}
+                {:kind :batch
+                 :batch {:target-ids [:rgb] :outputs {:color {:type :vec3 :components 3
+                                                            :values (double-array [1.0 0.0 1.0])}}}
+                 :native-layer {:id :tint :member 0 :opacity 0.5}}
+                {:kind :assignments :assignments [(assignment :rgb :red 0.5)]}]]
+    (doseq [include-values? [true false]
+            intensity [{:master 0.5} {:hdr {:gain 0.5}}]
+            :let [output (frame/resolve-contributions [fixture] blocks
+                           (assoc intensity :include-values? include-values? :compact-values? true))
+                  projected (frame/project-compact (:compact output) [0])]]
+      (is (= [64 0 48 16] (bytes-at output 1 1 2 3 4)))
+      (is (= [0.3125 0.0625 0.25] (get-in projected [0 :emitted-color])))
+      (when include-values?
+        (is (= [0.75 0.25 1.0] (get-in output [:values :rgb :color])))))))
+
 (deftest blend-order-and-independent-targets
   (let [b (assoc rgb :id :b :address 10)
         assignments [(assignment :rgb :color [0.2 0.3 0.4])
@@ -182,6 +215,22 @@
         (is (= [0 0 0] (bytes-at full 9 1 2 3)))
         (is (= [0 255] (bytes-at {:universes idle} 3 1 2)))
         (is (every? zero? (concat (idle 2) (drop 2 (idle 3)) (idle 9))))))))
+
+(deftest movement-uncertainty-uses-the-physical-channel-quantizer
+  (let [fixture {:id :head :position [0 0 0] :universe 2 :address 512
+                 :channels {:pan [1 2] :tilt 3
+                            :focus {:offset 4 :fine-offset 5 :inverted-from 128}}}
+        patch (frame/compile-patch [fixture])
+        channel (get-in patch [:by-id :head :compiled-channels])
+        margin 9.5e-7]
+    (is (= [[2 511] [3 0]] ((juxt :coarse :fine) (:pan channel))))
+    (is (frame/stable-channel-code? (:pan channel) (/ 30000.0 65535) margin))
+    (is (not (frame/stable-channel-code? (:pan channel) (/ 30000.5 65535) margin)))
+    (is (frame/stable-channel-code? (:tilt channel) (/ 128.0 255) margin))
+    (is (not (frame/stable-channel-code? (:tilt channel) (/ 128.5 255) margin)))
+    (is (not (frame/stable-channel-code? (:focus channel) (/ 128.0 255) margin)))
+    (is (frame/stable-channel-code? (:pan channel) 0.0 margin))
+    (is (frame/stable-channel-code? (:pan channel) 1.0 margin))))
 
 (deftest invalid-patches-and-assignments-are-rejected
   (doseq [fixtures [[rgb rgb]
@@ -671,6 +720,69 @@
                 {:kind :assignments :assignments [(assignment :moving :focus 0.8) (assignment :moving :focus 0.8 :add)]}]]
       (doseq [options [{} {:include-values? false} {:include-values? false :compact-values? true}]]
         (is (thrown? clojure.lang.ExceptionInfo (frame/resolve-contributions fixtures [geometry bad] options)))))))
+
+(deftest general-typed-rows-preserve-first-error-and-opacity-rules
+  (let [fixtures [(assoc moving :id :left) (assoc moving :id :right :address 30)]
+        patch (frame/compile-patch fixtures)
+        geometry {:kind :assignments :assignments [(assignment :left :aim [1 2 4])
+                                                    (assignment :right :aim [2 3 5])]}
+        render #(frame/resolve-contributions patch [geometry %1]
+                                            {:include-values? %2 :compact-values? true})
+        batch (fn [ids opacity outputs]
+                {:kind :batch :source source-a
+                 :batch {:target-ids ids :blend :replace :opacity opacity :outputs outputs}})]
+    (doseq [[focus expected-attribute] [[[0.5 1.5 0.7] :pan] [[1.5 0.5 0.7] :focus]]]
+      ;; Scalar zero opacity still validates a write. The first row wins over a
+      ;; lexically earlier column at a later row.
+      (let [block (batch [:right :left :right] 0.0
+                         {:pan (field :number 1 [1.25 0.5 0.5])
+                          :focus (field :number 1 focus)})
+            reference (caught-exception #(render block true))
+            error (caught-exception #(render block false))]
+        (is (= (ex-message reference) (ex-message error)))
+        (is (= (ex-data reference) (ex-data error)))
+        (is (= (ex-data (ex-cause reference)) (ex-data (ex-cause error))))
+        (is (identical? source-a (:effect-source (ex-data error))))
+        (is (= {:target-id :right :attribute expected-attribute :blend :replace
+                :value (if (= expected-attribute :pan) 1.25 1.5) :opacity 0.0}
+               (:assignment (ex-data error))))))
+    (let [block (assoc (batch [:right :left] 1.0 {:focus (field :number 1 [1.5 0.75])})
+                       :native-layer {:id :mask :member 0 :target-weights {:right 0.0 :left 0.5}})
+          reference (render block true)
+          actual (render block false)]
+      ;; A zero row mask excludes its assignment before value validation.
+      (is (= (buffer-values reference) (buffer-values actual)))
+      (is (= (frame/project-compact (:compact reference)) (frame/project-compact (:compact actual))))
+      (is (= 0.375 (:focus (first (frame/project-compact (:compact actual)))))))))
+
+(deftest opaque-typed-replacements-on-aimed-heads-own-tuples-and-retain-faults
+  (let [fixture (update moving :channels merge {:red 6 :green 7 :blue 8})
+        patch (frame/compile-patch [fixture])
+        aim (field :vec3 3 [2.0 2.0 3.0 1.0 2.0 4.0])
+        color (field :vec3 3 [0.25 0.0 0.0 1.25 0.2 0.3])
+        block {:kind :batch :source source-a
+               :batch {:target-ids [:moving :moving] :outputs {:aim aim :color color}}}
+        options {:hdr {} :compact-values? true}
+        rich (frame/resolve-contributions patch [block] options)
+        compact-options (assoc options :include-values? false)
+        prepared (frame/prepare-movement-frame patch [block] compact-options)
+        no-hdr (caught-exception #(frame/resolve-contributions patch [block] (dissoc compact-options :hdr)))]
+    (is (= {:moving {:aim [1.0 2.0 4.0]}} (:targets prepared)))
+    (is (= [1.25 0.2 0.3] (get-in (ex-data no-hdr) [:assignment :value])))
+    (is (identical? source-a (:effect-source (ex-data no-hdr))))
+    ;; The first row must still be validated even though the second row replaces it.
+    (aset ^doubles (:values color) 0 Double/NaN)
+    (let [invalid (caught-exception #(frame/resolve-contributions patch [block] compact-options))]
+      (is (identical? source-a (:effect-source (ex-data invalid))))
+      (is (= :color (get-in (ex-data invalid) [:assignment :attribute])))
+      (is (some-> (get-in (ex-data invalid) [:assignment :value 0]) double Double/isNaN)))
+    ;; The prepared result owns the values used when the caller packs it later.
+    (aset ^doubles (:values aim) 3 10.0)
+    (aset ^doubles (:values color) 3 0.1)
+    (let [compact ((:pack prepared) {})]
+      (is (= [1.0 2.0 4.0] (get-in (:targets prepared) [:moving :aim])))
+      (is (= (buffer-values rich) (buffer-values compact)))
+      (is (= (frame/project-compact (:compact rich)) (frame/project-compact (:compact compact)))))))
 
 (deftest explicit-physical-footprints-reserve-sparse-and-cross-universe-gaps
   (let [sparse {:id :sparse :universe 1 :address 1 :channels {:dimmer [1 4]}}

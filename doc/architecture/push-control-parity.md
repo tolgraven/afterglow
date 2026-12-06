@@ -163,6 +163,22 @@ Layout opens the simulator. Shift + Layout opens rig configuration. In either sc
 
 Push 3 User Mode can bind captured buttons to the same semantic actions, including `:display/pages`, `[:display/select-page 0]`, `:display/rig`, and `:display/zoom-in`. The device profile sends the same typed Push view to an optional [tethered USB display](push-3-display.md). `push-3/control-view` also provides a pure grid and keyed values for external consumers. The captured button tests use virtual MIDI transports.
 
+## Push 3 fixed-component gestures
+
+With operator gestures enabled, touch a slotted vector, range or color
+encoder to start editing its configured component. Different encoders can
+hold different components of the same parameter. Each ordinary lift records
+one undo step for that component. Hold Accent when touching an encoder for a
+temporary preview. Lifting it restores its component while keeping the other
+components at their current values.
+
+The first touch owns a component until release. Changing the selected cue
+keeps an existing touch on its original instance. A whole-parameter write
+from elsewhere invalidates affected gestures. Range ends reserve each held
+endpoint's pre-touch value to keep both release orders valid. Color encoders
+edit hue, saturation and brightness while the renderer continues to use
+linear RGB.
+
 ## Cue pad visualization
 
 An optional session feedback source acquires a handle with `:open!` and calls

@@ -4,7 +4,7 @@
             [afterglow.reactive :as reactive]
             [afterglow.reactive.clock :as clock]
             [afterglow.reactive.registry :as registry])
-  (:import [java.util.concurrent CountDownLatch Executors TimeUnit Callable]))
+  (:import [java.util.concurrent Callable CountDownLatch Executors LinkedBlockingQueue TimeUnit]))
 
 (defn value-sub [{:keys [db]} _] (:value @db))
 
@@ -505,6 +505,539 @@
         ((:close! lease))
         (is (empty? (:cofx-snapshot @(:state sys))) "Released producers must drop their last sampled values.")
         (let [n @calls] (Thread/sleep 80) (is (= n @calls))))
+      (finally (reactive/close! sys)))))
+
+(deftest frame-paced-coeffects-follow-committed-frames-and-stop-with-the-last-lease
+  (let [model {:show-id :show :epoch 0 :revision 0 :level :steady
+               :transport {:beat 8 :playing? false}}
+        sys (reactive/create-system model)
+        samples (LinkedBlockingQueue.) changes (LinkedBlockingQueue.)
+        raw-values (LinkedBlockingQueue.)
+        release (CountDownLatch. 1) interrupted (CountDownLatch. 1)
+        publish-frame! (fn [db expected]
+                         (is (= expected
+                                (some (fn [_]
+                                        (reactive/publish! sys db)
+                                        (.poll samples 20 TimeUnit/MILLISECONDS))
+                                      (range 150)))))
+        expect-value! (fn [^LinkedBlockingQueue received expected]
+                        (is (= expected
+                               (some (fn [_]
+                                       (reactive/publish! sys)
+                                       (.poll received 20 TimeUnit/MILLISECONDS))
+                                     (range 150)))))
+        expect-no-sample! #(is (nil? (.poll samples 20 TimeUnit/MILLISECONDS)))]
+    (try
+      (reactive/reg-cofx! sys ::remote
+                          {:mode :background :interval {:frames 2} :initial [nil :waiting]
+                           :sample (fn [{:keys [epoch frame-number level block?]}]
+                                     (.offer samples [epoch frame-number])
+                                     (when block?
+                                       (try (.await release)
+                                            (catch InterruptedException e
+                                              (.countDown interrupted)
+                                              (throw e))))
+                                     [frame-number level])})
+      (reactive/reg-sub! sys ::r (fn [{:keys [cofx]} _] (cofx ::remote)))
+      (reactive/reg-sub! sys ::level (fn [{:keys [subscribe]} _] (second @(subscribe [::r]))))
+      (reactive/publish! sys (assoc model :frame-number 0))
+      (expect-no-sample!)
+      (reactive/publish! sys model)
+      (let [a (reactive/acquire! sys [::r] #(.offer raw-values %))
+            b (reactive/acquire! sys [::level] #(.offer changes %))]
+        (is (= [nil :waiting] (:value a)))
+        (is (= :waiting (:value b)))
+        (expect-no-sample!)
+        (publish-frame! (assoc model :frame-number 0) [0 0])
+        (expect-value! raw-values [0 :steady])
+        (expect-value! changes :steady)
+        (reactive/publish! sys (assoc model :frame-number 0 :revision 1 :time-ms 10000))
+        (reactive/publish! sys (assoc-in (assoc model :frame-number 1) [:transport :beat] 40))
+        (expect-no-sample!)
+        (publish-frame! (assoc model :frame-number 2) [0 2])
+        (expect-value! raw-values [2 :steady])
+        (is (.isEmpty changes) "A distinct upstream sample can leave the consumer's selection unchanged.")
+        ((:close! a))
+        (publish-frame! (assoc model :frame-number 9 :level :updated) [0 9])
+        (expect-value! changes :updated)
+        (is (.isEmpty raw-values))
+        (expect-no-sample!)
+        (publish-frame! (assoc model :epoch 1 :frame-number 8 :block? true) [1 8])
+        (reactive/publish! sys (assoc model :epoch 1 :frame-number 10))
+        (expect-no-sample!)
+        ((:close! b))
+        (is (.await interrupted 3 TimeUnit/SECONDS))
+        (is (false? (reactive/demanded? sys #{::r})))
+        (reactive/publish! sys (assoc model :epoch 1 :frame-number 12))
+        (expect-no-sample!))
+      (finally (.countDown release) (reactive/close! sys)))))
+
+(deftest frame-sampling-intervals-require-one-positive-whole-frame-count
+  (let [sys (reactive/create-system {})]
+    (try
+      (doseq [interval [{:frames 0} {:frames -1} {:frames 1/2} {:frames "2"} {:frames 2 :beats 1}]]
+        (is (thrown? clojure.lang.ExceptionInfo
+                     (reactive/reg-cofx! sys ::remote {:mode :background :interval interval
+                                                       :sample (constantly nil)}))))
+      (finally (reactive/close! sys)))))
+
+(deftest cycle-paced-coeffects-follow-the-selected-unwrapped-musical-position
+  (let [model {:show-id :show :epoch 0 :frame-number 0 :value :steady
+               :transport {:beat 0 :bpm 120 :playing? true}}
+        sys (reactive/create-system model {:on-fault! (fn [_ _])})
+        calls (LinkedBlockingQueue.) delivered (LinkedBlockingQueue.)
+        release (CountDownLatch. 1) interrupted (CountDownLatch. 1)
+        publish! (fn [db expected]
+                   (is (= expected (some (fn [_]
+                                           (reactive/publish! sys db)
+                                           (.poll calls 20 TimeUnit/MILLISECONDS))
+                                         (range 150)))))
+        expect-value! (fn [expected]
+                        (is (= expected (some (fn [_]
+                                                (reactive/publish! sys)
+                                                (.poll delivered 20 TimeUnit/MILLISECONDS))
+                                              (range 150)))))
+        no-sample! #(is (nil? (.poll calls 20 TimeUnit/MILLISECONDS)))]
+    (try
+      (reactive/reg-cofx! sys ::reading {:mode :background :interval {:cycles 1/2} :initial :waiting
+                                        :cycle-position (fn [db] (get-in db [:oscillator :position]))
+                                        :sample (fn [{:keys [oscillator value block?]}]
+                                                  (.offer calls (:position oscillator))
+                                                  (when block?
+                                                    (try (.await release)
+                                                         (catch InterruptedException e
+                                                           (.countDown interrupted)
+                                                           (throw e))))
+                                                  value)})
+      (reactive/reg-sub! sys ::reading (fn [{:keys [cofx]} _] (cofx ::reading)))
+      (let [first-cycle (assoc-in model [:oscillator :position] 1/8)]
+        (reactive/publish! sys first-cycle)
+        (no-sample!)
+        (reactive/publish! sys model)
+        (let [a (reactive/acquire! sys [::reading] identity)
+              b (reactive/acquire! sys [::reading] #(.offer delivered %))]
+          (is (= [:waiting :waiting] [(:value a) (:value b)]))
+          (no-sample!)
+          (publish! first-cycle 1/8)
+          (expect-value! :steady)
+          (reactive/publish! sys (assoc first-cycle :frame-number 100 :time-ms 10000
+                                                   :transport {:beat 25 :bpm 90 :playing? true}))
+          (no-sample!)
+          (reactive/publish! sys (assoc-in first-cycle [:oscillator :position] 49/100))
+          (no-sample!)
+          (publish! (assoc-in first-cycle [:oscillator :position] 1/2) 1/2)
+          (reactive/publish! sys (-> first-cycle (assoc-in [:oscillator :position] 3/2)
+                                    (assoc-in [:transport :playing?] false)))
+          (no-sample!)
+          (is (.isEmpty delivered) "An equal sampled value must not notify a reader.")
+          ((:close! a))
+          (publish! (-> first-cycle (assoc-in [:oscillator :position] 4) (assoc :value :jumped)) 4)
+          (expect-value! :jumped)
+          (no-sample!)
+          (publish! (-> first-cycle (assoc-in [:oscillator :position] 9/2) (assoc :block? true)) 9/2)
+          (reactive/publish! sys (assoc-in first-cycle [:oscillator :position] 5))
+          (no-sample!)
+          ((:close! b))
+          (is (.await interrupted 3 TimeUnit/SECONDS))
+          (reactive/publish! sys (assoc-in first-cycle [:oscillator :position] 11/2))
+          (no-sample!)))
+      (finally (.countDown release) (reactive/close! sys)))))
+
+(deftest cycle-cadence-validation-and-projection-errors-use-the-coeffect-boundary
+  (let [sys (reactive/create-system {:value 1} {:on-fault! (fn [_ _])})
+        project (fn [db] (if (:fail? db) (throw (ex-info "Cycle source failed" {})) (:position db)))
+        changes (LinkedBlockingQueue.)
+        definition {:mode :background :interval {:cycles 1} :cycle-position project
+                    :initial :waiting :sample (constantly :ready)}]
+    (try
+      (doseq [invalid [(dissoc definition :cycle-position)
+                       (assoc definition :cycle-position :keyword)
+                       (assoc definition :interval {:cycles 1 :beats 1})
+                       (assoc definition :interval {:beats 1})
+                       (assoc definition :mode :frame :interval nil)]
+              :let [interval (:interval invalid)]]
+        (is (thrown? clojure.lang.ExceptionInfo (reactive/reg-cofx! sys ::reading invalid)) (pr-str interval)))
+      (doseq [value [0 -1 ##NaN ##Inf "2"]]
+        (is (thrown? clojure.lang.ExceptionInfo
+                     (reactive/reg-cofx! sys ::reading (assoc definition :interval {:cycles value})))))
+      (reactive/reg-cofx! sys ::reading definition)
+      (reactive/reg-sub! sys ::reading (fn [{:keys [cofx]} _] (cofx ::reading)))
+      (reactive/reg-sub! sys ::healthy value-sub)
+      (let [reading (reactive/acquire! sys [::reading] #(.offer changes %))
+            healthy (reactive/acquire! sys [::healthy] identity)]
+        (is (= :waiting (:value reading)))
+        (doseq [db [{:fail? true :value 2} {:position ##NaN :value 3}]]
+          (let [{:keys [faults]} (reactive/publish! sys db)]
+            (is (= [{:stage :cofx :id ::reading}] (mapv #(select-keys % [:stage :id]) faults)))
+            (is (= :waiting @(:signal reading)))
+            (is (= (:value db) @(:signal healthy)))))
+        (is (= :ready (some (fn [_]
+                              (reactive/publish! sys {:position 1/4 :value 4})
+                              (.poll changes 20 TimeUnit/MILLISECONDS))
+                            (range 150))))
+        ((:close! reading))
+        ((:close! healthy)))
+      (finally (reactive/close! sys)))))
+
+(defn- assert-cycle-samples [interval positions]
+  (let [sys (reactive/create-system {})
+        calls (LinkedBlockingQueue.)]
+    (try
+      (reactive/reg-cofx! sys ::reading
+                          {:mode :background :interval {:cycles interval} :cycle-position (fn [db] (:position db))
+                           :sample (fn [db] (.offer calls (:position db)))})
+      (reactive/reg-sub! sys ::reading (fn [{:keys [cofx]} _] (cofx ::reading)))
+      (let [{:keys [close!]} (reactive/acquire! sys [::reading] identity)]
+        (doseq [[position expected] positions]
+          (testing (str "cycle position " position)
+            (is (= (when expected position)
+                   (some (fn [_]
+                           (reactive/publish! sys {:position position})
+                           (.poll calls 20 TimeUnit/MILLISECONDS))
+                         (range (if expected 150 3)))))))
+        (close!))
+      (finally (reactive/close! sys)))))
+
+(deftest exact-cycle-boundaries-use-floor-across-numeric-representations
+  (assert-cycle-samples 1/5 [[-7/10 true] [-601/1000 false] [-3/5 true] [-599/1000 false]
+                             [-1E-400M true] [0 true] [599/1000 true] [3/5 true]
+                             [0.60M false] [0.61 false] [0.6 true] [3/5 true]
+                             [(Math/nextDown 0.8) false] [0.8 true] [4/5 false]]))
+
+(deftest exact-cycle-buckets-handle-underflowed-decimal-positions
+  (let [half-min (.divide (BigDecimal. Double/MIN_VALUE) 2M)
+        interval (rationalize (- half-min 1E-350M))
+        position (- half-min 1E-351M)
+        tiny (BigDecimal. BigInteger/ONE Integer/MAX_VALUE)]
+    (is (= Double/MIN_VALUE (double interval)))
+    (is (zero? (double position)))
+    (assert-cycle-samples interval [[tiny true] [0 false] [position true] [interval false]
+                                    [(- tiny) true] [(- interval) false] [(- position) true]])))
+
+(deftest cycle-projection-linkage-errors-are-isolated-at-acquisition-and-publication
+  (let [reported (atom [])
+        sys (reactive/create-system {:failure "initial linkage" :value 1}
+                                    {:on-fault! (fn [fault error] (swap! reported conj [fault (ex-cause error)]))})
+        project (fn [{:keys [failure position]}]
+                  (when failure (throw (NoClassDefFoundError. failure)))
+                  position)]
+    (try
+      (reactive/reg-cofx! sys ::reading {:mode :background :interval {:cycles 1} :cycle-position project :initial :waiting
+                                        :sample (constantly :ready)})
+      (reactive/reg-sub! sys ::reading (fn [{:keys [cofx]} _] (cofx ::reading)) {:fallback :waiting})
+      (reactive/reg-sub! sys ::healthy value-sub)
+      (let [healthy (reactive/acquire! sys [::healthy] identity)
+            reading (reactive/acquire! sys [::reading] identity)]
+        (is (true? (:available? reading)))
+        (is (= :waiting (:value reading)))
+        (is (= 1 (:value healthy)))
+        (is (= [{:stage :cofx :id ::reading :message "initial linkage"}]
+               (mapv #(select-keys % [:stage :id :message]) (reactive/faults sys))))
+        (reactive/publish! sys {:value 2})
+        (let [{:keys [faults]} (reactive/publish! sys {:failure "linked during publish" :value 3})]
+          (is (= [{:stage :cofx :id ::reading :message "linked during publish"}]
+                 (mapv #(select-keys % [:stage :id :message]) faults)))
+          (is (= [[NoClassDefFoundError "initial linkage"] [NoClassDefFoundError "linked during publish"]]
+                 (mapv (fn [[_ cause]] [(class cause) (ex-message cause)]) @reported)))
+          (is (= :waiting @(:signal reading)))
+          (is (= 3 @(:signal healthy))))
+        ((:close! reading))
+        ((:close! healthy)))
+      (finally (reactive/close! sys)))))
+
+(deftest cycle-projection-interruption-and-vm-failure-reach-the-owner
+  (let [sys (reactive/create-system {:phase :initial})
+        interrupt (InterruptedException. "owner interrupted")
+        fatal (ex-info "wrapped VM failure" {} (InternalError. "VM failed"))
+        project (fn [{:keys [phase]}]
+                  (case phase :initial (throw interrupt) :fatal (throw fatal) nil))]
+    (try
+      (reactive/reg-cofx! sys ::reading {:mode :background :interval {:cycles 1} :cycle-position project
+                                        :sample (constantly :ready)})
+      (reactive/reg-sub! sys ::reading (fn [{:keys [cofx]} _] (cofx ::reading)))
+      (is (identical? interrupt (try (reactive/acquire! sys [::reading] identity) (catch Throwable e e))))
+      (is (false? (reactive/demanded? sys #{::reading})))
+      (reactive/publish! sys {:phase :normal})
+      (let [{:keys [close!]} (reactive/acquire! sys [::reading] identity)]
+        (is (identical? fatal (try (reactive/publish! sys {:phase :fatal}) (catch Throwable e e))))
+        (is (empty? (reactive/faults sys)))
+        (close!))
+      (finally (reactive/close! sys)))))
+
+(defn- assert-old-epoch-sample-is-retired [cadence]
+  (let [model {:show-id :show :epoch 0 :frame-number 0}
+        sys (reactive/create-system model)
+        old-started (CountDownLatch. 1) old-interrupted (CountDownLatch. 1)
+        release-old (CountDownLatch. 1) new-started (CountDownLatch. 1)
+        release-new (CountDownLatch. 1) probe-started (CountDownLatch. 1)
+        changes (LinkedBlockingQueue.)]
+    (try
+      (reactive/reg-cofx! sys ::reading
+                          (assoc cadence :mode :background :initial :waiting
+                                 :sample (fn [{:keys [epoch]}]
+                                           (if (zero? epoch)
+                                             (do
+                                               (.countDown old-started)
+                                               (try (.await release-old)
+                                                    (catch InterruptedException _
+                                                      (.countDown old-interrupted)
+                                                      (.await release-old)))
+                                               :stale)
+                                             (do
+                                               (.countDown new-started)
+                                               (.await release-new)
+                                               :current)))))
+      (reactive/reg-sub! sys ::reading (fn [{:keys [cofx]} _] (cofx ::reading)))
+      (reactive/reg-fx! sys ::launch
+                        (fn [_ value _]
+                          (when (#{:stale :current} value)
+                            {:op :cue/launch :cue-id value})))
+      (reactive/watch! sys ::watch-reading [::reading] ::launch)
+      (let [{:keys [signal]} (reactive/acquire! sys [::reading] #(.offer changes %))]
+        (is (.await old-started 3 TimeUnit/SECONDS))
+        (reactive/publish! sys)
+        (reactive/publish! sys (update model :epoch inc))
+        (is (.await old-interrupted 3 TimeUnit/SECONDS))
+        (is (.await new-started 3 TimeUnit/SECONDS))
+        ;; Both sampler threads are occupied. The probe can only start once
+        ;; the old worker has handled its result because the new one stays held.
+        (reactive/reg-cofx! sys ::probe (assoc cadence :mode :background
+                                             :sample (fn [_] (.countDown probe-started))))
+        (reactive/reg-sub! sys ::probe (fn [{:keys [cofx]} _] (cofx ::probe)))
+        (let [{:keys [close!]} (reactive/acquire! sys [::probe] identity)]
+          (.countDown release-old)
+          (is (.await probe-started 3 TimeUnit/SECONDS))
+          (reactive/publish! sys)
+          (is (= :waiting @signal))
+          (is (.isEmpty changes))
+          (is (empty? (reactive/drain-actions! sys)))
+          (close!))
+        (.countDown release-new)
+        (is (= :current (some (fn [_]
+                                (reactive/publish! sys)
+                                (.poll changes 20 TimeUnit/MILLISECONDS))
+                              (range 150))))
+        (reactive/publish! sys)
+        (is (.isEmpty changes))
+        (is (= [{:op :cue/launch :cue-id :current}] (reactive/drain-actions! sys))))
+      (finally
+        (.countDown release-old)
+        (.countDown release-new)
+        (reactive/close! sys)))))
+
+(deftest frame-paced-samples-from-an-old-epoch-cannot-reach-retained-watchers
+  (assert-old-epoch-sample-is-retired {:interval {:frames 2}}))
+
+(deftest cycle-paced-samples-from-an-old-epoch-cannot-reach-retained-watchers
+  (assert-old-epoch-sample-is-retired {:interval {:cycles 1/2} :cycle-position (constantly 0)}))
+
+(defn- transport-db [beat & {:as extra}]
+  (merge {:show-id :show :epoch 0 :frame-number 0 :value :steady
+          :transport {:beat beat :bpm 120 :playing? true}}
+         extra))
+
+(defn- oscillator-sampler
+  "Publish db. When a sample is expected, republish until the sampler reports
+  it and return the sampled beat. Otherwise publish once and return nil
+  without waiting. Each silent step is proven by the next expected one: a
+  source has at most one outstanding read and a busy source retries, so an
+  unexpected read would be reported first and fail that assertion."
+  [sys ^LinkedBlockingQueue calls]
+  (fn [db expected?]
+    (if expected?
+      (some (fn [_]
+              (reactive/publish! sys db)
+              (.poll calls 20 TimeUnit/MILLISECONDS))
+            (range 250))
+      (do (reactive/publish! sys db) nil))))
+
+(deftest named-oscillator-cycles-share-one-sampler-and-skip-missed-boundaries
+  (let [sys (reactive/create-system (transport-db 0) {:on-fault! (fn [_ _])})
+        calls (LinkedBlockingQueue.) levels (LinkedBlockingQueue.)
+        release (CountDownLatch. 1) interrupted (CountDownLatch. 1)
+        sampled (oscillator-sampler sys calls)]
+    (try
+      ;; position = 1/4 + beat/2, so quarter-cycle buckets change every half beat.
+      (is (= :groove (reactive/reg-oscillator! sys :groove {:period {:beats 2} :phase 1/4})))
+      (reactive/reg-cofx! sys ::reading {:mode :background :interval {:cycles 1/4} :oscillator :groove
+                                        :initial :waiting
+                                        :sample (fn [{:keys [transport value block?]}]
+                                                  (.offer calls (:beat transport))
+                                                  (when block?
+                                                    (try (.await release)
+                                                         (catch InterruptedException e
+                                                           (.countDown interrupted)
+                                                           (throw e))))
+                                                  [(:beat transport) value])})
+      (reactive/reg-sub! sys ::reading (fn [{:keys [cofx]} _] (cofx ::reading)))
+      (reactive/reg-sub! sys ::level (fn [{:keys [cofx]} _] (let [v (cofx ::reading)] (if (vector? v) (second v) v))))
+      (is (nil? (sampled (transport-db -1) false)) "Nothing samples before a reader exists.")
+      (is (nil? (sampled (transport-db 0) false)))
+      (let [a (reactive/acquire! sys [::reading] identity)
+            b (reactive/acquire! sys [::level] #(.offer levels %))]
+        (is (= 1/4 (reactive/oscillator-position sys :groove)))
+        (testing "both readers share the first bucket's one sample"
+          (is (= 0 (sampled (transport-db 0) true)))
+          (is (nil? (sampled (transport-db 1/4) false)))
+          ;; The first sample can land before the second lease reads it.
+          (is (= :steady (some (fn [_] (reactive/publish! sys) (#{:steady} @(:signal b))) (range 150))))
+          (.clear levels))
+        (testing "each crossed boundary requests one sample"
+          (is (= 1/2 (sampled (transport-db 1/2) true)))
+          (is (nil? (sampled (transport-db 3/4) false))))
+        (testing "a tempo change keeps boundaries in cycles"
+          (is (nil? (sampled (assoc-in (transport-db 7/8) [:transport :bpm] 90) false)))
+          (is (= 1 (sampled (assoc-in (transport-db 1) [:transport :bpm] 90) true))))
+        (testing "several boundaries in one frame request one sample, like skipped frames"
+          (is (= 4 (sampled (transport-db 4) true)))
+          (is (nil? (sampled (transport-db 17/4) false))))
+        (testing "a seek inside the bucket is silent; a seek elsewhere samples once"
+          (is (nil? (sampled (transport-db 33/8) false)))
+          (is (= 2 (sampled (transport-db 2 :frame-number 1) true)))
+          (is (nil? (sampled (transport-db 2 :frame-number 2) false)))
+          (is (nil? (sampled (transport-db 9/4 :frame-number 3) false))))
+        (testing "a stopped transport holds the bucket"
+          (is (nil? (sampled (assoc-in (transport-db 3) [:transport :playing?] false) false))))
+        ((:close! a))
+        (testing "the remaining reader keeps demand alive"
+          (is (= 5 (sampled (transport-db 5 :value :moved) true)))
+          (is (= :moved (some (fn [_] (reactive/publish! sys) (.poll levels 20 TimeUnit/MILLISECONDS)) (range 150)))))
+        (is (= 11/2 (sampled (transport-db 11/2 :block? true) true)))
+        ((:close! b))
+        (is (.await interrupted 3 TimeUnit/SECONDS) "The last lease cancels the running sample.")
+        (is (false? (reactive/demanded? sys #{::reading})))
+        (is (nil? (sampled (transport-db 8) false)))
+        (is (nil? (sampled (transport-db 9) false)))
+        (reactive/publish! sys (transport-db 10))
+        (let [{:keys [close!]} (reactive/acquire! sys [::reading] identity)]
+          (is (= 10 (.poll calls 3 TimeUnit/SECONDS))
+              "A fresh lease's first read is the next one, so released frames started none.")
+          (close!)))
+      (finally (.countDown release) (reactive/close! sys)))))
+
+(deftest named-oscillator-validation-and-renames-are-explicit
+  (let [sys (reactive/create-system (transport-db 0) {:on-fault! (fn [_ _])})
+        calls (LinkedBlockingQueue.)
+        sampled (oscillator-sampler sys calls)
+        definition {:mode :background :interval {:cycles 1} :oscillator :groove :initial :waiting
+                    :sample (fn [{:keys [transport]}] (.offer calls (:beat transport)) (:beat transport))}]
+    (try
+      (doseq [invalid [nil {} {:period {:ms 500}} {:period {:beats 0}} {:period {:beats 1 :bars 1}}
+                       {:period {:beats ##Inf}} {:period {:beats 1} :phase ##NaN} {:period {:beats 1} :rate 2}]]
+        (is (= ::reactive/invalid-oscillator (error-type #(reactive/reg-oscillator! sys :groove invalid)))
+            (pr-str invalid)))
+      (is (= ::reactive/invalid-oscillator (error-type #(reactive/reg-oscillator! sys "groove" {:period {:beats 1}}))))
+      (let [error (try (reactive/reg-cofx! sys ::reading definition) nil (catch clojure.lang.ExceptionInfo e e))]
+        (is (= ::reactive/unknown-oscillator (:type (ex-data error))))
+        (is (= :groove (:oscillator (ex-data error))))
+        (is (re-find #"Unknown reactive oscillator :groove" (ex-message error))))
+      (reactive/reg-oscillator! sys :groove {:period {:bars 1}})
+      (doseq [invalid [(assoc definition :oscillator "groove")
+                       (assoc definition :interval {:beats 1})
+                       (assoc definition :mode :frame :interval nil)
+                       (assoc definition :cycle-position :position)]]
+        (is (thrown? clojure.lang.ExceptionInfo (reactive/reg-cofx! sys ::reading invalid)) (pr-str invalid)))
+      (reactive/reg-cofx! sys ::reading definition)
+      (reactive/reg-sub! sys ::reading (fn [{:keys [cofx]} _] (cofx ::reading)))
+      (let [{:keys [signal close!]} (reactive/acquire! sys [::reading] identity)]
+        (is (= 0 (sampled (transport-db 0) true)))
+        (is (= 0 (some (fn [_] (reactive/publish! sys) (when (= 0 @signal) 0)) (range 150))))
+        (testing "renaming the oscillator reports a clear fault and keeps the last value"
+          (is (true? (reactive/remove-oscillator! sys :groove)))
+          (reactive/reg-oscillator! sys :swing {:period {:bars 1}})
+          (is (= {:swing {:period {:bars 1} :phase 0}} (reactive/oscillators sys)))
+          (let [{:keys [faults]} (reactive/publish! sys (transport-db 8))]
+            (is (= [{:stage :cofx :id ::reading}] (mapv #(select-keys % [:stage :id]) faults)))
+            (is (re-find #"Unknown reactive oscillator :groove; registered oscillators: \[:swing\]"
+                         (:message (first faults)))))
+          (is (empty? (:faults (reactive/publish! sys (transport-db 9)))) "The fault is reported once.")
+          (is (= 0 @signal)))
+        (testing "registering the name again resumes from the committed phase"
+          (reactive/reg-oscillator! sys :groove {:period {:bars 1}})
+          (is (= 12 (sampled (transport-db 12) true))))
+        (close!))
+      (finally (reactive/close! sys)))))
+
+(defn- replay-oscillator-samples [frames]
+  (let [sys (reactive/create-system (transport-db 0))
+        calls (LinkedBlockingQueue.)
+        sampled (oscillator-sampler sys calls)]
+    (try
+      ;; One 7/8 bar is 7/2 quarter-note beats, so the period is normalized by
+      ;; the committed meter rather than assuming four beats.
+      (reactive/reg-oscillator! sys :groove {:period {:bars 1} :phase 1/8})
+      (reactive/reg-cofx! sys ::reading {:mode :background :interval {:cycles 1/4} :oscillator :groove
+                                        :sample (fn [{:keys [transport]}] (.offer calls (:beat transport)))})
+      (reactive/reg-sub! sys ::reading (fn [{:keys [cofx]} _] (cofx ::reading)))
+      (let [{:keys [close!]} (reactive/acquire! sys [::reading] identity)]
+        (try
+          (mapv (fn [[beat expected?]]
+                  (sampled (assoc-in (transport-db beat) [:transport :meter] {:beats-per-bar 7/2}) expected?))
+                frames)
+          (finally (close!))))
+      (finally (reactive/close! sys)))))
+
+(deftest named-oscillator-sampling-replays-deterministically
+  ;; position = 1/8 + 2 beat / 7; quarter-cycle boundaries fall at beats 7/16 + 7k/8.
+  (let [frames [[0 true] [3/8 false] [7/16 true] [1 false] [21/16 true] [5 true] [41/8 false] [4 true]]
+        first-run (replay-oscillator-samples frames)]
+    (is (= [0 nil 7/16 nil 21/16 5 nil 4] first-run))
+    (is (= first-run (replay-oscillator-samples frames)))))
+
+(deftest named-oscillator-bar-periods-continue-across-meter-changes
+  (let [sys (reactive/create-system (transport-db 0))
+        calls (LinkedBlockingQueue.)
+        sampled (oscillator-sampler sys calls)
+        at (fn [beat beats-per-bar] (assoc-in (transport-db beat) [:transport :meter] {:beats-per-bar beats-per-bar}))]
+    (try
+      (reactive/reg-oscillator! sys :bar {:period {:bars 1}})
+      (reactive/reg-cofx! sys ::reading {:mode :background :interval {:cycles 1} :oscillator :bar
+                                        :sample (fn [{:keys [transport]}] (.offer calls (:beat transport)))})
+      (reactive/reg-sub! sys ::reading (fn [{:keys [cofx]} _] (cofx ::reading)))
+      (let [{:keys [close!]} (reactive/acquire! sys [::reading] identity)]
+        (is (= 0 (sampled (at 0 4) true)))
+        (is (= 639/10 (sampled (at 639/10 4) true)))
+        (testing "4/4 to 7/8 at beat 64 continues from bar 16 instead of jumping to 18.29"
+          (is (= 64.0M (sampled (at 64.0M 7/2) true)))
+          (is (= 16 (reactive/oscillator-position sys :bar)))
+          (is (nil? (sampled (at 66.5M 7/2) false)))
+          (is (= 117/7 (reactive/oscillator-position sys :bar)) "A decimal beat stays exact.")
+          (is (= 135/2 (sampled (at 135/2 7/2) true))))
+        (testing "7/8 back to 4/4 never moves backwards"
+          (is (nil? (sampled (at 70 4) false)))
+          (is (= 124/7 (reactive/oscillator-position sys :bar)))
+          (is (= 72 (sampled (at 72 4) true)))
+          (is (= 255/14 (reactive/oscillator-position sys :bar))))
+        (testing "a new epoch restarts at phase + beat / period"
+          (is (= 8 (sampled (assoc (at 8 4) :epoch 1) true)))
+          (is (= 2 (reactive/oscillator-position sys :bar))))
+        (is (empty? (reactive/faults sys)))
+        (close!))
+      (finally (reactive/close! sys)))))
+
+(deftest replacing-an-oscillator-definition-samples-again-in-the-same-bucket
+  (let [sys (reactive/create-system (transport-db 0) {:on-fault! (fn [_ _])})
+        calls (LinkedBlockingQueue.)
+        sampled (oscillator-sampler sys calls)]
+    (try
+      (reactive/reg-oscillator! sys :pulse {:period {:beats 4}})
+      (reactive/reg-cofx! sys ::reading {:mode :background :interval {:cycles 1} :oscillator :pulse
+                                        :sample (fn [{:keys [transport]}] (.offer calls (:beat transport)))})
+      (reactive/reg-sub! sys ::reading (fn [{:keys [cofx]} _] (cofx ::reading)))
+      (let [{:keys [close!]} (reactive/acquire! sys [::reading] identity)]
+        (is (= 0 (sampled (transport-db 0) true)))
+        (reactive/reg-oscillator! sys :pulse {:period {:beats 4}})
+        (is (nil? (sampled (transport-db 1) false)) "An identical definition keeps its bucket.")
+        (testing "a changed period samples although bucket 0 is unchanged"
+          (reactive/reg-oscillator! sys :pulse {:period {:beats 2}})
+          (is (= 3/2 (sampled (transport-db 3/2) true)))
+          (is (= 3/4 (reactive/oscillator-position sys :pulse))))
+        (testing "remove and register again also samples"
+          (reactive/remove-oscillator! sys :pulse)
+          (is (= 1 (count (:faults (reactive/publish! sys (transport-db 7/4))))))
+          (reactive/reg-oscillator! sys :pulse {:period {:beats 2}})
+          (is (= 7/4 (sampled (transport-db 7/4) true))))
+        (close!))
       (finally (reactive/close! sys)))))
 
 (deftest invalid-db-does-not-stop-independent-sources-or-drop-diagnostics

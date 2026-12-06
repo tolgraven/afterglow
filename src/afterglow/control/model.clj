@@ -1,7 +1,23 @@
 (ns afterglow.control.model
   "Immutable show commands. Logical time enters through the command envelope;
-  accepted commands return event data, never start hardware or invoke user code."
+  accepted commands return event data, never start hardware or invoke user code.
+
+  Where host hooks are passed: apply-command takes one trusted per-call
+  argument, the authority, beside the command. It carries :operator-id and,
+  under ::edit-targets, the host's edit target hooks. Both are resolved by the
+  admitting adapter independently of the command payload, live for one call,
+  and are never stored in receipts, history or saves; a command that carries
+  ::edit-targets itself gains nothing. Only edit history operations read
+  either, so a host target needs an operator, and apply-domain-command, which
+  passes no authority, cannot reach the hooks. The decision (tolgraven/afterglow#174)
+  is to keep the hooks there rather than add an options argument: they share
+  the authority's provenance and lifetime, the namespaced key keeps them apart
+  from the actor, and ::edit-targets is already a map of target kinds, so a
+  second host kind adds an entry, not a new channel. Add a separate options
+  argument when an operation outside edit history, or a caller without an
+  operator, needs host context."
   (:require [afterglow.runtime.events :as events]
+            [afterglow.control.bounded :as bounded]
             [afterglow.control.edit-history :as edit-history]
             [afterglow.control.effect-selection :as effect-selection]
             [afterglow.control.instance-order :as instance-order]
@@ -20,6 +36,12 @@
   (when-not condition (reject! code message details)))
 
 (defn- identifier? [x] (or (keyword? x) (and (string? x) (not (empty? x)))))
+
+(def reload-policies
+  "Hot-reload policies a launch, cue or running instance may declare. :migrate
+  adopts a newer definition and transforms private state through the state
+  migration its compiled step carries (afterglow.runtime.engine/with-state-migration)."
+  #{:pinned :restart :preserve-state :migrate})
 
 (defn- duration? [x] (and (params/finite-number? x) (pos? x)))
 
@@ -84,11 +106,38 @@
           (when (= version (:version current)) current)))
     (get-in model [:registry :effects (:effect-id cue)])))
 
-(defn- latest-version [model kind id]
-  (reduce max (get-in model [:registry kind id :version] 0)
-          (keep (fn [[[entry-kind entry-id version] _]]
-                  (when (and (= kind entry-kind) (= id entry-id)) version))
-                (get-in model [:registry :versions]))))
+(defn- archived-versions
+  "The latest archived version of each [kind id] in `registry`'s :versions.
+  A publication records this index in the registry's metadata together with
+  the archive map it describes, and it is reused only while :versions is that
+  identical immutable map; any other archive is scanned once. Publishing then
+  costs the same however many revisions the show has kept
+  (tolgraven/tolglow#784)."
+  [registry]
+  (let [versions (:versions registry)
+        {indexed :versions latest :latest} (::version-index (meta registry))]
+    (if (and (some? latest) (identical? versions indexed))
+      latest
+      (persistent!
+       (reduce-kv (fn [index [kind id version] _]
+                    (if (number? version)
+                      (let [k [kind id]] (assoc! index k (max version (get index k version))))
+                      index))
+                  (transient {}) versions)))))
+
+(defn- latest-version
+  ([model kind id] (latest-version model kind id (archived-versions (:registry model))))
+  ([model kind id archived]
+   (let [current (get-in model [:registry kind id :version] 0)]
+     (if-let [latest (get archived [kind id])] (max current latest) current))))
+
+(defn- index-versions
+  "Record `archived`, plus `version` of [kind id] just archived, as the index
+  of `model`'s current :versions map."
+  [model archived kind id version]
+  (update model :registry vary-meta assoc ::version-index
+          {:versions (get-in model [:registry :versions])
+           :latest (update archived [kind id] (fnil max version) version)}))
 
 (defn- check-params! [schemas values]
   (let [errors (params/validate-values schemas values)]
@@ -124,6 +173,10 @@
       (require! effect :unknown-effect "Cue refers to an unknown effect or version")
       (require! (params/finite-number? (get definition :priority 0))
                 :invalid-definition "Priority must be finite")
+      ;; An explicit nil policy predates validation and means the default, :pinned.
+      (when (some? (:reload-policy definition))
+        (require! (reload-policies (:reload-policy definition)) :invalid-definition
+                  "Unknown reload policy" {:path [:reload-policy] :reload-policy (:reload-policy definition)}))
       (check-params! (get effect :params {}) (get definition :params {}))
       (check-params! (get effect :params {}) (get definition :saved-params {})))
     :fixtures nil)
@@ -132,9 +185,10 @@
 (defn- publish-definition [model kind definition]
   (validate-definition! model kind definition)
   (let [id (:id definition)
-        previous (get-in model [:registry kind id])]
+        previous (get-in model [:registry kind id])
+        archived (archived-versions (:registry model))]
     (require! (or (= definition previous)
-                   (> (:version definition) (latest-version model kind id)))
+                   (> (:version definition) (latest-version model kind id archived)))
               :stale-definition-version "Publication must advance the definition version")
     (when (and (= :effects kind) (not= (:params previous) (:params definition)))
       (let [errors (params/dependent-cue-errors (get-in model [:registry :cues]) definition)]
@@ -144,7 +198,8 @@
                        (assoc-in [:registry kind id] definition)
                        (assoc-in [:registry :versions [kind id (:version definition)]] definition))
               (not= definition previous) (update-in [:registry :revision] (fnil inc 0))
-              (and (= :cues kind) (nil? previous)) (pages/forget-cue id))
+              (and (= :cues kind) (nil? previous)) (pages/forget-cue id)
+              true (index-versions archived kind id (:version definition)))
      :events [{:type :registry/published :kind kind :id id :version (:version definition)}]
      :result {:id id :version (:version definition)}}))
 
@@ -168,7 +223,7 @@
 (defn- priority-tiers [ordered]
   (reduce (fn [tiers instance]
             (update tiers (instance-order/effective-priority instance) (fnil conj []) instance))
-          (sorted-map) ordered))
+          (sorted-map-by instance-order/compare-priority) ordered))
 
 (defn- commit-order [model before after]
   (let [old-tiers (priority-tiers before)
@@ -183,6 +238,31 @@
      :events (if (seq changed-tiers) [{:type :instances/reordered :instance-ids ids}] [])
      :result {:instance-ids ids}}))
 
+(defn- with-render-priority [instance priority]
+  (if (zero? (instance-order/compare-priority (:priority instance) priority))
+    (dissoc instance :render-priority)
+    (assoc instance :render-priority priority)))
+
+(defn- compare-instance-priority ^long [instance priority]
+  (instance-order/compare-priority (instance-order/effective-priority instance) priority))
+
+(defn- set-active-priority [model {:keys [instance-id priority]}]
+  (let [source (running-instance! model instance-id)
+        _ (require! (params/finite-number? priority) :invalid-priority "Priority must be finite")
+        before (instance-order/ordered model)
+        unit? (partial same-unit? source)
+        members (filterv unit? before)
+        in-tier? #(zero? (compare-instance-priority % priority))
+        after (if (every? in-tier? members)
+                before
+                (let [[earlier later] (split-with #(not (pos? (compare-instance-priority % priority)))
+                                                  (remove unit? before))
+                      moved (mapv #(with-render-priority % priority) members)]
+                  (into (into (vec earlier) moved) later)))
+        result (commit-order model before after)]
+    (update result :result assoc :instance-id instance-id
+            :render-priority (instance-order/effective-priority (get-in result [:model :instances instance-id])))))
+
 (defn- move-after [model {:keys [instance-id after-instance-id]}]
   (let [source (running-instance! model instance-id)
         target (running-instance! model after-instance-id)
@@ -193,7 +273,7 @@
     (require! (not (same-unit? source target)) :same-render-unit
               "Choose a different instance or compound layer")
     (when (or (layer-id source) (layer-id target))
-      (require! (every? #(zero? (compare target-priority (instance-order/effective-priority %)))
+      (require! (every? #(zero? (compare-instance-priority % target-priority))
                         (concat moved destination))
                 :priority-mismatch "Compound reordering requires one effective priority tier"))
     (let [kept (remove (partial same-unit? source) before)
@@ -205,11 +285,8 @@
       (require! (= (count destination) (count target-run)) :interleaved-native-layer
                 "The target compound layer has interleaved members")
       (let [after (if (and (not= before after)
-                           (not (zero? (compare (instance-order/effective-priority source) target-priority))))
-                    (assoc after (+ (count prefix) (count target-run))
-                           (if (zero? (compare (:priority source) target-priority))
-                             (dissoc source :render-priority)
-                             (assoc source :render-priority target-priority)))
+                           (not (zero? (compare-instance-priority source target-priority))))
+                    (assoc after (+ (count prefix) (count target-run)) (with-render-priority source target-priority))
                     after)]
         (update (commit-order model before after)
                 :result assoc :instance-id instance-id :after-instance-id after-instance-id)))))
@@ -274,7 +351,7 @@
         _ (require! (nonnegative? release) :invalid-duration "Release duration must be nonnegative")
         clock (clock model time)
         reload-policy (or (:reload-policy launch) (:reload-policy cue) :pinned)
-        _ (require! (#{:pinned :restart :preserve-state} reload-policy) :invalid-launch "Unknown reload policy")
+        _ (require! (reload-policies reload-policy) :invalid-launch "Unknown reload policy")
         next-id (loop [candidate (inc (get-in model [:control :next-instance]))]
                   (if (contains? (:instances model) (str (:epoch model) ":" candidate))
                     (recur (inc candidate)) candidate))
@@ -303,6 +380,18 @@
                 (update-in [:control :next-order] inc))
      :events [{:type :instance/launched :instance instance}]
      :result {:instance-id id}}))
+
+(def master-edit-target
+  "The shared history address for the show master level."
+  [:show-master :show :level])
+
+(defn set-master-level
+  "Validate and write the master level without an envelope or receipt. Used
+  by an admitted command or by a host's history write hook."
+  [model value]
+  (require! (and (params/finite-number? value) (<= 0 value 1))
+            :invalid-value "Master must be in [0,1]")
+  {:model (assoc model :master value) :events [{:type :master/changed :value value}]})
 
 (defn- apply-operation [model {:keys [op] :as command}]
   (case op
@@ -355,6 +444,7 @@
       (require! effect :unknown-effect "Effect is not published")
       (cond-> (launch-instance model command cue effect)
         cue (update :model pages/record-launch (:cue-id command))))
+    :instance/set-priority (set-active-priority model command)
     :instance/move-after (move-after model command)
     :instances/shuffle (shuffle-instances model command)
     :instance/end
@@ -416,9 +506,7 @@
       {:model (assoc-in model [:instances id :params k] value)
        :events [{:type :param/changed :instance-id id :param k :value value}]})
     :master/set
-    (do (require! (and (params/finite-number? (:value command)) (<= 0 (:value command) 1))
-                  :invalid-value "Master must be in [0,1]")
-        {:model (assoc model :master (:value command)) :events [{:type :master/changed :value (:value command)}]})
+    (set-master-level model (:value command))
     :blackout/set
     (do (require! (instance? Boolean (:value command)) :invalid-value "Blackout must be boolean")
         {:model (assoc model :blackout? (:value command)) :events [{:type :blackout/changed :value (:value command)}]})
@@ -469,10 +557,14 @@
   128)
 
 (defn- edit-history-operation? [op]
-  (or (gesture-operations op) (#{:history/undo :history/redo :history/select} op)))
+  (or (gesture-operations op) (#{:history/set-vector :history/undo :history/redo :history/select} op)))
 
-(defn- parameter-target [{:keys [instance-id param]}]
-  [:instance-param instance-id param])
+(defn- parameter-target [{:keys [instance-id param edit-target]}]
+  (or edit-target [:instance-param instance-id param]))
+
+(defn- host-target? [hooks [kind id param :as target]]
+  (and (vector? target) (= 3 (count target)) (keyword? kind) (not= :instance-param kind)
+       (identifier? id) (keyword? param) (some? (get hooks kind))))
 
 (defn- target-label [id label]
   (if (and (string? label) (seq label))
@@ -481,31 +573,101 @@
 
 (defn edit-target-display
   "Return portable cue/effect labels for a live edit target. Completed edits
-  retain these labels independently of their target's availability."
-  [model [kind id]]
-  (when (= :instance-param kind)
-    (let [{:keys [cue-id effect-id definition]} (get-in model [:instances id])]
-      (not-empty
-        (cond-> {}
-          (identifier? cue-id)
-          (assoc :cue-id cue-id :cue-label (target-label cue-id (get-in model [:registry :cues cue-id :name])))
-          (identifier? effect-id)
-          (assoc :effect-id effect-id :effect-label (target-label effect-id (:name definition))))))))
+  retain these labels independently of their target's availability. A host
+  target kind supplies its labels through its :display hook."
+  ([model target] (edit-target-display model target nil))
+  ([model [kind id :as target] hooks]
+   (if (= :instance-param kind)
+     (let [{:keys [cue-id effect-id definition]} (get-in model [:instances id])]
+       (not-empty
+         (cond-> {}
+           (identifier? cue-id)
+           (assoc :cue-id cue-id :cue-label (target-label cue-id (get-in model [:registry :cues cue-id :name])))
+           (identifier? effect-id)
+           (assoc :effect-id effect-id :effect-label (target-label effect-id (:name definition))))))
+     (when-let [display (get-in hooks [kind :display])]
+       (not-empty (select-keys (display model target) [:cue-id :cue-label :effect-id :effect-label]))))))
 
 (defn- live-parameter-cell [instance param temporary?]
   (let [schema (get-in instance [:definition :params param])
-        value (get-in instance [:params param])]
+        value (get-in instance [:params param])
+        type (:type schema)]
     (when (and (= :running (:phase instance))
-               (or temporary? (#{:number :integer} (:type schema)))
+               (or temporary? (#{:number :integer} type) (edit-history/compound-types type))
                (params/valid-value? schema value))
-      {:type (:type schema) :value value})))
+      {:type type :value value})))
 
-(defn- history-cell [model history [kind id param :as target] temporary?]
-  (when (= :instance-param kind)
-    (let [instance (get-in model [:instances id])]
-      (when-let [cell (live-parameter-cell instance param temporary?)]
+(defn- host-cell
+  "A host target's live cell: {:value :schema} from its :cell hook, held to
+  the same numeric and schema rules as an instance parameter."
+  [model hooks [kind :as target] temporary?]
+  (when-let [cell-of (get-in hooks [kind :cell])]
+    (let [{:keys [value schema]} (cell-of model target)]
+      (when (and (map? schema)
+                 (or temporary? (#{:number :integer} (:type schema)))
+                 (params/valid-value? schema value))
+        {:type (:type schema) :value value :schema schema}))))
+
+(defn- history-cell [model history [kind id param component :as target] temporary? & [hooks]]
+  (if (= :instance-param kind)
+    (let [instance (get-in model [:instances id])
+          component? (some? component)]
+      (when-let [cell (live-parameter-cell instance param (or temporary? component?))]
         (cond-> (assoc cell :generation (get-in history [:generations target] 0))
-          temporary? (assoc :schema (get-in instance [:definition :params param])))))))
+          (or temporary? component? (edit-history/compound-types (:type cell)))
+          (assoc :schema (get-in instance [:definition :params param])))))
+    (when-let [cell (host-cell model hooks target temporary?)]
+      (cond-> (assoc cell :generation (get-in history [:generations target] 0))
+        (not temporary?) (dissoc :schema)))))
+
+(defn- write-target
+  "Commit one history write. Instance parameters use :param/set; a host
+  target kind writes through its :write hook, returning :model and :events."
+  [model hooks [kind id param :as target] value]
+  (if (= :instance-param kind)
+    (apply-operation model {:op :param/set :instance-id id :param param :value value})
+    (let [{next-model :model events :events} ((get-in hooks [kind :write]) model target value)]
+      (require! (map? next-model) :invalid-history-target "A host edit target must return the next model")
+      {:model next-model :events (vec events)})))
+
+(defn touch-edit-target
+  "Advance a tracked target's generation after a host write outside the
+  history commands, as :param/set does for instance parameters, so undo and
+  cancel cannot claim a value the host replaced. Untracked targets are left
+  alone."
+  [model target]
+  (let [history (get-in model [:control :edit-history])
+        affected (filter #(edit-history/overlapping? target %) (keys (:generations history)))]
+    (if (seq affected)
+      (assoc-in model [:control :edit-history]
+                (reduce #(update-in %1 [:generations %2] inc)
+                        (edit-history/remember-color history (edit-history/parameter-target target) nil)
+                        affected))
+      model)))
+
+(defn retarget-edit-history
+  "Move a host target's edits and generation to a new target, as when the
+  host hands the cell to a launched instance holding the same value. A
+  destination the history already tracks is refused with :control/error
+  :history-target-conflict (see edit-history/retarget). Call it from a host
+  operation admitted by apply-domain-command: a conflict there becomes a
+  rejected ack with the identical model, never an escaping exception.
+  apply-command takes no host reducer, and its edit target :write hooks must
+  not change the edit history: the history operation replaces that subtree
+  with its own result, so a retarget made inside a hook is discarded. (A
+  conflict a hook raises is still a rejected ack; that route is unsupported.)"
+  [model from to]
+  (if (get-in model [:control :edit-history])
+    (update-in model [:control :edit-history] edit-history/retarget from to)
+    model))
+
+(defn remove-edit-history-targets
+  "Discard every edit to the given targets, splicing the tree around them.
+  See edit-history/remove-targets."
+  [model targets]
+  (if (get-in model [:control :edit-history])
+    (update-in model [:control :edit-history] edit-history/remove-targets targets)
+    model))
 
 (defn track-parameter-generations
   "Advance tracked parameter generations across an instance transition outside
@@ -516,75 +678,114 @@
   (let [old-instances (:instances before)
         instances (:instances model)
         history (get-in model [:control :edit-history])]
-    (reduce-kv (fn [model [kind id param :as target] _]
+    (reduce-kv (fn [model [kind id param component :as target] _]
                  (let [previous (get old-instances id)
                        current (get instances id)
-                       temporary? (get-in history [:open target :temporary?])]
+                       temporary? (or (some? component) (get-in history [:open target :temporary?]))]
                    (if (and (= :instance-param kind)
                             (or (not= (:phase previous) (:phase current))
                                 (not (identical? (:params previous) (:params current)))
                                 (not (identical? (:definition previous) (:definition current))))
-                            (not= (live-parameter-cell previous param temporary?)
-                                  (live-parameter-cell current param temporary?)))
-                     (update-in model [:control :edit-history :generations target] inc)
+                            (or (not= (live-parameter-cell previous param temporary?)
+                                      (live-parameter-cell current param temporary?))
+                                (and (some? component)
+                                     (not= (get-in previous [:definition :params param])
+                                           (get-in current [:definition :params param])))))
+                     (update-in model [:control :edit-history]
+                                #(-> % (update-in [:generations target] inc)
+                                     (edit-history/remember-color (edit-history/parameter-target target) nil)))
                      model)))
                model
                (:generations history {}))))
 
 (defn- retain-history-generations [history op target]
-  (case op
-    :gesture/begin
-    (update history :generations #(assoc % target (get % target 0)))
+  (let [history (if (#{:gesture/begin :history/set-vector} op)
+                  (update history :generations #(assoc % target (get % target 0)))
+                  history)]
+    (if (#{:gesture/end :gesture/cancel :history/set-vector} op)
+      (let [targets (into (set (keys (:open history))) (keep :target) (vals (:nodes history)))
+            history (update history :generations select-keys targets)
+            colors (select-keys (:colors history) (map edit-history/parameter-target targets))]
+        (if (seq colors) (assoc history :colors colors) (dissoc history :colors)))
+      history)))
 
-    (:gesture/end :gesture/cancel)
-    (let [targets (into (set (keys (:open history))) (keep :target) (vals (:nodes history)))]
-      (update history :generations select-keys targets))
-
-    history))
+(defn edit-history-save-projection
+  "Return the saved :history and the :committed-components that recorded an
+  ordinary edit during projection, even if retention later removed its node.
+  A host can use the outcome to settle runtime holds on that save copy."
+  [model]
+  (when-let [history (get-in model [:control :edit-history])]
+    (let [result
+          (reduce (fn [{:keys [history] :as projection} [target gesture]]
+                    (let [op (if (:temporary? gesture) :gesture/cancel :gesture/end)
+                          result (edit-history/apply-action
+                                   history {target (history-cell model history target (:temporary? gesture))}
+                                   (assoc gesture :op op :target target
+                                          :target-display (edit-target-display model target)))
+                          next-history (retain-history-generations (:history result) op target)]
+                      (cond-> (assoc projection :history next-history)
+                        (and (not= target (edit-history/parameter-target target))
+                             (not= (edit-history/position history) (edit-history/position next-history)))
+                        (update :committed-components conj target))))
+                  {:history history :committed-components #{}}
+                  (sort-by (comp pr-str key) (:open history)))]
+      (update result :history dissoc :open))))
 
 (defn edit-history-snapshot
   "Return the saved edit tree. Close ordinary gestures as edits and omit
-  temporary gestures. Conflict and no-op handling match live operations."
-  [model]
-  (when-let [history (get-in model [:control :edit-history])]
-    (dissoc
-      (reduce (fn [history [target gesture]]
-                (let [op (if (:temporary? gesture) :gesture/cancel :gesture/end)
-                      result (edit-history/apply-action
-                               history {target (history-cell model history target (:temporary? gesture))}
-                               (assoc gesture :op op :target target
-                                      :target-display (edit-target-display model target)))]
-                  (retain-history-generations (:history result) op target)))
-              history
-              (sort-by (comp pr-str key) (:open history)))
-      :open)))
+  temporary gestures. Conflict and no-op handling match live operations.
 
-(defn- apply-history-operation [model {:keys [op instance-id param control-id gesture-id] :as command} operator-id]
+  Host target kinds are not visible here: the snapshot has no hooks, so an
+  open gesture on a host target closes without a cell. It records no node
+  and writes no rollback, whether it is ordinary or temporary, and the
+  host's sampled value stays wherever the host keeps it. A host whose
+  targets are saved settles its own gestures on the save projection before
+  taking the snapshot: apply-command with its hooks is pure, so ending an
+  ordinary gesture or cancelling a temporary one on a copy leaves the live
+  model's in-progress drag or preview untouched."
+  [model]
+  (:history (edit-history-save-projection model)))
+
+(defn- apply-history-operation [model {:keys [op instance-id param control-id gesture-id edit-target component] :as command}
+                                operator-id & [hooks]]
   (let [gesture? (gesture-operations op)
-        target (when gesture? (parameter-target command))
+        vector-write? (= :history/set-vector op)
+        target (cond gesture? (edit-history/gesture-target command)
+                     vector-write? (parameter-target command))
         history (or (get-in model [:control :edit-history]) (edit-history/new-history edit-history-limit))
         _ (when gesture?
-            (require! (and (identifier? instance-id) (keyword? param)
+            (require! (and (if (contains? command :edit-target)
+                             (and (nil? instance-id) (not (contains? command :component)) (host-target? hooks edit-target))
+                             (and (identifier? instance-id) (keyword? param)))
+                           (or (not (contains? command :component))
+                               (and (integer? component) (<= 0 component Integer/MAX_VALUE)))
                            (identifier? control-id) (identifier? gesture-id))
                       :invalid-gesture "Gesture needs an instance, parameter, control and gesture ID"))
+        _ (when vector-write?
+            (require! (and (not-any? #(contains? command %) [:edit-target :component])
+                           (identifier? instance-id) (keyword? param)
+                           (identifier? control-id))
+                      :invalid-history-target "Vector edit needs an instance, parameter and control ID"))
         temporary? (if (= :gesture/begin op) (true? (:temporary? command))
                       (get-in history [:open target :temporary?]))
-        ;; A reload can keep the sampled value while invalidating the rollback.
-        invalid-rollback? (and (= :gesture/cancel op) temporary?
-                               (not (params/valid-value? (get-in model [:instances instance-id :definition :params param])
-                                                         (get-in history [:open target :before]))))
-        targets (if gesture? (when-not invalid-rollback? [target]) (keys (:generations history)))
+        targets (if target [target] (keys (:generations history)))
         cells (into {} (keep (fn [target]
-                               (when-let [cell (history-cell model history target temporary?)]
+                               (when-let [cell (history-cell model history target temporary? hooks)]
                                  [target cell]))) targets)
         action (cond-> (assoc command :actor operator-id :target target)
-                 (= :gesture/end op) (assoc :target-display (edit-target-display model target)))
+                 (or (= :gesture/end op) vector-write?) (assoc :target-display (edit-target-display model target hooks)))
         proposal (edit-history/apply-action history cells action)
         _ (require! (= :accepted (:status proposal)) (:code proposal)
-                    "Edit history command rejected" (select-keys proposal [:target]))
-        next-history (retain-history-generations (:history proposal) op target)
-        result (reduce (fn [{:keys [model events]} [[_ id param] value]]
-                         (let [write (apply-operation model {:op :param/set :instance-id id :param param :value value})]
+                    (if (and (= :history-conflict (:code proposal))
+                             (#{:history/undo :history/redo :history/select} op))
+                      "A parameter changed after this edit was recorded. History kept the current value."
+                      "Edit history command rejected")
+                    (select-keys proposal [:target]))
+        next-history (if (and vector-write? (empty? (:writes proposal)))
+                       history
+                       (retain-history-generations (:history proposal) op target))
+        result (reduce (fn [{:keys [model events]} [target value]]
+                         (let [write (write-target model hooks target value)]
                            {:model (:model write) :events (into events (:events write))}))
                        {:model model :events []}
                        (sort-by (comp pr-str key) (:writes proposal)))]
@@ -596,11 +797,22 @@
 (defn settle-temporary-gestures-for-save
   "Project a save with temporary edits canceled under their captured owners.
   Return the settled gestures so hosts can release corresponding runtime holds.
-  The live model, receipts and revision remain untouched."
+  The live model, receipts and revision remain untouched.
+
+  Only :instance-param gestures are settled. Temporary gestures on host
+  target kinds are skipped, their preview values are not rolled back, and
+  they are absent from :settled; edit-history-snapshot then closes them
+  without a cell. A host whose targets are saved cancels its own temporary
+  gestures on this projection, through apply-command with its hooks, before
+  the snapshot; never on the live model, where every autosave would end the
+  operator's preview. The owner each cancel must carry is in
+  edit-history/open-gestures."
   [model]
-  (reduce-kv (fn [{:keys [model] :as projection} [_ id param :as target] {:keys [actor temporary?] :as gesture}]
-               (if temporary?
-                 (let [cancel (assoc gesture :op :gesture/cancel :instance-id id :param param)
+  (reduce-kv (fn [{:keys [model] :as projection} [kind id param component :as target] {:keys [actor temporary?] :as gesture}]
+               ;; No hooks here: a host settles its own temporary gestures before saving.
+               (if (and temporary? (= :instance-param kind))
+                 (let [cancel (cond-> (assoc gesture :op :gesture/cancel :instance-id id :param param)
+                                (some? component) (assoc :component component))
                        result (apply-history-operation model cancel actor)]
                    (-> projection (assoc :model (:model result)) (assoc-in [:settled target] gesture)))
                  projection))
@@ -608,15 +820,15 @@
              (get-in model [:control :edit-history :open] {})))
 
 (defn- track-external-write [model {:keys [op instance-id param] :as command} result]
-  (if (and (= :param/set op) (get-in model [:control :edit-history :generations]))
-    (let [target (parameter-target command)
-          path [:control :edit-history :generations target]
-          value-path [:instances instance-id :params param]]
-      (if (and (some? (get-in model path))
-               (not= (get-in model value-path) (get-in (:model result) value-path)))
-        (update-in result (into [:model] path) inc)
-        result))
-    result))
+  (let [tracked (get-in model [:control :edit-history :generations])
+        [target path] (when (seq tracked)
+                        (case op
+                          :param/set [[:instance-param instance-id param] [:instances instance-id :params param]]
+                          :master/set [master-edit-target [:master]]
+                          nil))]
+    (if (and target (not= (get-in model path) (get-in (:model result) path)))
+      (update result :model touch-edit-target target)
+      result)))
 
 (defn- receipt [model command status]
   {:command-id (:command-id command) :show-id (:show-id model)
@@ -624,14 +836,12 @@
 
 (defn- remember [model command ack operator-id]
   (let [id (:command-id command)
-        order (conj (get-in model [:control :history-order]) id)
-        limit (get-in model [:control :history-limit])
-        remove-count (max 0 (- (count order) limit))
-        evicted (take remove-count order)
+        [order evicted] (bounded/append (vec (get-in model [:control :history-order])) id
+                                        (get-in model [:control :history-limit]))
         entry (cond-> {:command command :ack ack} operator-id (assoc :operator-id operator-id))]
     (-> model
-        (assoc-in [:control :history-order] (vec (drop remove-count order)))
-        (update-in [:control :history] #(apply dissoc (assoc % id entry) evicted)))))
+        (assoc-in [:control :history-order] order)
+        (update-in [:control :history] #(reduce dissoc (assoc % id entry) evicted)))))
 
 (defn- admit-command [model command authority operation]
   (try
@@ -656,7 +866,7 @@
                       :stale-revision "Show revision changed"))
           (when (contains? command :time-ms) (time! model command))
           (let [{next-model :model events :events result :result}
-                (if operator-id (apply-history-operation model command operator-id)
+                (if operator-id (apply-history-operation model command operator-id (::edit-targets authority))
                     (track-external-write model command (operation model command)))
                 updated (cond-> (update next-model :revision inc)
                           (contains? command :time-ms) (assoc :time-ms (:time-ms command)))
@@ -684,16 +894,26 @@
   rather than replay commands after receipts have been evicted. Restart changes
   epoch and drops active instances and their edit history.
 
+  :instance/set-priority takes a running :instance-id and finite :priority. The
+  instance or its active native layer appends to the requested tier. The
+  receipt includes the selected instance's effective :render-priority.
   :instance/move-after takes :instance-id and :after-instance-id. Standalone
   moves can change effective priority. Compound members move together within
   one tier. :instances/shuffle takes a signed 64-bit :seed and shuffles running
   standalone slots within each effective tier.
-  Both return committed :instance-ids in render input order. Capture
+  All three return committed :instance-ids in render input order. Capture
   :expected-revision when the operation depends on a previously displayed order.
 
   :effect-selection/toggle takes :control (:solo or :mute), a :selector,
-  and optional :additive? for a single action. :effect-selection/configure
-  takes :modes with either control set to :exclusive or :additive.
+  and an optional :mode (:exclusive or :additive) that overrides the
+  configured mode for that action alone. An exclusive toggle replaces the
+  control's whole selection with its targets in one commit, or clears it when
+  exactly those targets are selected. A toggle whose selector matches no
+  instance is an accepted no-op: the selection stays and no event is emitted.
+  :additive? true is the older shorthand for :mode :additive, and
+  :additive? true with :mode :exclusive is rejected; :additive? false means no
+  modifier and agrees with either mode. :effect-selection/configure takes :modes
+  with either control set to :exclusive or :additive.
 
   Gesture and history operations require an :operator-id from a trusted caller
   in the separate authority argument. This is a public actor identifier for
@@ -701,7 +921,31 @@
   History navigation checks both the expected cursor and the edit-tree position
   within the show epoch, including after a retry receipt has been evicted.
   Ordinary :param/set keeps its original validation and numeric representation.
-  Generation tracking compares canonical model values using Clojure equality."
+  Generation tracking compares canonical model values using Clojure equality.
+  Instance gesture commands can carry a zero-based :component for vector and
+  range values or for color hue, saturation and brightness. Their samples
+  carry a scalar. The reducer combines it with the current sibling components.
+
+  A host can register edit target kinds besides :instance-param, such as a
+  staged cue's parameters, under ::edit-targets in the authority:
+  {kind {:cell (fn [model target]) -> {:value :schema} or nil when unavailable,
+         :write (fn [model target value]) -> {:model :events},
+         :display (fn [model target]) -> cue/effect labels}}.
+  A gesture then names its target as :edit-target [kind id param] in place of
+  :instance-id and :param. History travel reads and writes those targets
+  through the same hooks, so their writes emit the host's events, never
+  :param/changed. Hooks are host functions supplied per call; they are not
+  saved. Nothing at save time has the hooks: settle-temporary-gestures-for-save
+  skips host targets and edit-history-snapshot closes an open host gesture
+  without a cell (no node, no rollback write). A host whose targets are saved
+  settles its own gestures through this function with its hooks on the save
+  projection, not the live model: end ordinary gestures and cancel temporary
+  ones (ending a temporary gesture is rejected :temporary-gesture). Write
+  hooks must not change the edit history, which the history operation
+  replaces with its own result. Use touch-edit-target after
+  other host writes, and retarget-edit-history or remove-edit-history-targets
+  when the host hands a cell on or discards it. The namespace docstring
+  records why hooks travel in the authority."
   ([model command] (apply-command model command nil))
   ([model command authority] (admit-command model command authority apply-operation)))
 

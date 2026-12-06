@@ -80,6 +80,24 @@
       (is (empty? (:commands (run-event options (:state press) show "retrigger" 15
                                        (assoc (pad key [0 0] false) :cancelled? true))))))))
 
+(deftest a-required-hold-owns-the-pad-before-the-tap-decision
+  (let [options (gesture/configure {:hold-ms 100 :launch-mode :persistent
+                                    :requires-held-launch? (fn [_ cue] (= :plain (:id cue)))})
+        show (show)
+        key [3 36]
+        press (run-event options (gesture/initial-state) show "momentary" 10 (pad key [0 0] true))
+        [command] (:commands press)
+        {launched :model ack :ack} (model/apply-command show command)
+        state (:state (gesture/acknowledge (:state press) command ack))
+        release (run-event options state launched "release" 11 (pad key [0 0] false))
+        ordinary (run-event options (gesture/initial-state) show "ordinary" 12 (pad key [3 0] true))]
+    (is (= [:cue/launch :held] [(:op command) (get-in command [:launch :mode])]))
+    (is (nil? (gesture/next-deadline-ms (:state press))))
+    (is (= [{:op :instance/end :instance-id (:instance-id ack)}]
+           (mapv #(select-keys % [:op :instance-id]) (:commands release))))
+    (is (empty? (:commands ordinary)))
+    (is (= 112 (gesture/next-deadline-ms (:state ordinary))))))
+
 (deftest active-expression-is-per-note-and-taps-use-the-captured-instance
   (let [options (gesture/configure {:hold-ms 100 :axes #{:strike :pressure :glide :slide}
                                     :param-mappings {:color {:axis :glide :component 0}

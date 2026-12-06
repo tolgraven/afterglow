@@ -27,6 +27,45 @@
                  (long interval-ms) (long interval-ms) TimeUnit/MILLISECONDS)]
       (fn [] (.cancel task false) (.shutdown executor)))))
 
+(defn next-deadline-ns
+  "The first deadline after now-ns on the grid deadline-ns + k × period-ns.
+  A late run skips the deadlines it missed instead of running back to back."
+  [deadline-ns period-ns now-ns]
+  (let [next (+ deadline-ns period-ns)]
+    (if (> next now-ns)
+      next
+      (+ deadline-ns (* period-ns (inc (quot (- now-ns deadline-ns) period-ns)))))))
+
+(defn deadline-scheduler
+  "Like scheduler, but each run starts on a fixed grid of rate-hz deadlines, so
+  the time a run takes does not lower the rate. A run that overruns its period
+  skips the missed deadlines. Each acquisition owns one daemon worker."
+  [rate-hz]
+  (when-not (and (number? rate-hz) (<= 1 rate-hz 240))
+    (throw (ex-info "Deadline refresh rate must be between 1 and 240 Hz" {:rate-hz rate-hz})))
+  (fn [refresh!]
+    (let [period (long (Math/round (/ 1e9 (double rate-hz))))
+          executor (Executors/newSingleThreadScheduledExecutor
+                    (reify ThreadFactory
+                      (newThread [_ task] (doto (Thread. task "afterglow-device-deadline") (.setDaemon true)))))
+          running (atom true) pending (atom nil)
+          arm! (fn arm! [deadline]
+                 (when @running
+                   (reset! pending
+                           (.schedule executor
+                                      ;; Cancel can land between schedule and reset!, missing
+                                      ;; this run in pending, so each run checks again.
+                                      ^Runnable (fn []
+                                                  (when @running
+                                                    (try (refresh!) (catch Exception _))
+                                                    (arm! (next-deadline-ns deadline period (System/nanoTime)))))
+                                      (max 0 (- deadline (System/nanoTime))) TimeUnit/NANOSECONDS))))]
+      (arm! (+ (System/nanoTime) period))
+      ;; A run already in progress finishes; it cannot re-arm after this.
+      (fn [] (reset! running false)
+        (some-> ^java.util.concurrent.Future @pending (.cancel false))
+        (.shutdown executor)))))
+
 (defn- enumerate-midi-ports
   []
   (mapv (fn [index info]
@@ -272,6 +311,24 @@
           (.setColor graphics (Color. 105 192 236))
           (.draw graphics trace))))))
 
+(defn draw-effect-selection!
+  "Draw the committed selection status on a Push 2 display header."
+  [^BufferedImage image {:keys [effect-selection cue effect]}]
+  (let [{:keys [soloed? muted? suppressed-by]} effect-selection]
+    (when (or soloed? muted? (= :solo suppressed-by))
+      (let [graphics (.createGraphics image)
+            title (str (or (:name cue) (:name effect) "Effect"))
+            status (str (subs title 0 (min 28 (count title)))
+                        (when soloed? " · Solo") (when muted? " · Mute")
+                        (when (= :solo suppressed-by) " · Excluded by Solo"))]
+        (try
+          (.setRenderingHint graphics RenderingHints/KEY_TEXT_ANTIALIASING RenderingHints/VALUE_TEXT_ANTIALIAS_ON)
+          (.setFont graphics (Font. "SansSerif" Font/BOLD 15))
+          (.setColor graphics (if muted? (Color. 255 195 178) (Color. 232 213 148)))
+          (.drawString graphics status (- (.getWidth image) 16 (.stringWidth (.getFontMetrics graphics) status)) 52)
+          (finally (.dispose graphics))))))
+  image)
+
 (defn render-view!
   "Render a shared Push display view into an owned BufferedImage. This AWT
   boundary is independently testable headlessly; it does not send a frame."
@@ -306,7 +363,7 @@
       (doseq [[index label] (map-indexed vector (take 8 (:labels view)))]
         (.setColor graphics (Color. 160 170 184))
         (.drawString graphics (subs (str label) 0 (min 12 (count (str label)))) (+ 8 (* cell index)) (- height 15)))
-      image
+      (draw-effect-selection! image view)
       (finally (.dispose graphics)))))
 
 (defonce ^:private wayang-owner (atom nil))

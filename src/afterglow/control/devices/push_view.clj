@@ -3,6 +3,7 @@
   (:require [afterglow.control.bindings :as bindings]
             [afterglow.control.devices.target-picker :as targets]
             [afterglow.control.display :as display]
+            [afterglow.control.effect-selection :as selection]
             [afterglow.control.pages :as pages]
             [afterglow.control.parameter-edit :as parameter-edit]
             [afterglow.control.views :as views]))
@@ -19,24 +20,50 @@
   (let [active (views/active-instances model)]
     {:active active :by-cue (group-by :cue-id active)}))
 
+(defn effect-selection-command
+  "Toggle the current edit target through the shared selection owner."
+  [state model control shift?]
+  (when-let [id (or (:selected-instance state)
+                    (when-not (get-in state [:cue-gesture :selection])
+                      (:id (peek (views/active-instances model)))))]
+    (when (contains? (:instances model) id)
+      (cond-> (assoc (select-keys model [:show-id :epoch])
+                     :op :effect-selection/toggle :control control :selector {:instance-ids [id]})
+        shift? (assoc :additive? true)))))
+
 (defn- cue-at-x [state model x]
   (let [[left bottom] (:origin state)
         cue (pages/cue-id-at model (:page-id state) [(+ left x) bottom])]
     (get-in model [:registry :cues cue])))
 
-(defn- parameter-row [state instance effect k]
-  (let [schema (get-in effect [:params k])
-        component (get-in state [:components [(:id instance) k]] 0)]
-    {:id k :param k :name (or (:name schema) (name k))
-      :value (get-in instance [:params k]) :schema schema :component component
+(defn- parameter-row [instance effect param component]
+  (let [schema (get-in effect [:params param])]
+    {:id param :param param :name (or (:name schema) (name param))
+      :value (get-in instance [:params param]) :schema schema :component component
       :component-label (nth (parameter-edit/components schema) component)
       :preview-samples (:preview-samples schema)}))
 
+(def touched-parameter-limit
+  "Most simultaneous encoder touches a Push view reports."
+  8)
+
+(defn touched-parameters
+  "Cap simultaneously touched parameter entries in the caller's stable order.
+  Each entry keeps `:instance-id`, `:param`, `:component` and, where the profile
+  maps the touch to a bank slot, `:encoder`. Repeated entries are reported once."
+  [entries]
+  (into [] (comp (remove nil?) (distinct) (take touched-parameter-limit)) entries))
+
 (defn view
-  "Build the common Push screen from selected control state and the shared cue index."
-  [state model {:keys [active by-cue]} {:keys [status touched-parameter touched-control]}]
+  "Build the common Push screen from selected control state and the shared cue index.
+  `:touched-parameter` keeps the single legacy touch; `:touched-parameters` reports
+  every simultaneous parameter touch, capped and in the profile's stable order.
+  `:parameter-slots` optionally supplies the actual encoder order with nil gaps."
+  [state model {:keys [active by-cue]} {:keys [status touched-parameter touched-control parameter-slots] :as options}]
   (let [instance (get-in model [:instances (:selected-instance state)])
-        bank (parameter-bank state instance)
+        bank (if parameter-slots
+               {:index 0 :count 1 :offset 0 :total (count (keep identity parameter-slots))}
+               (parameter-bank state instance))
         active-index (or (first (keep-indexed #(when (= (:id instance) (:id %2)) %1) active)) 0)
         active-offset (* 8 (quot active-index 8))
         cue (get-in model [:registry :cues (:selected-cue state)])
@@ -55,8 +82,12 @@
       :target-picker (targets/view state)
       :epoch (:epoch model) :frame-number (:frame-number model)
       :instance-id (:id instance) :definition-version (:effect-version instance)
+      :effect-selection (selection/status-for-instance model (:id instance))
       :parameter-bank (dissoc bank :ids)
       :touched-parameter touched-parameter
+      :touched-parameters (touched-parameters (if (contains? options :touched-parameters)
+                                                (:touched-parameters options)
+                                                [touched-parameter]))
       :touched-control touched-control
       :fine? (boolean (:shift? state))
       :preset {:saved? (contains? cue :saved-params)
@@ -69,6 +100,13 @@
       :cue (when cue (select-keys cue-view [:id :name :color :active? :releasing?]))
       :effect (when effect (select-keys effect [:id :name :categories :modifiers :envelope]))
       :swatch (:color cue-view)
-      :parameters (mapv #(parameter-row state instance effect %) (:ids bank))
+      :parameters (if parameter-slots
+                    (mapv (fn [slot]
+                            (when-let [{:keys [param component]} slot]
+                              (parameter-row instance effect param component)))
+                          parameter-slots)
+                    (mapv (fn [param]
+                            (parameter-row instance effect param (get-in state [:components [(:id instance) param]] 0)))
+                          (:ids bank)))
       :cells (mapv #(when % (views/cue-view model (:id %) by-cue)) visible)
       :labels (mapv #(some-> % :id str) visible)})))

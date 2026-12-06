@@ -1,7 +1,9 @@
 (ns afterglow.control.devices.push-3-test
   (:require [clojure.test :refer [deftest is testing]]
             [afterglow.control.model :as model]
+            [afterglow.control.params :as params]
             [afterglow.control.pages :as pages]
+            [afterglow.control.display :as presentation]
             [afterglow.control.devices.push-3 :as push]
             [afterglow.control.devices.repl :as devices]
             [afterglow.control.devices.transports :as transports]
@@ -141,6 +143,216 @@
     (is (thrown? clojure.lang.ExceptionInfo (push/profile (merge options override)))))
   (is (thrown? clojure.lang.ExceptionInfo (push/connect! (assoc options :display {})))))
 
+(defn- overlay-options [display]
+  {:layout (-> layout
+               (assoc-in [:pads [0 1]] {:channel 3 :note 14})
+               (assoc-in [:buttons :variation] {:channel 4 :controller 28}))
+   :button-bindings {:variation :variation/cycle :right :page-right}
+   :display display
+   :pad-overlay {:project (fn [selection _ _]
+                            {:view selection
+                             :display {:layout (:layout selection)
+                                       :cells [{:position [1 0]} {:position [7 7]}]}})
+                 :input (fn [selection {:keys [action position]} _ {:keys [presented selected-instance]}]
+                          (cond
+                            (= :variation/cycle action)
+                            {:state (case (:layout selection)
+                                      :full (assoc selection :layout :rows)
+                                      :rows nil
+                                      (when selected-instance {:layout :full :instance-id selected-instance}))}
+                            (and presented (= [1 0] position))
+                            {:state selection
+                             :commands [{:op :param/set :instance-id (:instance-id presented)
+                                         :param :count :value 8}]}))}})
+
+(deftest variation-overlay-honors-pad-ownership-and-display-receipts
+  (doseq [[mode gesture?] [[:poly-aftertouch false] [:mono-aftertouch true]]]
+    (let [frames (atom []) clock (atom 0)
+          display {:presentation-receipts? true :open! (constantly :capture) :close! (fn [_])
+                   :render! (fn [_ view] (swap! frames conj view))}
+          {:keys [show log receive device]}
+          (harness (merge (overlay-options display)
+                          {:expression-mode mode :cue-gestures? gesture? :hold-ms 100
+                           :now-ms! #(deref clock)}))
+          cycle! (fn [] (@receive [0xb4 28 127]) (@receive [0xb4 28 0]))
+          press! #(@receive [0x93 % 100])
+          lift! #(@receive [0x93 % 0])
+          pressure! #(if gesture? (@receive [0xd3 %]) (@receive [0xa3 12 %]))
+          value #(get-in @show [:instances "0:1" :params %])]
+      (testing (name mode)
+        (try
+          (session/open! device)
+          (press! 12)
+          (reset! clock 100)
+          (session/refresh! device)
+          (is (= :running (get-in @show [:instances "0:1" :phase])))
+          (cycle!)
+          (let [full (peek @frames)]
+            (is (= {:layout :full :cells [{:position [1 0]}]} (:pad-overlay full)))
+            (press! 13)
+            (pressure! 127)
+            (is (= 5 (value :count)))
+            (is (= (if gesture? 0.5 1.0) (value :level)))
+            (lift! 13)
+            (pressure! 0)
+            (is (zero? (value :level)))
+            (cycle!)
+            (presentation/presented! full)
+            (press! 13)
+            (lift! 13)
+            (is (= 5 (value :count)))
+            (let [rows (peek @frames)]
+              (is (= :rows (get-in rows [:pad-overlay :layout])))
+              (presentation/presented! (assoc rows :display-mode :pages))
+              (press! 13)
+              (lift! 13)
+              (is (= 5 (value :count)))
+              (presentation/presented! rows)
+              (press! 13)
+              (is (= 8 (value :count)))
+              (cycle!)
+              (let [live-view (peek @frames)
+                    commands (count @log)]
+                (is (nil? (:pad-overlay live-view)))
+                (press! 13)
+                (press! 14)
+                (lift! 12)
+                (is (= :instance/end (:op (last @log))))
+                (is (= (inc commands) (count @log)))
+                (is (= :releasing (get-in @show [:instances "0:1" :phase])))
+                (presentation/presented! live-view)
+                (press! 14)
+                (lift! 14)
+                (lift! 13)
+                (is (= (inc commands) (count @log)))
+                (press! 13)
+                (lift! 13)
+                (is (= [:held :latched] (mapv :cue-id (filter #(= :cue/launch (:op %)) @log)))))))
+          (is (empty? (:errors (session/snapshot device))))
+          (finally (session/close! device)))))))
+
+(deftest variation-overlay-requires-receipts-and-dedicated-captures
+  (let [config (merge options (overlay-options {:presentation-receipts? true}))]
+    (doseq [invalid [(dissoc config :display)
+                     (assoc config :expression-mode :mpe)
+                     (assoc config :button-bindings {})
+                     (assoc-in config [:layout :buttons :variation] {:channel 0 :controller 57})
+                     (assoc-in config [:layout :buttons :variation] {:channel 0 :controller 49})]]
+      (is (thrown? clojure.lang.ExceptionInfo (push/profile invalid))))))
+
+(deftest encoder-overlay-keeps-the-opening-touch-and-captured-pad-owners
+  (let [surface (atom nil)
+        display {:presentation-receipts? true :open! (constantly :capture) :close! (fn [_])
+                 :render! (fn [_ view] (reset! surface view))}
+        config (-> (overlay-options display)
+                   (assoc-in [:layout :encoder-touches :master] {:channel 2 :note 10})
+                   (assoc-in [:pad-overlay :open-encoder]
+                             (fn [_ id param positions]
+                               (when (and (= :level param) (some #{[1 0]} positions))
+                                 {:layout :from-touch :instance-id id}))))
+        {:keys [show log receive device]} (harness config)
+        press! #(@receive [0x93 % 100])
+        lift! #(@receive [0x83 % 0])
+        frame! #(presentation/presented! @surface)
+        overlay #(get-in @surface [:pad-overlay :layout])]
+    (try
+      (session/open! device)
+      (press! 12)
+      (@receive [0x92 9 127])
+      (is (= :from-touch (overlay)))
+      (let [chooser @surface]
+        (press! 13)
+        (frame!)
+        (press! 13)
+        (is (= 5 (get-in @show [:instances "0:1" :params :count])))
+        (lift! 13)
+        (@receive [0x92 10 127])
+        (@receive [0xb2 20 127])
+        (@receive [0x82 10 0])
+        (is (< (:master @show) 1))
+        (@receive [0xb4 28 127])
+        (@receive [0xb4 28 0])
+        (is (= :from-touch (overlay)))
+        (frame!)
+        (press! 13)
+        (is (= 8 (get-in @show [:instances "0:1" :params :count])))
+        (@receive [0x82 9 0])
+        (is (nil? (overlay)))
+        (presentation/presented! chooser)
+        (press! 14)
+        (lift! 12)
+        (is (= :instance/end (:op (last @log))))
+        (frame!)
+        (lift! 13)
+        (lift! 14)
+        (press! 13)
+        (is (= [:held :latched] (mapv :cue-id (filter #(= :cue/launch (:op %)) @log)))))
+      (is (empty? (:errors (session/snapshot device))))
+      (finally (session/close! device)))))
+
+(deftest old-display-receipts-cannot-arm-choices-after-epoch-reset
+  (let [surface (atom nil)
+        display {:presentation-receipts? true :open! (constantly :capture) :close! (fn [_])
+                 :render! (fn [_ view] (reset! surface view))}
+        {:keys [show log receive device]} (harness (overlay-options display))]
+    (try
+      (session/open! device)
+      (@receive [0x93 12 100])
+      (@receive [0xb4 28 127])
+      (@receive [0xb4 28 0])
+      (@receive [0x93 13 100])
+      (let [old @surface]
+        (reset! show (model/new-show (assoc (initial-model) :epoch 1)))
+        (session/refresh! device)
+        (is (nil? (:pad-overlay @surface)))
+        (presentation/presented! old)
+        (@receive [0x93 13 100])
+        (is (empty? (:instances @show)))
+        (presentation/presented! @surface)
+        (@receive [0x93 13 100])
+        (is (empty? (:instances @show)))
+        (@receive [0x93 13 0])
+        (@receive [0x93 13 100])
+        (is (= [[:held 0] [:latched 1]]
+               (mapv (juxt :cue-id :epoch) (filter #(= :cue/launch (:op %)) @log)))))
+      (finally (session/close! device)))))
+
+(deftest unchanged-choices-keep-their-receipt-until-the-pad-meaning-changes
+  (let [surface (atom nil)
+        display {:presentation-receipts? true :open! (constantly :capture) :close! (fn [_])
+                 :render! (fn [_ view] (reset! surface view))}
+        overlay {:open-encoder (fn [_ _ _ _] {:count 0})
+                 :project (fn [{:keys [count]} _ _]
+                            {:stable-pad-choices? true
+                             :view {:palette (if (< count 2) :first :second)}
+                             :display {:layout :palette :count count :cells [{:position [1 0]}]}})
+                 :input (fn [selection _ _ {:keys [presented]}]
+                          (when presented {:state (update selection :count inc)}))}
+        {:keys [receive device]} (harness (assoc (overlay-options display) :pad-overlay overlay))
+        press! #(@receive [0x93 13 100])
+        lift! #(@receive [0x83 13 0])
+        count-shown #(get-in @surface [:pad-overlay :count])]
+    (try
+      (session/open! device)
+      (@receive [0x93 12 100])
+      (@receive [0x92 9 127])
+      (let [first-palette @surface]
+        (presentation/presented! first-palette)
+        (press!)
+        (is (= 1 (count-shown)))
+        (lift!)
+        (press!)
+        (is (= 2 (count-shown)))
+        (lift!)
+        (presentation/presented! first-palette)
+        (press!)
+        (is (= 2 (count-shown)))
+        (lift!)
+        (presentation/presented! @surface)
+        (press!)
+        (is (= 3 (count-shown))))
+      (finally (session/close! device)))))
+
 (deftest captured-browse-button-routes-a-single-user-or-mpe-pad-launch
   (doseq [[mode note-a note-b] [[:poly-aftertouch [0x93 12] [0x93 13]] [:mpe [0x91 40] [0x92 41]]]]
     (let [selector {:group-id :wash}
@@ -252,7 +464,8 @@
   (let [now (atom 0)
         settings {:layout (-> layout
                              (assoc-in [:encoders :count] {:channel 2 :controller 21})
-                             (assoc-in [:encoder-touches :count] {:channel 2 :note 10}))
+                             (assoc-in [:encoder-touches :count] {:channel 2 :note 10})
+                             (assoc :encoder-slots {:count 2 :level 7}))
                   :encoder-bindings (assoc (:encoder-bindings options) :count {:param :count})
                   :operator-gestures? true
                   :authority {:operator-id :push-3-test} :now-ms! #(deref now)}
@@ -654,3 +867,384 @@
       (with-redefs [transports/midi-transport (fn [_] (throw (ex-info "Unexpected port enumeration" {})))]
         (devices/close! (devices/open-push-3! config)))
       (is (= [:open :close] @opened)))))
+
+(defn- touch-display-harness [config model]
+  (let [show (atom model) receive (atom nil) views (atom [])
+        surface {:device :push-3 :input :view :open! (constantly :usb)
+                 :render! (fn [_ view] (swap! views conj view)) :close! (fn [_])}
+        device (push/connect!
+                 (merge options config
+                        {:display surface :session-id "push3-touches" :now-ms! (constantly 0)
+                         :model! #(deref show)
+                         :dispatch! (fn [command]
+                                      (let [ack (model/apply-command @show command)]
+                                        (reset! show (:model ack)) ack))
+                         :transport {:open! #(do (reset! receive %) :midi)
+                                     :send! (fn [_ _] (throw (ex-info "Unexpected MIDI output" {})))
+                                     :close! (fn [_])}}))]
+    {:show show :receive receive :views views :device device}))
+
+(deftest simultaneous-touches-project-every-bound-parameter-in-stable-order
+  (let [config {:layout (-> layout
+                            (assoc-in [:encoders :count] {:channel 2 :controller 21})
+                            (assoc-in [:encoder-touches :count] {:channel 2 :note 10}))
+                :encoder-bindings (assoc (:encoder-bindings options) :count {:param :count})}
+        {:keys [show receive views device]} (touch-display-harness config (initial-model))
+        view #(last @views)]
+    (try
+      (@receive [0x93 12 100])
+      (let [id (:instance-id (view))
+            entry (fn [param] {:instance-id id :param param :component 0})]
+        (is (= [:count :level] (mapv :param (:parameters (view)))))
+        (is (= [] (:touched-parameters (view))))
+        (@receive [0x92 9 127])
+        (@receive [0x92 10 127])
+        (testing "both touches are reported and the legacy key keeps the first in sorted order"
+          (is (= [(entry :count) (entry :level)] (:touched-parameters (view))))
+          (is (= (entry :count) (:touched-parameter (view))))
+          (is (not-any? :encoder (:touched-parameters (view))) "Push 3 bindings name parameters, not bank slots"))
+        (testing "touch order does not change the projected order"
+          (@receive [0x82 9 0])
+          (@receive [0x82 10 0])
+          (@receive [0x92 10 127])
+          (@receive [0x92 9 127])
+          (is (= [(entry :count) (entry :level)] (:touched-parameters (view)))))
+        (testing "releases remove their own entries"
+          (@receive [0x82 10 0])
+          (is (= [(entry :level)] (:touched-parameters (view))))
+          (is (= (entry :level) (:touched-parameter (view)))))
+        (testing "an instance going away clears its entries"
+          (@receive [0x92 10 127])
+          (@receive [0x83 12 0])
+          (swap! show #(:model (model/apply-command % {:command-id "remove-touched" :show-id (:show-id %)
+                                                       :epoch (:epoch %) :time-ms 0 :source {:adapter :web}
+                                                       :op :instance/remove :instance-id id})))
+          (session/refresh! device)
+          (is (empty? (:instances @show)))
+          (is (nil? (:touched-parameter (view))))
+          (is (= [] (:touched-parameters (view))))))
+      (finally (session/close! device)))))
+
+(deftest encoder-touch-display-keeps-the-gesture-owner-when-selection-changes
+  (doseq [gestures? [true false]]
+    (let [views (atom [])
+          display {:device :push-3 :input :view :open! (constantly :capture-display)
+                   :render! (fn [_ view] (swap! views conj view)) :close! (fn [_])}
+          {:keys [show log receive device]} (harness {:operator-gestures? gestures?
+                                                     :authority {:operator-id :push-3-test}
+                                                     :display display})
+          view #(peek @views)
+          level #(get-in @show [:instances % :params :level])
+          touch (fn [id] {:instance-id id :param :level :component 0})]
+      (try
+        (session/open! device)
+        (@receive [0x93 12 100])
+        (let [a (:instance-id (view))]
+          (@receive [0x92 9 127])
+          (is (= [(touch a)] (:touched-parameters (view))))
+          (@receive [0x93 13 100])
+          (let [b (:instance-id (view))
+                owner (if gestures? a b)]
+            (is (not= a b))
+            (is (= [:running :running] (mapv #(get-in @show [:instances % :phase]) [a b])))
+            (is (= [(touch owner)] (:touched-parameters (view))))
+            (is (= (touch owner) (:touched-parameter (view))))
+            (@receive [0xb2 19 1])
+            (is (= 0.51 (level owner)))
+            (is (= 0.5 (level (if gestures? b a))))
+            (is (= owner (:instance-id (peek @log))))
+            (@receive [0x82 9 0])
+            (is (= [] (:touched-parameters (view))))
+            (is (nil? (:touched-parameter (view))))
+            (when gestures?
+              (is (= {:op :gesture/end :instance-id a} (select-keys (peek @log) [:op :instance-id]))))
+            (@receive [0x92 9 127])
+            (is (= [(touch b)] (:touched-parameters (view))))
+            (@receive [0x82 9 0])))
+        (is (empty? (:errors (session/snapshot device))))
+        (finally (session/close! device))))))
+
+(deftest simultaneous-touches-are-capped-at-eight
+  (let [params (mapv #(keyword (str "p" %)) (range 10))
+        model (-> (initial-model)
+                  (assoc-in [:registry :effects :wash :params]
+                            (into {} (map (fn [k] [k {:type :number :default 0.5 :bounds [0 1]}])) params)))
+        config {:layout (reduce (fn [l [i k]]
+                                  (-> l (assoc-in [:encoders k] {:channel 2 :controller (+ 30 i)})
+                                      (assoc-in [:encoder-touches k] {:channel 2 :note (+ 30 i)})))
+                                (assoc layout :encoders {} :encoder-touches {})
+                                (map-indexed vector params))
+                :encoder-bindings (into {} (map (fn [k] [k {:param k}])) params)
+                :pressure-param :p0 :touch-strip-param :p1}
+        {:keys [receive views device]} (touch-display-harness config model)]
+    (try
+      (@receive [0x93 12 100])
+      (doseq [i (reverse (range 10))] (@receive [0x92 (+ 30 i) 127]))
+      (is (= (subvec params 0 8) (mapv :param (:touched-parameters (last @views)))))
+      (is (= :p0 (get-in (last @views) [:touched-parameter :param])))
+      (@receive [0x82 30 0])
+      (is (= (subvec params 1 9) (mapv :param (:touched-parameters (last @views)))))
+      (finally (session/close! device)))))
+
+(deftest fixed-slots-project-the-bound-bank-and-edit-independent-compound-components
+  (let [extras (mapv #(keyword (str "extra-" %)) (range 7))
+        scalar {:type :number :default 0.5 :bounds [0 1]}
+        show (-> (initial-model)
+                 (update-in [:registry :effects :wash :params] into (zipmap extras (repeat scalar)))
+                 (assoc-in [:registry :effects :wash :params :position] {:type :vector :size 3 :default [0.25 0.5 0.75] :bounds [0 1]})
+                 (assoc-in [:registry :effects :wash :param-order] (into [:count] (concat extras [:level :position]))))
+        controls [[:axis-left 1 {:param :position :component 2 :step 0.125}]
+                  [:axis-mid 4 {:param :position :component 1 :step 0.125}]
+                  [:axis-right 7 {:param :position :component 2 :step 0.125}]
+                  [:level 6 {:param :level :step 0.125}]
+                  [:count nil {:param :count}]
+                  [:invalid-axis 0 {:param :position :component 9}]]
+        config {:layout (reduce (fn [layout [i [id slot]]]
+                                  (cond-> (-> layout
+                                              (assoc-in [:encoders id] {:channel 2 :controller (+ 30 i)})
+                                              (assoc-in [:encoder-touches id] {:channel 2 :note (+ 30 i)}))
+                                    (some? slot) (assoc-in [:encoder-slots id] slot)))
+                                (assoc layout :encoders {} :encoder-touches {})
+                                (map-indexed vector controls))
+                :encoder-bindings (into {} (map (fn [[id _ binding]] [id binding])) controls)}
+        {:keys [receive views device] model :show} (touch-display-harness config show)
+        view #(peek @views)
+        midi! (fn [status i value] (@receive [status (+ 30 i) value]))
+        values #(mapv (comp :value (partial get (:parameters (view)))) [1 4 6 7])]
+    (try
+      (@receive [0x93 12 100])
+      (let [id (:instance-id (view))
+            touch (fn [slot param component] {:instance-id id :param param :component component :encoder slot})]
+        (is (= [nil :position nil nil :position nil :level :position] (mapv :param (:parameters (view)))))
+        (is (= [nil 2 nil nil 1 nil 0 2] (mapv :component (:parameters (view)))))
+        (is (= {:index 0 :count 1 :offset 0 :total 4} (:parameter-bank (view))))
+        (doseq [i [3 2 1 0]] (midi! 0x92 i 127))
+        (is (= [(touch 1 :position 2) (touch 4 :position 1) (touch 7 :position 2) (touch 6 :level 0)]
+               (:touched-parameters (view))))
+        (doseq [[i delta] [[0 1] [1 1] [2 127] [3 1]]] (midi! 0xb2 i delta))
+        (is (= [[0.25 0.625 0.75] [0.25 0.625 0.75] 0.625 [0.25 0.625 0.75]] (values)))
+        (midi! 0x82 0 0)
+        (is (= [(touch 4 :position 1) (touch 7 :position 2) (touch 6 :level 0)] (:touched-parameters (view))))
+        (is (= (touch 4 :position 1) (:touched-parameter (view))))
+        (doseq [i [4 5]] (midi! 0x92 i 127) (midi! 0xb2 i 1))
+        (is (= 6 (get-in @model [:instances id :params :count])))
+        (is (= [0.25 0.625 0.75] (get-in @model [:instances id :params :position])))
+        (is (= [(touch 4 :position 1) (touch 7 :position 2) (touch 6 :level 0)] (:touched-parameters (view))))
+        (@receive [0x93 13 100])
+        (let [other (:instance-id (view))]
+          (is (not= id other))
+          (is (= [(touch 4 :position 1) (touch 7 :position 2) (assoc (touch 6 :level 0) :instance-id other)]
+                 (:touched-parameters (view))))
+          (midi! 0xb2 1 1)
+          (is (= [0.25 0.75 0.75] (get-in @model [:instances id :params :position])))
+          (is (= [0.25 0.5 0.75] (get-in @model [:instances other :params :position]))))
+        (doseq [i [1 2 3 4 5]] (midi! 0x82 i 0))
+        (is (= [] (:touched-parameters (view))))
+        (is (nil? (:touched-parameter (view)))))
+      (is (empty? (:errors (session/snapshot device))))
+      (finally (session/close! device)))))
+
+(defn- compound-gesture-harness [param schema]
+  (let [controls [[:first 0] [:second 1] [:duplicate 0]]
+        settings {:layout (assoc layout
+                                 :encoder-slots {:first 0 :second 1 :duplicate 2}
+                                 :encoder-touches {:first {:channel 2 :note 9} :second {:channel 2 :note 10}
+                                                   :duplicate {:channel 2 :note 11}}
+                                 :encoders {:first {:channel 2 :controller 19} :second {:channel 2 :controller 20}
+                                            :duplicate {:channel 2 :controller 21}})
+                  :encoder-bindings (into {} (map (fn [[id axis]] [id {:param param :component axis :step 0.125}]))
+                                          controls)
+                  :operator-gestures? true :authority {:operator-id :push-3-test}}
+        {:keys [show] :as result} (harness settings)]
+    (swap! show assoc-in [:registry :effects :wash :params param] schema)
+    result))
+
+(deftest touched-compound-axes-undo-independently-and-external-writes-invalidate-previews
+  (let [{:keys [show receive device]} (compound-gesture-harness
+                                      :position {:type :vector :size 3 :default [0.25 0.5 0.75] :bounds [0 1]})
+        path [:instances "0:1" :params :position]
+        value #(get-in @show path)
+        history #(get-in @show [:control :edit-history])
+        midi! (fn [bytes] (@receive bytes))
+        command! (fn [id payload]
+                   (let [result (model/apply-command @show
+                                                    (merge {:command-id id :show-id (:show-id @show)
+                                                            :epoch (:epoch @show) :source :test} payload)
+                                                    {:operator-id :console})]
+                     (reset! show (:model result))
+                     (:ack result)))
+        travel! (fn [id op & [node]]
+                  (command! id (cond-> {:op op :expected-cursor (:cursor (history))
+                                        :expected-history-position (:position (history))}
+                                 node (assoc :node-id node))))]
+    (try
+      (session/open! device)
+      (midi! [0x93 12 100])
+      (midi! [0x92 10 127])
+      (midi! [0xb0 57 127])
+      (midi! [0x92 9 127])
+      (midi! [0xb0 57 0])
+      (midi! [0x92 11 127])
+      (is (= :gesture-active (get-in (session/snapshot device) [:last-ack :code])))
+      (midi! [0xb2 21 1])
+      (midi! [0xb2 19 1])
+      (midi! [0xb2 20 1])
+      (midi! [0xb2 20 1])
+      (is (= [0.375 0.75 0.75] (value)))
+      (is (= :gesture-active (:code (command! "blocked-whole-edit" {:op :history/set-vector
+                                                                      :instance-id "0:1" :param :position
+                                                                      :control-id :studio
+                                                                      :expected-value (value)
+                                                                      :value [0 0 0]}))))
+      (midi! [0x82 9 0])
+      (midi! [0x82 11 0])
+      (is (= [0.25 0.75 0.75] (value)))
+      (midi! [0x82 10 0])
+      (is (= [:instance-param "0:1" :position 1] (get-in (history) [:nodes 1 :target])))
+      (is (= [0.5 0.75] ((juxt :before :after) (get-in (history) [:nodes 1]))))
+      (is (= 0 (:history-cursor (travel! "undo-y" :history/undo))))
+      (is (= [0.25 0.5 0.75] (value)))
+      (is (= 1 (:history-cursor (travel! "redo-y" :history/redo 1))))
+      (is (= [0.25 0.75 0.75] (value)))
+      (midi! [0x92 11 127])
+      (midi! [0xb2 21 1])
+      (midi! [0x82 11 0])
+      (is (= [0.375 0.75 0.75] (value)))
+      (is (= 3 (:history-cursor (command! "whole-edit" {:op :history/set-vector :instance-id "0:1"
+                                                       :param :position :control-id :studio
+                                                       :expected-value [0.375 0.75 0.75] :value [0 0 0]}))))
+      (is (= 0 (:history-cursor (travel! "select-root" :history/select 0))))
+      (is (= [0.25 0.5 0.75] (value)))
+      (is (= 1 (:history-cursor (travel! "select-y" :history/select 1))))
+      (midi! [0xb0 57 127])
+      (midi! [0x92 9 127])
+      (midi! [0xb2 19 1])
+      (midi! [0x93 13 100])
+      (midi! [0x82 9 0])
+      (is (= [0.25 0.75 0.75] (value)))
+      (is (= [0.25 0.5 0.75] (get-in @show [:instances "0:2" :params :position])))
+      (midi! [0x92 9 127])
+      (midi! [0xb2 19 1])
+      (is (= :accepted (:status (command! "automation" {:op :param/set :instance-id "0:2"
+                                                        :param :position :value [0.4 0.7 0.2]}))))
+      (midi! [0xb2 19 1])
+      (is (= :history-conflict (get-in (session/snapshot device) [:last-ack :code])))
+      (midi! [0x82 9 0])
+      (is (= :history-conflict (get-in (session/snapshot device) [:last-ack :discarded])))
+      (is (= [0.4 0.7 0.2] (get-in @show [:instances "0:2" :params :position])))
+      (is (empty? (:open (history))))
+      (finally (session/close! device)))))
+
+(deftest component-at-an-integer-bound-keeps-its-original-numeric-representation
+  (let [{:keys [show receive device]} (compound-gesture-harness
+                                      :position {:type :vector :size 2 :default [0.0 0.5] :bounds [0 1]})
+        midi! (fn [bytes] (@receive bytes))
+        value #(get-in @show [:instances "0:1" :params :position])
+        history #(get-in @show [:control :edit-history])]
+    (try
+      (session/open! device)
+      (midi! [0x93 12 100])
+      (midi! [0x92 9 127])
+      (midi! [0xb2 19 127])
+      (is (= [0.0 0.5] (value)))
+      (midi! [0xb2 19 1])
+      (is (= [0.125 0.5] (value)))
+      (midi! [0xb2 19 127])
+      (midi! [0x82 9 0])
+      (is (= [0.0 0.5] (value)))
+      (is (= [0 0] ((juxt :cursor :position) (history))))
+      (finally (session/close! device)))))
+
+(deftest compound-accent-restores-valid-range-and-exact-color-coordinates
+  (doseq [[param schema initial temporary ordinary stale restored]
+          [[:window {:type :range :bounds [0 1] :default [0.5 0.75]}
+            [0.5 0.75] 126 124 [0.25 0.5] [0.5 0.5]]
+           [:tint {:type :color :bounds [0 1] :default [0.75 0.75 0.75]}
+            [0.75 0.75 0.75] 25 50 [0.5625 0.75 0.375] [0.75 0.375 0.375]]]]
+    (testing (name param)
+      (let [{:keys [show receive device]} (compound-gesture-harness param schema)
+            value #(get-in @show [:instances "0:1" :params param])
+            midi! (fn [bytes] (@receive bytes))]
+        (try
+          (session/open! device)
+          (midi! [0x93 12 100])
+          (is (= initial (value)))
+          (midi! [0x92 10 127])
+          (midi! [0xb0 57 127])
+          (midi! [0x92 9 127])
+          (midi! [0xb0 57 0])
+          (midi! [0xb2 19 temporary])
+          (midi! [0xb2 20 ordinary])
+          (is (= stale (value)))
+          (is (params/valid-value? schema (value)))
+          (midi! [0x82 9 0])
+          (is (= restored (value)))
+          (is (params/valid-value? schema (value)))
+          (session/close! device)
+          (let [history (get-in @show [:control :edit-history])]
+            (is (= 1 (:cursor history)))
+            (is (= 1 (get-in history [:nodes 1 :target 3])))
+            (is (empty? (:open history))))
+          (finally (session/close! device)))))))
+
+(deftest host-encoder-bindings-route-turns-to-the-host-and-report-the-touch
+  (let [config {:layout (-> layout
+                            (assoc-in [:encoders :look] {:channel 2 :controller 21})
+                            (assoc-in [:encoder-touches :look] {:channel 2 :note 10})
+                            (assoc-in [:buttons :shift] {:channel 4 :controller 24}))
+                :encoder-bindings (assoc (:encoder-bindings options) :look {:target :host :control {:knob-id :look}})
+                :button-bindings (assoc (:button-bindings options) :shift :shift)
+                :host-encoder (fn [control detents fine? _model]
+                                [{:op :test/turn :control control :detents detents :fine? fine?}])
+                :operator-gestures? true}
+        host (atom [])
+        show (atom (initial-model)) receive (atom nil) views (atom [])
+        device (push/connect!
+                 (merge options config
+                        {:display {:device :push-3 :input :view :open! (constantly :usb)
+                                   :render! (fn [_ view] (swap! views conj view)) :close! (fn [_])}
+                         :session-id "push3-host" :now-ms! (constantly 0) :model! #(deref show)
+                         :schedule! nil
+                         :dispatch! (fn [command]
+                                      (if (= :test/turn (:op command))
+                                        (do (swap! host conj (select-keys command [:control :detents :fine?]))
+                                            {:status :accepted})
+                                        (let [ack (model/apply-command @show command)]
+                                          (reset! show (:model ack)) ack)))
+                         :transport {:open! #(do (reset! receive %) :midi)
+                                     :send! (fn [_ _] (throw (ex-info "Unexpected MIDI output" {})))
+                                     :close! (fn [_])}}))
+        view #(last @views)]
+    (try
+      (@receive [0x93 12 100])
+      (let [id (:instance-id (view))]
+        (testing "a touch reports the host control and opens no parameter gesture"
+          (@receive [0x92 10 127])
+          (is (= {:knob-id :look} (:touched-control (view))) "the host's control is the touched control")
+          (is (= [] (:touched-parameters (view))))
+          (is (empty? (:encoder-gestures (:local (session/snapshot device))))))
+        (testing "turns go to the host with their detents, and Shift marks them fine"
+          (@receive [0xb2 21 3])
+          (@receive [0xb4 24 127])
+          (@receive [0xb2 21 127])
+          (@receive [0xb4 24 0])
+          (is (= [{:control {:knob-id :look} :detents 3 :fine? false}
+                  {:control {:knob-id :look} :detents -1 :fine? true}] @host)))
+        (testing "parameters stay untouched and the lift clears the control"
+          (is (= 0.5 (get-in @show [:instances id :params :level])))
+          (@receive [0x82 10 0])
+          (is (nil? (:touched-control (view)))))
+        (is (empty? (:errors (session/snapshot device)))))
+      (finally (session/close! device)))))
+
+(deftest host-encoder-bindings-are-validated
+  (let [host {:host-encoder (fn [& _] [])}]
+    (doseq [[binding extra] [[{:target :host} host] [{:target :host :control {:a 1}} {}]
+                             [{:target :host :control :a} host]
+                             [{:target :host :control {:a 1} :param :level} host]
+                             [{:target :host :control {:a 1} :step 1} host]
+                             [{:target :master :control {:a 1}} host] [{:param :level :control {:a 1}} host]]]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Encoder bindings"
+                            (push/profile (merge options extra {:encoder-bindings {:level binding}})))
+          (pr-str binding)))
+    (is (map? (push/profile (merge options host {:encoder-bindings {:level {:target :host :control {}}}}))))))

@@ -28,6 +28,76 @@
         (is (empty? (:due (quantization/tick (:state scheduled) earlier-clock))))
         (is (= [:cue] (mapv :command-id (:due (quantization/tick (:state scheduled) boundary-clock)))))))))
 
+(deftest publishes-beats-at-double-precision
+  (doseq [[midpoint even-coordinate]
+          [[9007199254740993/9007199254740992 1.0]
+           [9007199254740995/9007199254740992 (Math/nextUp (Math/nextUp 1.0))]]]
+    (is (= even-coordinate
+           (quantization/beat-double midpoint)
+           (quantization/next-grid-beat {:beats midpoint} {:beat even-coordinate})))
+    (is (= (- even-coordinate) (quantization/beat-double (- midpoint)))))
+  (is (= [(/ 5.0 7.0) (/ 10.0 7.0) (/ -5.0 7.0) 0.7 3.0]
+         (mapv quantization/beat-double [5/7 10/7 -5/7 0.7M 3]))))
+
+(deftest publishing-beats-allows-double-underflow-and-overflow
+  (let [too-small (/ 1 (.shiftLeft java.math.BigInteger/ONE 1076))
+        too-large (/ (.shiftLeft java.math.BigInteger/ONE 1027) 3)]
+    (is (= 0.0 (quantization/beat-double too-small)))
+    (is (= (Double/doubleToRawLongBits -0.0)
+           (Double/doubleToRawLongBits (quantization/beat-double (- too-small)))))
+    (is (= ##Inf (quantization/beat-double too-large)))
+    (is (= ##-Inf (quantization/beat-double (- too-large))))
+    (is (= Double/MAX_VALUE (quantization/beat-double Double/MAX_VALUE)))
+    (is (thrown? ClassCastException (quantization/beat-double "0")))))
+
+(deftest next-grid-beat-uses-the-cue-boundary
+  (let [grid {:bars 1}
+        line (/ 5.0 7.0)
+        next-line (/ 10.0 7.0)
+        float-line (float line)
+        boundary #(quantization/next-grid-beat grid {:beat % :meter {:beats-per-bar 5/7}})]
+    (is (instance? Double (boundary line)))
+    (is (= [line line next-line]
+           (mapv boundary [(Math/nextDown line) line (Math/nextUp line)])))
+    (is (= [line line next-line]
+           (mapv boundary [(Math/nextDown (float float-line)) float-line (Math/nextUp (float float-line))])))
+    (is (= [line next-line] (mapv boundary [5/7 (rationalize line)]))))
+  (let [line (/ -2.0 7.0)
+        next-line (/ 1.0 7.0)
+        boundary #(quantization/next-grid-beat {:beats 3/7} {:beat % :grid-origin-beat 1/7})]
+    (is (= [line line line next-line]
+           (mapv boundary [(Math/nextDown line) line -2/7 (Math/nextUp line)])))))
+
+(deftest advances-whole-intervals-from-the-selected-boundary
+  (let [grid {:bars 1}
+        clock {:meter {:beats-per-bar 5/7} :grid-origin-beat 1/7}
+        line (quantization/beat-double -4/7)
+        later (fn [beat steps]
+                (quantization/next-grid-beat grid (assoc clock :beat beat) steps))]
+    (doseq [steps [0 1 3 16]
+            [beat boundary] [[(Math/nextDown line) -4/7] [line -4/7]
+                             [(Math/nextUp line) 1/7] [-4/7 -4/7]]]
+      (is (= (quantization/beat-double (+ boundary (* steps 5/7))) (later beat steps))))
+    (is (= (quantization/next-grid-beat grid (assoc clock :beat line)) (later line 0)))
+    (doseq [offset [-1 1/2 1.0 nil]]
+      (is (thrown? clojure.lang.ExceptionInfo (later line offset)))))
+  (is (thrown? clojure.lang.ExceptionInfo
+               (quantization/next-grid-beat {:beats 1.0e308} {:beat 1.0e308} 1))))
+
+(deftest float-grid-samples-use-direct-rounding
+  (let [boundary (+ 1 1/16777216 1/18014398509481984)
+        midpoint (+ 1.0 (/ 1.0 16777216.0))
+        line (Math/nextUp (float 1.0))]
+    ;; The exact boundary rounds up to line. Converting through midpoint rounds down.
+    (is (= midpoint (quantization/next-grid-beat {:beats boundary} {:beat line})))))
+
+(deftest next-grid-beat-requires-finite-coordinates
+  (doseq [beat [nil ##NaN ##Inf ##-Inf "0"]]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"finite beat"
+                          (quantization/next-grid-beat {:beats 1} {:beat beat}))))
+  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Grid boundary exceeds finite beat range"
+                        (quantization/next-grid-beat {:beats 1.0e308} {:beat Double/MAX_VALUE}))))
+
 (deftest bounded-dispatch-drains-in-order-after-settlement
   (let [initial (quantization/new-state {:pending-limit 1})
         immediate (quantization/admit initial (launch :immediate :off) (clock 3.5 0))

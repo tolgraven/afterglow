@@ -110,8 +110,11 @@
           cue-definition (definition model cue)
           instances (filter #(= cue-id (:cue-id %)) (views/active-instances model))
           active (or (last (filter #(= :running (:phase %)) instances)) (last instances))
-          authored-mode (or (:launch-mode options) (:launch-mode cue) (when (:held cue) :held)
-                            (:default-launch-mode options) :persistent)
+          required-hold? (launch/requires-hold? options model cue)
+          authored-mode (if required-hold?
+                          :held
+                          (or (:launch-mode options) (:launch-mode cue) (when (:held cue) :held)
+                              (:default-launch-mode options) :persistent))
           device-id (or (:mapping-id options) (:session-id options) (get-in envelope [:source :session-id]))
           plan (expression-plan options model device-id cue-id (:params cue-definition {}))
           expressive? (or (seq (:mappings plan)) (seq (:legacy-params plan)))
@@ -120,7 +123,7 @@
           target (:target-selector surface)
           kind (cond
                  (and modifier? active) :select
-                 (or target (#{:one-shot :timed} authored-mode)) :launch
+                 (or required-hold? target (#{:one-shot :timed} authored-mode)) :launch
                  active :active-wait
                  (or modifier? (not expressive?)) :idle-wait
                  :else :launch)

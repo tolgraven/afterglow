@@ -1,5 +1,6 @@
 (ns afterglow.control.devices.encoder-gesture
-  "Receipt and release state for touch-sensitive scalar encoder edits.")
+  "Receipt and release state for touch-sensitive encoder edits."
+  (:require [afterglow.control.edit-history :as history]))
 
 (def ^:private encoder-release-tail-ms 200)
 
@@ -28,13 +29,15 @@
     (update :temporary-release-tails update-vals #(- % (:temporary-release-time-ms state)))))
 
 (defn- gesture-command [gesture op]
-  (assoc (select-keys gesture [:show-id :epoch :control-id :gesture-id :instance-id :param]) :op op))
+  (cond-> (assoc (select-keys gesture [:show-id :epoch :control-id :gesture-id :instance-id :param :edit-target]) :op op)
+    (contains? gesture ::component) (assoc :component (::component gesture))))
 
-(defn- end-encoder-gesture [{:keys [status last-sequence pending-end temporary?] :as gesture}]
+(defn- end-encoder-gesture [{:keys [status last-sequence pending-end temporary? final-sample] :as gesture}]
   (when (and (#{:pending :accepted} status) (nil? pending-end))
     (if temporary?
       (gesture-command gesture :gesture/cancel)
-      (assoc (gesture-command gesture :gesture/end) :last-sequence last-sequence))))
+      (cond-> (assoc (gesture-command gesture :gesture/end) :last-sequence last-sequence)
+        final-sample (assoc :final-sample final-sample)))))
 
 (defn- begin-encoder-gesture [state {:keys [control-id temporary?] :as gesture}]
   {:state (-> state (assoc-in [:encoder-gestures control-id] gesture)
@@ -93,16 +96,19 @@
     ;; An unlabelled trailing detent must not change a just-settled edit.
     (< (- time-ms released-at) encoder-release-tail-ms)))
 
-(defn edit [state gesture edit-parameter]
-  (cond
-    (and (= :accepted (:status gesture)) (nil? (:pending gesture)))
-    (let [result (edit-parameter)]
-      (if-let [write (first (:commands result))]
-        (assoc result :commands [(assoc (gesture-command gesture :gesture/sample)
-                                        :sequence (inc (:last-sequence gesture)) :value (:value write))])
-        result))
-    (= :pass-through (:status gesture)) (edit-parameter)
-    :else {:state state}))
+(defn edit
+  ([state gesture edit-parameter] (edit state gesture edit-parameter nil))
+  ([state gesture edit-parameter sample-context]
+   (cond
+     (and (= :accepted (:status gesture)) (nil? (:pending gesture)))
+     (let [result (edit-parameter)]
+       (if-let [write (first (:commands result))]
+         (assoc result :commands [(cond-> (assoc (gesture-command gesture :gesture/sample)
+                                                 :sequence (inc (:last-sequence gesture)) :value (:value write))
+                                    (some? sample-context) (assoc :sample-context sample-context))])
+         result))
+     (= :pass-through (:status gesture)) (edit-parameter)
+     :else {:state state})))
 
 (defn detached-terminals [state]
   (into []
@@ -182,8 +188,9 @@
               result))
           result (sort-by :control-id (vals (:encoder-gestures state)))))
 
-(defn- detached-gesture-open? [model {:keys [instance-id param] :as detached}]
-  (let [owner (get-in model [:control :edit-history :open [:instance-param instance-id param]])
+(defn- detached-gesture-open? [model detached]
+  (let [target (history/gesture-target detached)
+        owner (get-in model [:control :edit-history :open target])
         identity-fields [:control-id :gesture-id]]
     (= (select-keys detached identity-fields) (select-keys owner identity-fields))))
 

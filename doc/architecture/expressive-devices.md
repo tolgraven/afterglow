@@ -72,7 +72,7 @@ All channel numbers in these APIs are **zero based**. For example:
 ```
 
 The layout supports `:pads`, `:encoder-touches`, `:encoders`, `:buttons`,
-`:touch-strip` and `:mono-pressure`. It rejects overlapping note/CC identities
+`:touch-strip`, `:mono-pressure`, and optional `:encoder-slots`. It rejects overlapping note/CC identities
 within each message family. Capture the physical control addresses. The
 temporary encoder modifier can use the factory Accent address described below.
 
@@ -86,6 +86,22 @@ temporary encoder modifier can use the factory Accent address described below.
      :encoder-bindings {:level {:param :level}}
      :pressure-param :level}))
 ```
+
+Set `:encoder-slots {:level 6}` in the layout when the captured encoder named
+`:level` sits above the seventh display column. An encoder turn sample can also
+include `:slot 6` when learning that address. Slots are zero-based, distinct,
+and independent of the logical IDs and MIDI addresses. An explicit slot map
+shows the bound parameters in those columns, including parameters beyond the
+first authored bank. Leave a column unmapped to reserve it, or omit
+`:encoder-slots` to keep the authored bank. Unslotted controls still receive MIDI.
+
+Bind two slotted encoders to different parts of one compound parameter with,
+for example, `{:pan {:param :position :component 0}
+:tilt {:param :position :component 1}}`. Components are zero-based and use
+the captured instance's schema. Fixed compound bindings use direct typed edits,
+and each touch keeps its own target until lift. Scalar operator gestures keep
+their grouped history and Accent behavior. Accent temporarily editing a compound
+binding and grouping its turns into operator history remain separate work.
 
 Tolglow enables operator gestures on dedicated Push 3 connections. A custom
 host can use `:operator-gestures? true` with trusted command dispatch. Give the

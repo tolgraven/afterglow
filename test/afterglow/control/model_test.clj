@@ -1,9 +1,12 @@
 (ns afterglow.control.model-test
   (:require [clojure.test :refer [deftest is testing]]
+            [afterglow.control.edit-history :as edit-history]
+            [afterglow.control.instance-order :as instance-order]
             [afterglow.control.model :as model]
             [afterglow.control.pages :as pages]
             [afterglow.control.params :as params]
             [afterglow.control.views :as views]
+            [afterglow.runtime.engine :as engine]
             [afterglow.runtime.events :as events]))
 
 (def effect
@@ -67,6 +70,87 @@
         (is (= code (get-in result [:ack :code])))
         (is (identical? model (:model result)))
         (is (empty? (:events result)))))))
+
+(defn- selected-ids [model field]
+  (into [] (comp (filter field) (map :id)) (:instances (:effect-selection (views/snapshot model)))))
+
+(defn- toggle-result [model operation]
+  (model/apply-command model (command model (merge {:op :effect-selection/toggle} operation))))
+
+(deftest effect-selection-mode-overrides-the-configured-mode-for-one-toggle
+  (let [launch {:op :cue/launch :cue-id :red}
+        running (-> (configured) (apply! launch) (apply! launch) (apply! launch) (apply! launch))
+        additive (-> running
+                     (apply! {:op :effect-selection/configure :modes {:solo :additive :mute :additive}})
+                     (apply! {:op :effect-selection/toggle :control :solo :selector {:instance-ids ["0:1" "0:3"]}})
+                     (apply! {:op :effect-selection/toggle :control :mute :selector {:instance-ids ["0:4"]}}))
+        stored-modes (get-in additive [:settings :effect-selection])]
+    (testing "an exclusive toggle replaces an additive selection in one commit"
+      (let [{:keys [model ack events]} (toggle-result additive {:control :solo :mode :exclusive
+                                                                :selector {:instance-ids ["0:2"]}})
+            change {:control :solo :mode :exclusive :instance-ids ["0:2"]
+                    :changed-instance-ids ["0:1" "0:2" "0:3"] :selected-instance-ids ["0:2"]}]
+        (is (= :accepted (:status ack)))
+        (is (= (inc (:revision additive)) (:revision ack) (:revision model)) "One revision, one commit")
+        (is (= change (select-keys ack (keys change))))
+        (is (= [(assoc change :type :effect-selection/changed)] events) "One event for the whole replacement")
+        (is (= ["0:2"] (selected-ids model :soloed?)))
+        (is (= ["0:4"] (selected-ids model :muted?)) "An exclusive Solo leaves Mute alone")
+        (is (= ["0:2"] (get-in (views/snapshot model) [:effect-selection :included-instance-ids])))
+        (is (= stored-modes (get-in model [:settings :effect-selection])
+               (get-in (views/snapshot model) [:effect-selection :modes]))
+            "The override does not change the stored modes")
+        (testing "a later toggle without a mode uses the stored additive mode"
+          (is (= ["0:2" "0:3"] (selected-ids (apply! model {:op :effect-selection/toggle :control :solo
+                                                           :selector {:instance-ids ["0:3"]}})
+                                             :soloed?))))
+        (testing "repeating it on exactly the selected targets clears the control"
+          (let [cleared (toggle-result model {:control :solo :mode :exclusive :selector {:instance-ids ["0:2"]}})]
+            (is (= [] (get-in cleared [:ack :selected-instance-ids])))
+            (is (= [] (selected-ids (:model cleared) :soloed?)))))
+        (testing "a target already selected among others keeps only the targets"
+          (let [kept (toggle-result additive {:control :solo :mode :exclusive :selector {:instance-ids ["0:3"]}})]
+            (is (= ["0:1"] (get-in kept [:ack :changed-instance-ids])))
+            (is (= ["0:3"] (selected-ids (:model kept) :soloed?)))))))
+    (testing "an additive toggle adds while the configured mode is exclusive"
+      (let [soloed (apply! running {:op :effect-selection/toggle :control :solo :selector {:instance-ids ["0:3"]}})
+            {:keys [model ack]} (toggle-result soloed {:control :solo :mode :additive :selector {:instance-ids ["0:1"]}})]
+        (is (= :additive (:mode ack)))
+        (is (= ["0:1" "0:3"] (selected-ids model :soloed?)))
+        (is (= {:solo :exclusive :mute :exclusive} (get-in (views/snapshot model) [:effect-selection :modes])))
+        (is (= ["0:3"] (selected-ids (apply! model {:op :effect-selection/toggle :control :solo
+                                                   :selector {:instance-ids ["0:3"]}})
+                                     :soloed?))
+            "The next toggle without a mode is exclusive again")))
+    (testing ":additive? keeps its meaning alone, and false defers to :mode"
+      (let [soloed (apply! running {:op :effect-selection/toggle :control :solo :selector {:instance-ids ["0:3"]}})
+            outcome (fn [operation]
+                      (let [{:keys [model ack]} (toggle-result soloed (merge {:control :solo :selector {:instance-ids ["0:1"]}}
+                                                                             operation))]
+                        [(:mode ack) (selected-ids model :soloed?)]))]
+        (is (= [:additive ["0:1" "0:3"]] (outcome {:additive? true}) (outcome {:mode :additive})
+               (outcome {:mode :additive :additive? true}) (outcome {:mode :additive :additive? false}))
+            ":additive? false means no modifier, so :mode decides")
+        (is (= [:exclusive ["0:1"]] (outcome {}) (outcome {:additive? false}) (outcome {:mode :exclusive})
+               (outcome {:mode :exclusive :additive? false})))))
+    (testing "nothing matching leaves the selection unchanged"
+      (let [{:keys [model ack events]} (toggle-result additive {:control :solo :mode :exclusive
+                                                                :selector {:categories [:movement]}})]
+        (is (= :accepted (:status ack)))
+        (is (= [] (:instance-ids ack) (:changed-instance-ids ack)))
+        (is (= ["0:1" "0:3"] (:selected-instance-ids ack) (selected-ids model :soloed?)))
+        (is (empty? events))))
+    (testing "invalid or contradictory modes are rejected without a change"
+      (doseq [[operation code] [[{:mode :exclusive :additive? true} :invalid-value]
+                                [{:mode :replace} :invalid-value]
+                                [{:mode "exclusive"} :invalid-value]
+                                [{:mode nil} :invalid-value]
+                                [{:mode :exclusive :selector {:instance-ids ["0:2" "0:99"]}} :unknown-instance]]]
+        (let [result (toggle-result additive (merge {:control :solo :selector {:instance-ids ["0:2"]}} operation))]
+          (is (= :rejected (get-in result [:ack :status])) (pr-str operation))
+          (is (= code (get-in result [:ack :code])) (pr-str operation))
+          (is (identical? additive (:model result)))
+          (is (empty? (:events result))))))))
 
 (deftest effect-selection-reads-only-supported-defaults-from-previous-show-settings
   (doseq [[settings expected] [["legacy setting" {:solo :exclusive :mute :exclusive}]
@@ -132,6 +216,98 @@
     (is (= ["0:2" "0:1" "0:3" "0:4" "0:5"] (get-in down [:ack :instance-ids])))
     (is (nil? (get-in down [:model :instances "0:1" :render-priority])))))
 
+(deftest setting-active-priority-appends-in-the-destination-tier-and-keeps-launch-state
+  (let [launch (fn [show priority]
+                 (apply! show {:op :cue/launch :cue-id :red :launch {:priority priority}}))
+        show (-> (reduce launch (configured) [-5 10 10 20])
+                 (apply! {:op :instance/move-after :instance-id "0:2" :after-instance-id "0:3"})
+                 (assoc-in [:instances "0:1" :state] {:ticks 17}))
+        op {:op :instance/set-priority :instance-id "0:1" :priority 10.0}
+        cmd (command show op)
+        up (model/apply-command show cmd)
+        moved (:model up)
+        ids ["0:3" "0:2" "0:1" "0:4"]]
+    (is (= {:status :accepted :instance-id "0:1" :render-priority 10.0 :instance-ids ids}
+           (select-keys (:ack up) [:status :instance-id :render-priority :instance-ids])))
+    (is (= [{:type :instances/reordered :instance-ids ids}] (:events up)))
+    (is (= (get-in show [:instances "0:1"])
+           (dissoc (get-in moved [:instances "0:1"]) :render-priority :render-order)))
+    (is (= ids (mapv :id (instance-order/ordered (model/new-show moved)))))
+    (is (every? instance-order/valid-render-position? (vals (:instances moved))))
+    (is (= ["0:3" "0:2" "0:1" "0:5" "0:4"]
+           (mapv :id (instance-order/ordered (launch moved 10)))))
+    (is (= {:model moved :events [] :ack (:ack up)} (model/apply-command moved cmd)))
+    (let [same-position (model/apply-command moved (command moved (assoc op :instance-id "0:4" :priority 30)))]
+      (is (= ids (get-in same-position [:ack :instance-ids])))
+      (is (= 30 (get-in same-position [:ack :render-priority])))
+      (is (= [{:type :instances/reordered :instance-ids ids}] (:events same-position))))
+    (let [same (model/apply-command moved (command moved (assoc op :priority 10)))
+          down (apply! moved (assoc op :priority -5))]
+      (is (identical? (:instances moved) (get-in same [:model :instances])))
+      (is (empty? (:events same)))
+      (is (= ["0:1" "0:3" "0:2" "0:4"] (mapv :id (instance-order/ordered down))))
+      (is (not (contains? (get-in down [:instances "0:1"]) :render-priority))))))
+
+(deftest mixed-numeric-priorities-share-command-view-and-render-order
+  (let [launch (fn [show priority]
+                 (apply! show {:op :cue/launch :cue-id :red :launch {:priority priority}}))
+        set-priority (fn [show priority]
+                       (apply! show {:op :instance/set-priority :instance-id "0:1" :priority priority}))
+        show (-> (configured) (launch 0.25M) (set-priority 1/3))
+        mixed (reduce launch show [0.333333333333333333M 0.5M 1/2 0.5 1/3 0.3333333333333333])
+        view (views/snapshot mixed)
+        moved (apply! mixed {:op :instance/move-after :instance-id "0:3" :after-instance-id "0:5"})
+        restored (model/new-show moved)
+        compile-effect (fn [_]
+                         #(update % :assignments conj {:target-id :pixel :attribute :dimmer
+                                                       :value 0.5 :blend :replace}))
+        frame (engine/advance restored {:time-ms 0}
+                              compile-effect
+                              (fn [f prepared] (reverse (mapv f prepared))))
+        cleared (set-priority restored 1/4)]
+    (is (= 1/3 (get-in show [:instances "0:1" :render-priority])))
+    (is (= ["0:7" "0:2" "0:1" "0:6" "0:3" "0:4" "0:5"] (mapv :id (:instances view))))
+    (is (= ["0:1" "0:7" "0:2" "0:6" "0:3" "0:4" "0:5"]
+           (get-in view [:cues 0 :instances])
+           (get-in view [:groups 0 :instance-ids])))
+    (is (= ["0:7" "0:2" "0:1" "0:6" "0:4" "0:5" "0:3"]
+           (mapv :id (instance-order/ordered restored))
+           (mapv #(get-in % [:source :instance-id]) (:contributions frame))))
+    (is (not (contains? (get-in moved [:instances "0:3"]) :render-priority)))
+    (is (= 0.25M (get-in cleared [:instances "0:1" :priority])))
+    (is (not (contains? (get-in cleared [:instances "0:1"]) :render-priority)))
+    (is (= ["0:1" "0:7" "0:2" "0:6" "0:4" "0:5" "0:3"] (mapv :id (instance-order/ordered cleared))))))
+
+(deftest setting-active-priority-moves-the-native-unit-and-rejects-invalid-targets
+  (let [launch (fn [show priority source]
+                 (apply! show {:op :cue/launch :cue-id :red :launch {:priority priority} :source source}))
+        show (-> (configured)
+                 (launch 0 {:adapter :test :native-layer {:id :macro :member 0}})
+                 (launch 1 :test)
+                 (launch 2 {:adapter :test :native-layer {:id :macro :member 1}})
+                 (apply! {:op :instance/end :instance-id "0:1"}))
+        op {:op :instance/set-priority :instance-id "0:3" :priority 7/2}
+        up (model/apply-command show (command show op))
+        moved (:model up)]
+    (is (= :accepted (get-in up [:ack :status])))
+    (is (= ["0:2" "0:1" "0:3"] (mapv :id (instance-order/ordered moved))))
+    (doseq [id ["0:1" "0:3"]]
+      (let [instance (get-in moved [:instances id])]
+        (is (= 7/2 (:render-priority instance)))
+        (is (= (get-in show [:instances id]) (dissoc instance :render-priority :render-order)))))
+    (doseq [[payload code] [[{:instance-id "0:1"} :instance-not-running]
+                            [{:instance-id "0:99"} :unknown-instance]
+                            [{:epoch 1} :stale-epoch]
+                            [{:expected-revision (dec (:revision show))} :stale-revision]
+                            [{:priority nil} :invalid-priority]
+                            [{:priority "3"} :invalid-priority]
+                            [{:priority Double/NaN} :invalid-priority]
+                            [{:priority Double/POSITIVE_INFINITY} :invalid-priority]]]
+      (let [rejected (model/apply-command show (command show (merge op payload)))]
+        (is (= code (get-in rejected [:ack :code])))
+        (is (identical? show (:model rejected)))
+        (is (empty? (:events rejected)))))))
+
 (deftest seeded-shuffle-preserves-priorities-and-pins-releasing-and-layer-slots
   (let [launch {:op :cue/launch :cue-id :red}
         show (-> (reduce (fn [m priority] (apply! m (assoc launch :launch {:priority priority})))
@@ -193,6 +369,46 @@
                        (command second-show {:op :registry/publish :kind :effects :definition effect})) [:ack :code])))
     (is (= 2 (get-in (apply! first-show {:op :cue/put :cue {:id :red :effect-id :wash}})
                      [:registry :cues :red :version])))))
+
+(defn- publish-code [show definition]
+  (get-in (model/apply-command show (command show {:op :registry/publish :kind :effects :definition definition}))
+          [:ack :status]))
+
+(deftest publication-advances-past-every-archived-version-however-the-archive-changed
+  ;; tolgraven/tolglow#784: the archive's latest versions are indexed once and
+  ;; reused while :versions is the same map, so each check must still see
+  ;; archives other code replaced, emptied or extended.
+  (let [v3 (-> (configured)
+               (apply! {:op :registry/publish :kind :effects :definition (assoc effect :version 2)})
+               (apply! {:op :registry/publish :kind :effects :definition (assoc effect :version 3)}))
+        changed (fn [version] (assoc effect :version version :duration-ms 600))]
+    (testing "the index describes the archive it was built from"
+      (let [{:keys [versions latest]} (::model/version-index (meta (:registry v3)))]
+        (is (identical? (get-in v3 [:registry :versions]) versions))
+        (is (= 3 (get latest [:effects :wash])))
+        (is (= 1 (get latest [:cues :red])))))
+    (testing "a current revision set back by hand still leaves its archive"
+      (let [show (assoc-in v3 [:registry :effects :wash] effect)]
+        (is (= :rejected (publish-code show (changed 3))))
+        (is (= :accepted (publish-code show (changed 4))))))
+    (testing "an archive emptied by hand frees its versions"
+      (let [show (-> v3
+                     (assoc-in [:registry :effects :wash] (assoc effect :version 2))
+                     (update-in [:registry :versions] dissoc [:effects :wash 3]))]
+        (is (= :accepted (publish-code show (changed 3))))))
+    (testing "an archive extended by hand is respected"
+      (let [show (assoc-in v3 [:registry :versions [:effects :wash 9]] (assoc effect :version 9))]
+        (is (= :rejected (publish-code show (changed 5))))
+        (is (= :accepted (publish-code show (changed 10))))))
+    (testing "a registry built without the index"
+      (let [show (update v3 :registry #(with-meta % nil))]
+        (is (= :rejected (publish-code show (changed 3))))
+        (is (= :accepted (publish-code show (changed 4))))))
+    (testing "an unversioned cue takes the version after its archive"
+      (let [show (-> v3
+                     (assoc-in [:registry :versions [:cues :red 6]] {:id :red :version 6 :effect-id :wash})
+                     (apply! {:op :cue/put :cue {:id :red :effect-id :wash}}))]
+        (is (= 7 (get-in show [:registry :cues :red :version])))))))
 
 (deftest malformed-input-is-a-rejection-not-an-exception-or-partial-update
   (let [show (configured)]
@@ -370,6 +586,8 @@
     (is (= 2 (get-in separate-undo [:instances id :params :count])))
     (is (= 0.8 (get-in separate-undo [:instances id :params :level])))
     (is (= :history-conflict (get-in conflict [:ack :code])))
+    (is (= "A parameter changed after this edit was recorded. History kept the current value."
+           (get-in conflict [:ack :message])))
     (is (= target (get-in conflict [:ack :details :target])))
     (is (identical? separate-undo (:model conflict)))
     (is (empty? (:events conflict)))))
@@ -555,6 +773,24 @@
     (is (= 2 (count (get-in more [:control :history]))))
     (is (nil? (get-in more [:control :history (:command-id launch)])))))
 
+(deftest history-holds-the-newest-receipts-across-many-trims
+  ;; The order is trimmed as a view over its vector (afterglow.control.bounded),
+  ;; so it must still be exactly the newest receipts, with the map to match.
+  (let [limit 16
+        show (configured {:history-limit limit})
+        results (reductions (fn [m i] (apply! m {:op :master/set :value (/ (mod i 10) 10.0)})) show (range 200))
+        final (last results)
+        order (get-in final [:control :history-order])
+        ids (fn [m] (mapv #(get-in m [:control :history % :command :command-id]) (get-in m [:control :history-order])))]
+    (is (vector? order))
+    (is (= limit (count order) (count (get-in final [:control :history]))))
+    (is (= (set order) (set (keys (get-in final [:control :history])))))
+    (is (= order (ids final)))
+    (is (every? #(<= (count (get-in % [:control :history])) limit) results))
+    (testing "a retry of an evicted receipt is a new command; one still held is a retry"
+      (let [held (get-in final [:control :history (first order) :command])]
+        (is (identical? final (:model (model/apply-command final held))))))))
+
 (deftest revision-epoch-source-and-time-guards
   (let [show (configured)]
     (doseq [[change code] [[{:show-id :other} :wrong-show]
@@ -694,6 +930,56 @@
   (is (params/valid-value? {:type :range :bounds [0 10]} [2 7]))
   (is (not (params/valid-value? {:type :range :bounds [0 10]} [7 2])))
   (is (not (params/valid-value? {:type :enum :values 8} :a))))
+
+(deftest gradient-parameter-contract
+  (let [red {:position 0 :color [1 0 0]}
+        blue {:position 1.0 :color [0 0 1]}
+        schema {:type :gradient :default [red blue]}
+        valid? #(params/valid-value? schema %)]
+    (is (params/valid-schema? schema))
+    (is (true? (valid? [red blue])))
+    (is (true? (valid? [blue])) "a single stop is a solid color")
+    (is (true? (valid? [red {:position 0.25 :color [0.5 0.5 0.5]} blue])))
+    (doseq [invalid [nil [] '() (list red blue) red [1] [nil]
+                     [blue red] [red red]
+                     [red (assoc blue :position 1.5)] [(assoc red :position -0.1) blue]
+                     [(assoc red :position Double/NaN) blue]
+                     [red (assoc blue :position Double/POSITIVE_INFINITY)]
+                     [(assoc red :position nil) blue]
+                     [(assoc red :color [1 0]) blue] [red (assoc blue :color [0 -1 1])]
+                     [red (assoc blue :color [0 0 1.5])] [red (assoc blue :color '(0 0 1))]
+                     [(assoc red :alpha 1) blue] [(dissoc red :color) blue] [(dissoc red :position)]]]
+      (is (false? (valid? invalid)) (pr-str invalid)))
+    (is (false? (params/valid-schema? (assoc schema :default []))))
+    (is (false? (params/valid-schema? (assoc schema :default [blue red]))))
+    (is (false? (params/valid-schema? (assoc schema :bounds [0 1])))
+        "bounds would silently apply to stop colors only")
+    (is (false? (params/valid-schema? (assoc schema :size 2))))
+    (is (true? (params/valid-value? (assoc schema :bounds [0 0.5]) [blue]))
+        "stop colors stay linear RGB in [0,1] regardless of stray bounds")))
+
+(deftest gradient-parameters-launch-and-accept-only-valid-param-set-values
+  (let [red {:position 0 :color [1 0 0]}
+        blue {:position 1 :color [0 0 1]}
+        definition (assoc-in effect [:params :wash] {:type :gradient :default [red blue]})
+        show (-> (model/new-show {})
+                 (apply! {:op :registry/publish :kind :effects :definition definition})
+                 (apply! {:op :cue/put :cue {:id :fade :effect-id :wash :params {:wash [blue]}}})
+                 (apply! {:op :cue/launch :cue-id :fade}))
+        id (first (keys (:instances show)))
+        teal [{:position 0 :color [0 0.5 0.5]} {:position 0.5 :color [0 1 1]} blue]]
+    (is (= [blue] (get-in show [:instances id :params :wash])))
+    (is (= teal (get-in (apply! show {:op :param/set :instance-id id :param :wash :value teal})
+                        [:instances id :params :wash])))
+    (doseq [value [[] [blue red] [red red] 0.42 [(assoc red :alpha 1)] [(assoc red :color [0 0 2])]]]
+      (let [result (model/apply-command show (command show {:op :param/set :instance-id id :param :wash :value value}))]
+        (is (= :invalid-params (get-in result [:ack :code])) (pr-str value))
+        (is (= show (:model result)))))
+    (is (= :rejected (get-in (model/apply-command
+                              (-> (model/new-show {})
+                                  (apply! {:op :registry/publish :kind :effects :definition definition}))
+                              (command show {:op :cue/put :cue {:id :bad :effect-id :wash :params {:wash 0.42}}}))
+                             [:ack :status])))))
 
 (deftest invalid-default-in-trusted-initial-registry-still-rejects-launch
   (let [show (-> (configured)
@@ -851,3 +1137,169 @@
     (is (= 0.6 (get-in undo [:instances id :params :level])))
     (is (= 0.5 (get-in undo [:settings :example])))
     (is (= (:ack mixed) (:ack (model/apply-domain-command undo cmd operation))))))
+
+(def ^:private staged-hooks
+  "A host target kind holding staged values at [:settings :staged id param]."
+  {:staged-param
+   {:cell (fn [m [_ id param]]
+            (when-let [value (get-in m [:settings :staged id param])]
+              {:value value :schema (get-in effect [:params param])}))
+    :write (fn [m [_ id param] value]
+             {:model (assoc-in m [:settings :staged id param] value)
+              :events [{:type :staged/changed :stage-id id :param param :value value}]})
+    :display (fn [_ [_ id]] {:cue-id :red :cue-label (str "Staged " id)})}})
+
+(deftest host-edit-targets-share-the-history-without-instance-events
+  (let [authority (assoc studio-operator ::model/edit-targets staged-hooks)
+        host! (fn [show operation]
+                (let [{:keys [model ack events]} (model/apply-command show (operator-command show operation) authority)]
+                  (when-not (= :accepted (:status ack)) (throw (ex-info "Host command rejected" ack)))
+                  (vary-meta model assoc ::events events)))
+        target [:staged-param "s" :level]
+        gesture {:edit-target target :control-id :knob :gesture-id "stage-1"}
+        show (-> (apply! (configured) {:op :cue/launch :cue-id :red})
+                 (assoc-in [:settings :staged "s"] {:level 0.5 :shape :sine}))
+        id (first (keys (:instances show)))
+        sampled (-> show
+                    (host! (assoc gesture :op :gesture/begin))
+                    (host! (assoc gesture :op :gesture/sample :sequence 1 :value 0.8)))
+        staged (host! sampled (assoc gesture :op :gesture/end :last-sequence 1))
+        mixed (turn! staged (knob id :level :after-stage) 0.9)]
+    (testing "a host gesture records one step labelled by its display hook"
+      (is (= 0.8 (get-in staged [:settings :staged "s" :level])))
+      (is (= {:parent 0 :target target :actor "studio-panel" :control-id :knob :before 0.5 :after 0.8
+              :generation 0 :target-display {:cue-id :red :cue-label "Staged s"}}
+             (get-in staged [:control :edit-history :nodes 1])))
+      (is (= [{:type :staged/changed :stage-id "s" :param :level :value 0.8}] (::events (meta sampled)))))
+    (testing "travel across host and instance steps writes each through its own path"
+      (let [undone (host! (host! mixed {:op :history/undo :expected-cursor 2}) {:op :history/undo :expected-cursor 1})]
+        (is (= [0.5 0.6] [(get-in undone [:settings :staged "s" :level]) (get-in undone [:instances id :params :level])]))
+        (is (= [{:type :staged/changed :stage-id "s" :param :level :value 0.5}] (::events (meta undone))))))
+    (testing "without the hooks a host target is unavailable and its gesture is refused"
+      (let [instance-undone (operator! mixed {:op :history/undo :expected-cursor 2})]
+        (is (= :target-unavailable
+               (get-in (model/apply-command instance-undone
+                                            (operator-command instance-undone {:op :history/undo :expected-cursor 1})
+                                            studio-operator)
+                       [:ack :code]))
+            "the instance's newer edit undoes; the staged edit behind it cannot be crossed"))
+      (let [{:keys [ack]} (model/apply-command staged (operator-command staged (assoc gesture :op :gesture/begin
+                                                                                      :gesture-id "stage-2"))
+                                               studio-operator)]
+        (is (= :invalid-gesture (:code ack)))))
+    (testing "a non-numeric host cell has no history step; a malformed target is refused"
+      (is (= :target-unavailable
+             (get-in (model/apply-command staged (operator-command staged {:op :gesture/begin :edit-target [:staged-param "s" :shape]
+                                                                         :control-id :knob :gesture-id "shape"})
+                                          authority) [:ack :code])))
+      (is (= :invalid-gesture
+             (get-in (model/apply-command staged (operator-command staged {:op :gesture/begin :edit-target [:staged-param "s"]
+                                                                         :control-id :knob :gesture-id "short"})
+                                          authority) [:ack :code]))))
+    (testing "an outside host write advances the generation, so undo conflicts"
+      (let [touched (-> staged (assoc-in [:settings :staged "s" :level] 0.3) (model/touch-edit-target target))]
+        (is (= 1 (get-in touched [:control :edit-history :generations target])))
+        (is (= :history-conflict
+               (get-in (model/apply-command touched (operator-command touched {:op :history/undo :expected-cursor 1}) authority)
+                       [:ack :code])))))
+    (testing "retargeting hands the steps to an instance; removing splices them out"
+      (let [launched (-> (apply! staged {:op :cue/launch :cue-id :red :launch {:params {:level 0.8}}}))
+            new-id (last (sort (keys (:instances launched))))
+            moved (model/retarget-edit-history launched target [:instance-param new-id :level])
+            undone (operator! moved {:op :history/undo :expected-cursor 1})
+            removed (model/remove-edit-history-targets staged [target])]
+        (is (= 0.5 (get-in undone [:instances new-id :params :level])))
+        (is (= {0 {:parent nil}} (get-in removed [:control :edit-history :nodes])))
+        (is (= 0 (get-in removed [:control :edit-history :cursor])))
+        (is (empty? (get-in removed [:control :edit-history :generations])))))
+    (testing "a save closes an open host gesture without a cell"
+      (let [open (host! staged (assoc gesture :op :gesture/begin :gesture-id "stage-3"))]
+        (is (= (get-in staged [:control :edit-history :nodes]) (:nodes (model/edit-history-snapshot open))))
+        (is (nil? (:open (model/edit-history-snapshot open))))))))
+
+(deftest a-retarget-conflict-inside-a-domain-reducer-is-a-structured-rejection
+  (let [authority (assoc studio-operator ::model/edit-targets staged-hooks)
+        target [:staged-param "s" :level]
+        gesture {:edit-target target :control-id :knob :gesture-id "stage-1"}
+        host! (fn [show operation]
+                (let [{:keys [model ack]} (model/apply-command show (operator-command show operation) authority)]
+                  (when-not (= :accepted (:status ack)) (throw (ex-info "Host command rejected" ack)))
+                  model))
+        show (-> (apply! (configured) {:op :cue/launch :cue-id :red})
+                 (assoc-in [:settings :staged "s"] {:level 0.5}))
+        id (first (keys (:instances show)))
+        destination [:instance-param id :level]
+        edited (-> show
+                   (host! (assoc gesture :op :gesture/begin))
+                   (host! (assoc gesture :op :gesture/sample :sequence 1 :value 0.8))
+                   (host! (assoc gesture :op :gesture/end :last-sequence 1))
+                   (turn! (knob id :level :tracked) 0.9))
+        hand-over (fn [m {:keys [to]}] {:model (model/retarget-edit-history m target to)
+                                        :events [{:type :staged/launched}]})
+        conflict (model/apply-domain-command edited (command edited {:op :stage/launch :to destination}) hand-over)
+        free [:instance-param "untracked" :level]
+        accepted (model/apply-domain-command edited (command edited {:op :stage/launch :to free}) hand-over)]
+    (is (= :rejected (get-in conflict [:ack :status])))
+    (is (= :history-target-conflict (get-in conflict [:ack :code])))
+    (is (= {:from target :to destination} (get-in conflict [:ack :details])))
+    (is (identical? edited (:model conflict)))
+    (is (= [] (:events conflict)))
+    (testing "a free destination is accepted and takes the steps"
+      (is (= :accepted (get-in accepted [:ack :status])))
+      (is (= [free destination]
+             (mapv (comp :target val) (sort (dissoc (get-in accepted [:model :control :edit-history :nodes]) 0))))))
+    (testing "the kernel and model wrapper carry the same code outside admission"
+      (is (= :history-target-conflict
+             (:control/error (ex-data (try (model/retarget-edit-history edited target destination)
+                                           (catch clojure.lang.ExceptionInfo e e)))))))))
+
+(deftest host-hooks-are-read-only-from-the-trusted-authority
+  (let [target [:staged-param "s" :level]
+        begin {:op :gesture/begin :edit-target target :control-id :knob :gesture-id "stage-1"}
+        show (assoc-in (configured) [:settings :staged "s"] {:level 0.5})
+        attempt (fn [operation authority] (model/apply-command show (operator-command show operation) authority))]
+    (testing "hooks inside the command payload enable nothing"
+      (let [{:keys [model ack]} (attempt (assoc begin ::model/edit-targets staged-hooks) studio-operator)]
+        (is (= :invalid-gesture (:code ack)))
+        (is (identical? show model))))
+    (testing "hooks in the authority still need a trusted operator"
+      (let [{:keys [model ack]} (attempt begin {::model/edit-targets staged-hooks})]
+        (is (= :operator-required (:code ack)))
+        (is (identical? show model))))
+    (testing "a domain reducer has no authority, so it cannot reach history or hooks"
+      (let [{:keys [model ack]} (model/apply-domain-command
+                                  show (operator-command show begin)
+                                  (fn [& _] (throw (AssertionError. "History operations are owner-admitted"))))]
+        (is (= :operator-required (:code ack)))
+        (is (identical? show model))))
+    (testing "hooks and operator in the authority open the host gesture"
+      (is (= :accepted (get-in (attempt begin (assoc studio-operator ::model/edit-targets staged-hooks))
+                               [:ack :status]))))))
+
+(deftest a-save-leaves-host-temporary-gestures-to-the-host
+  (let [authority (assoc studio-operator ::model/edit-targets staged-hooks)
+        target [:staged-param "s" :level]
+        gesture {:edit-target target :control-id :knob :gesture-id "preview"}
+        host! (fn [show operation]
+                (let [{:keys [model ack]} (model/apply-command show (operator-command show operation) authority)]
+                  (when-not (= :accepted (:status ack)) (throw (ex-info "Host command rejected" ack)))
+                  model))
+        show (assoc-in (configured) [:settings :staged "s"] {:level 0.5})
+        previewing (-> show
+                       (host! (assoc gesture :op :gesture/begin :temporary? true))
+                       (host! (assoc gesture :op :gesture/sample :sequence 1 :value 0.9)))
+        {settled-model :model settled :settled} (model/settle-temporary-gestures-for-save previewing)
+        snapshot (model/edit-history-snapshot previewing)]
+    (testing "the save projection neither rolls back nor reports the host preview"
+      (is (= {} settled))
+      (is (= 0.9 (get-in settled-model [:settings :staged "s" :level])))
+      (is (= {0 {:parent nil}} (:nodes snapshot)))
+      (is (nil? (:open snapshot))))
+    (testing "the host settles it on the save projection, leaving the live preview open"
+      (let [owner (get (edit-history/open-gestures (get-in settled-model [:control :edit-history])) target)
+            cancelled (host! settled-model (merge gesture (select-keys owner [:control-id :gesture-id])
+                                                  {:op :gesture/cancel}))]
+        (is (= 0.5 (get-in cancelled [:settings :staged "s" :level])))
+        (is (= {} (get-in cancelled [:control :edit-history :open])))
+        (is (= 0.9 (get-in previewing [:settings :staged "s" :level])))
+        (is (contains? (get-in previewing [:control :edit-history :open]) target))))))

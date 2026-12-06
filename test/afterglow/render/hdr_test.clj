@@ -193,3 +193,138 @@
         run #(frame/resolve-frame p [(row :red :color [2 0 0]) (row :red :shutter %)] {:observe-hdr? true})]
     (is (empty? (:hdr-contacts (run 0))))
     (is (< (abs (- 0.8 (get-in (run 1) [:hdr-contacts :red :near]))) 1e-8))))
+
+(deftest authored-falloff-curves-are-portable-validated-data
+  (testing "a two-point ramp is the linear preset, bit for bit"
+    (is (== 0.375 (.invokePrim (hdr/falloff-weight [[0 1] [1 0]]) 0.625)))
+    (doseq [u [0.0 0.1 0.25 0.5 0.9 0.999]]
+      (is (== (.invokePrim (hdr/falloff-weight :linear) u)
+              (.invokePrim (hdr/falloff-weight [[0 1] [1 0]]) u)))))
+  (testing "piecewise-linear interpolation between monotone distance fractions"
+    (let [f (hdr/falloff-weight [[0 1] [0.4 1] [0.6 0.25] [1 0]])]
+      (doseq [[u w] [[0.0 1.0] [0.2 1.0] [0.4 1.0] [0.5 0.625] [0.6 0.25] [0.9 0.0625] [1.0 0.0]]]
+        (is (< (abs (- w (.invokePrim f u))) 1e-12) (str u)))
+      (is (instance? clojure.lang.IFn$DD f))))
+  (testing "64 points and exact Ratio points are accepted"
+    (let [stairs (vec (for [i (range 64)] [(/ i 63) (- 1 (/ i 63))]))
+          f (hdr/falloff-weight stairs)]
+      (is (= 64 (count stairs)))
+      (is (= {:falloff stairs} (hdr/validate! {:falloff stairs})))
+      (doseq [u [0.0 0.25 0.5 0.75 0.99]]
+        (is (< (abs (- (- 1.0 u) (.invokePrim f u))) 1e-12))))
+    (let [f (hdr/falloff-weight [[0 1] [1/3 1/2] [1 0]])]
+      (is (< (abs (- 0.75 (.invokePrim f (/ 1.0 6)))) 1e-12))
+      (is (< (abs (- 0.25 (.invokePrim f (/ 2.0 3)))) 1e-12))))
+  (testing "rejected before any frame renders"
+    (doseq [bad [[[0 1]] [[0.1 1] [1 0]] [[0 1] [0.9 0]] [[0 1] [0.5 2] [1 0]]
+                 [[0 1] [0.5 0.5] [0.5 0.4] [1 0]] [[0 1] [0.6 0.5] [0.4 0.4] [1 0]]
+                 [[0 ##NaN] [1 0]] [[0 1] [1 -0.1]] [[0 1 2] [1 0]] '([0 1] [1 0]) [[0 1] [1 :x]]
+                 (vec (for [i (range 65)] [(/ i 64.0) 1])) [[0 1] [1/2 3/2] [1 0]]]]
+      (is (thrown? Exception (hdr/validate! {:falloff bad})) (pr-str bad))
+      (is (thrown? Exception (frame/resolve-frame rig [(row :source :red 1.0)] {:hdr {:falloff bad}}))))))
+
+(deftest authored-falloff-spills-by-distance-through-rich-and-dense-paths
+  (doseq [b [(block (row :source :color [1.21 0 0])) (batch :source :color [1.21 0 0])]]
+    (let [hdr {:spill 1 :radius 1 :white-mix 0 :spill-white-mix 0 :fixture-ids [:source :near :far]}]
+      (is (= (native-and-rich [b] {:hdr hdr})
+             (native-and-rich [b] {:hdr (assoc hdr :falloff [[0 1] [1 0]])})))
+      ;; Excess 0.21. Near is 0.5 of the radius away: weight 0.625, red 0.13125.
+      ;; Far is 0.9 away: weight 0.0625, red 0.013125.
+      (is (= [255 0 0 33 0 0 3 0 0 0 0 0 0 0 0]
+             (native-and-rich [b] {:hdr (assoc hdr :falloff [[0 1] [0.4 1] [0.6 0.25] [1 0]])})))
+      (is (= [255 0 0 0 0 0 5 0 0 0 0 0 0 0 0]
+             (native-and-rich [b] {:hdr (assoc hdr :falloff [[0 0] [0.7 0] [0.8 0.1] [1 0.1]])}))))))
+
+(defn- strip-pixel [i]
+  (rgb-head (keyword (str "px-" i)) (inc (* 3 i)) [(* 0.1 i) 0 0]))
+
+(deftest excess-spills-to-neighbouring-strip-pixels-by-distance
+  (let [strip (frame/compile-patch (mapv strip-pixel (range 9)))
+        hot (block (row :px-4 :color [1.21 0 0]))
+        red #(vec (take-nth 3 (mapv (fn [b] (bit-and 255 b)) (take 27 (get-in % [:universes 1])))))
+        render (fn [opts]
+                 (let [rich (frame/resolve-contributions strip [hot] opts)
+                       dense (frame/resolve-contributions strip [hot] (assoc opts :include-values? false :compact-values? true))]
+                   (is (= (red rich) (red dense)))
+                   (red rich)))
+        hdr {:spill 1 :radius 0.35 :white-mix 0 :spill-white-mix 0}]
+    ;; Linear weights at 0.1, 0.2 and 0.3 m are 5/7, 3/7 and 1/7 of the 0.21
+    ;; excess: 0.15, 0.09 and 0.03 of red. The pixel at 0.4 m is outside.
+    (is (= [0 8 23 38 255 38 23 8 0] (render {:hdr hdr})))
+    (is (= [0 0 0 0 255 0 0 0 0] (render {:hdr (assoc hdr :spill 0)})))
+    (is (= [0 0 0 0 255 0 0 0 0] (render {:hdr {}})) "neutral HDR only clamps")
+    (testing "quadratic and authored curves fall off faster or hold at the source"
+      ;; Squared weights 25/49, 9/49 and 1/49.
+      (is (= [0 1 10 27 255 27 10 1 0] (render {:hdr (assoc hdr :falloff :quadratic)})))
+      ;; Authored weights 1, 0.819 and 0.286: full strength out to 0.3 of the radius.
+      (is (= [0 15 44 54 255 54 44 15 0]
+             (render {:hdr (assoc hdr :falloff [[0 1] [0.3 1] [0.6 0.8] [1 0]])}))))
+    (testing "scope limits receivers to the selected segment"
+      (is (= [0 0 0 38 255 38 0 0 0]
+             (render {:hdr (assoc hdr :fixture-ids [:px-3 :px-4 :px-5])}))))))
+
+(defn- unique-curve [i] [[0 1] [(/ (inc i) 2000.0) 0.5] [1 0]])
+
+(deftest curve-cache-is-bounded-and-a-hit-skips-revalidation
+  (let [cache @#'hdr/compiled-curves
+        fresh (unique-curve 999)]
+    (testing "a miss at capacity evicts one curve rather than emptying the cache"
+      (doseq [i (range (+ 40 hdr/max-compiled-curves))] (hdr/falloff-weight (unique-curve i)))
+      (is (<= (.size cache) hdr/max-compiled-curves))
+      (hdr/falloff-weight fresh)
+      (is (= hdr/max-compiled-curves (.size cache)))
+      (is (.containsKey cache fresh)))
+    (testing "a compiled curve is valid without walking its points again"
+      (with-redefs [hdr/falloff-curve? (fn [_] (throw (ex-info "structural check repeated" {})))]
+        (is (= {:falloff fresh} (hdr/validate! {:falloff fresh})))
+        (is (identical? (.get cache fresh) (hdr/compile! {:falloff fresh})))))))
+
+(deftest a-frame-compiles-its-falloff-once-and-carries-it-to-every-receiver
+  (let [curve [[0 1] [0.4 1] [0.6 0.25] [1 0]]
+        calls (atom 0)
+        weight hdr/falloff-weight
+        blocks [(block (row :source :color [1.21 0 0]) (row :near :color [1.3 0 0]) (row :far :color [1.1 0 0]))]
+        opts {:hdr {:spill 1 :radius 1 :falloff curve :white-mix 0 :spill-white-mix 0}}
+        expected (bytes-of (frame/resolve-contributions rig blocks opts))]
+    (with-redefs [hdr/falloff-weight (fn [f] (swap! calls inc) (weight f))]
+      (doseq [o [opts (assoc opts :include-values? false :compact-values? true)]]
+        (reset! calls 0)
+        (is (= expected (bytes-of (frame/resolve-contributions rig blocks o))))
+        (is (= 1 @calls) "three spilling sources share the falloff compiled at validation"))
+      (reset! calls 0)
+      (is (= expected (bytes-of ((:pack (frame/prepare-movement-frame rig blocks (assoc opts :compact-values? true))) {}))))
+      (is (= 1 @calls)))))
+
+(deftest blacked-out-heads-stay-dark-after-composition-and-spill
+  (let [base (block (row :source :color [1.6 0 0]) (row :near :color [0 0 0.5]) (row :far :color [0 0.4 0]))
+        later (block (row :near :dimmer 1.0) (row :near :color [0 1 0]))
+        hdr {:spill 1 :radius 1 :white-mix 0 :spill-white-mix 0}]
+    (testing "without the mask, a later write and spilled light reach the near head"
+      (is (not-every? zero? (subvec (native-and-rich [base later] {:hdr hdr}) 3 6))))
+    (testing "a blacked-out head is dark whatever was composed or spilled onto it"
+      (let [out (native-and-rich [base later] {:hdr hdr :blackout-ids #{:near}})]
+        (is (= [0 0 0] (subvec out 3 6)))
+        (is (= (subvec (native-and-rich [base later] {:hdr hdr}) 0 3) (subvec out 0 3)) "The source is untouched")
+        (is (pos? (nth out 7)) "The far head still receives spill")))
+    (testing "a physical dimmer and its emitters both close, on the plain path too"
+      (let [p (frame/compile-patch [{:id :par :address 1 :universe 1 :channels {:dimmer 1 :red 2 :green 3 :blue 4 :white 5 :strobe 6}}])
+            rows [(row :par :dimmer 1.0) (row :par :color [0.5 0.4 0.3]) (row :par :white 0.6) (row :par :strobe 0.3)]
+            render #(mapv (fn [b] (bit-and 255 b)) (take 6 (get-in (frame/resolve-frame p rows %) [:universes 1])))]
+        (is (= [0 0 0 0 0 77] (render {:blackout-ids [:par]})) "Strobe is not emission")
+        (is (= (render {}) (render {:blackout-ids [:elsewhere]})) "An unknown ID is ignored")
+        (is (= (render {:blackout-ids [:par]}) (render {:blackout-ids [:par] :include-values? false})))
+        (is (thrown? clojure.lang.ExceptionInfo (frame/resolve-frame p rows {:blackout-ids :par})))))))
+
+(deftest a-blacked-out-head-casts-no-spill-and-unlisted-channels-pass-as-under-blackout
+  (let [hot (block (row :source :color [1.6 0 0]) (row :near :color [0 0 0.1]))
+        hdr {:spill 1 :radius 1 :white-mix 0 :spill-white-mix 0}
+        lit (native-and-rich [hot] {:hdr hdr})
+        masked (native-and-rich [hot] {:hdr hdr :blackout-ids #{:source}})]
+    (is (pos? (nth lit 3)) "Unmasked, the source spills red onto the near head")
+    (is (= [0 0 0] (subvec masked 0 3)))
+    (is (= [0 0 26] (subvec masked 3 6)) "Masked, it spills nothing: the near head keeps only its own blue"))
+  (let [p (frame/compile-patch [{:id :odd :address 1 :universe 1 :channels {:dimmer 1 :red 2 :green 3 :blue 4 :indigo 5}}])
+        rows [(row :odd :dimmer 1.0) (row :odd :color [0.4 0.4 0.4]) (row :odd :indigo 0.6)]
+        bytes #(mapv (fn [b] (bit-and 255 b)) (take 5 (get-in (frame/resolve-frame p rows %) [:universes 1])))]
+    (is (= (bytes {:blackout? true}) (bytes {:blackout-ids [:odd]})) "The mask matches the global blackout byte for byte")
+    (is (= [0 0 0 0 153] (bytes {:blackout-ids [:odd]})) "An unlisted emitter-like channel passes raw under both")))
