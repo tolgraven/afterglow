@@ -4,7 +4,7 @@
   and settle its receipt before processing another input or invalidation."
   (:require [afterglow.control.bounded :as bounded]
             [afterglow.time :as time])
-  (:import (java.math BigDecimal RoundingMode)))
+  (:import (java.math BigDecimal BigInteger RoundingMode)))
 
 (defn new-state
   "Create a queue with bounded pending launches, outstanding decisions, and
@@ -73,15 +73,33 @@
   (let [value (rationalize value)]
     (if (integer? value) (bigint value) value)))
 
+(defn- beat-decimal [beat]
+  (if (ratio? beat)
+    (let [denominator (bigdec (denominator beat))
+          ;; IEEE double midpoints are dyadic with denominators up to
+          ;; 2^1075. This scale preserves ties and cannot cross one.
+          scale (int (max 1075 (+ 324 (.precision denominator))))]
+      (.divide (bigdec (numerator beat)) denominator scale RoundingMode/DOWN))
+    (bigdec beat)))
+
+(defn beat-double
+  "Publish a numeric beat as a double. An exact ratio rounds directly to the
+  nearest double with ties to even, matching the cue-grid boundaries. Numeric
+  coordinates can underflow to zero or overflow to infinity."
+  [beat]
+  (if (ratio? beat)
+    (let [^BigInteger numerator (numerator beat)
+          ^BigInteger denominator (denominator beat)]
+      ;; Exact operands let IEEE division round only once.
+      (if (and (<= (.bitLength numerator) 53)
+               (<= (.bitLength denominator) 53))
+        (/ (double numerator) (double denominator))
+        (.doubleValue ^BigDecimal (beat-decimal beat))))
+    (double beat)))
+
 (defn- boundary-coordinates [beat]
-  (let [decimal (if (ratio? beat)
-                  (let [denominator (bigdec (denominator beat))
-                        ;; IEEE double midpoints are dyadic with denominators up to
-                        ;; 2^1075. This scale preserves ties and cannot cross one.
-                        scale (int (max 1075 (+ 324 (.precision denominator))))]
-                    (.divide (bigdec (numerator beat)) denominator scale RoundingMode/DOWN))
-                  (bigdec beat))]
-    {:exact beat :double (.doubleValue ^BigDecimal decimal) :float (.floatValue ^BigDecimal decimal)}))
+  (let [^BigDecimal decimal (beat-decimal beat)]
+    {:exact beat :double (.doubleValue decimal) :float (.floatValue decimal)}))
 
 (defn- compare-beat [beat boundary]
   ;; A transport reported as a float can land exactly on a recurring fraction
@@ -91,7 +109,8 @@
     (instance? Float beat) (compare beat (:float boundary))
     :else (compare (exact beat) (:exact boundary))))
 
-(defn- grid-boundary [grid {:keys [beat meter grid-origin-beat] :or {grid-origin-beat 0}}]
+(defn- grid-boundary
+  [grid {:keys [beat meter grid-origin-beat] :or {grid-origin-beat 0}} coordinates]
   (when-not (and (empty? (time/validate-duration grid))
                  (not (contains? grid :ms)) (pos? (val (first grid)))
                  (time/finite-number? grid-origin-beat))
@@ -106,14 +125,45 @@
         quotient (quot offset interval)
         floor (if (< offset (* quotient interval)) (dec quotient) quotient)
         lower (+ origin (* floor interval))
-        lower-boundary (boundary-coordinates lower)
+        lower-boundary (coordinates lower)
         boundary (if (pos? (compare-beat beat lower-boundary))
-                   (boundary-coordinates (+ lower interval)) lower-boundary)]
+                   (coordinates (+ lower interval)) lower-boundary)]
     (when-not (time/finite-number? (:double boundary))
       (fail! :invalid-grid "Grid boundary exceeds finite beat range"))
     {:grid-info {:meter meter :grid-origin-beat grid-origin-beat :interval-beats interval
                  :due-beat (:exact boundary)}
      :boundary boundary}))
+
+(defn- clock-grid-boundary [grid clock]
+  (when-not (time/finite-number? (:beat clock))
+    (fail! :invalid-clock "Clock requires a finite beat"))
+  (let [coordinates (if (instance? Float (:beat clock))
+                      boundary-coordinates
+                      (fn [beat] {:exact beat :double (beat-double beat)}))]
+    (grid-boundary grid clock coordinates)))
+
+(defn next-grid-beat
+  "Return the published double of the grid boundary at or after the clock's beat.
+  Grid takes one positive :beats, :bars, or :phrases interval. The clock takes
+  the authoritative finite :beat, an optional :meter, and an optional finite
+  :grid-origin-beat (default zero). Integer, ratio, and decimal beats compare
+  exactly. Double and Float samples compare to the boundary rounded to their
+  own precision, so a sample on the published line selects that line.
+  An optional nonnegative integer advances that many whole grid intervals
+  from the selected boundary before publishing the result."
+  ([grid clock]
+   (get-in (clock-grid-boundary grid clock) [:boundary :double]))
+  ([grid clock intervals-after]
+   (when-not (and (integer? intervals-after) (not (neg? intervals-after)))
+     (fail! :invalid-grid "Offset requires a nonnegative whole number of grid intervals"))
+   (let [{:keys [boundary grid-info]} (clock-grid-boundary grid clock)]
+     (if (zero? intervals-after)
+       (:double boundary)
+       (let [beat (+' (:exact boundary) (*' intervals-after (:interval-beats grid-info)))
+             published (beat-double beat)]
+         (when-not (Double/isFinite published)
+           (fail! :invalid-grid "Grid boundary exceeds finite beat range"))
+         published)))))
 
 (defn- reject [state command-id reason]
   {:state state :due [] :receipt {:command-id command-id :status :rejected :reason reason}})
@@ -160,7 +210,8 @@
                                          (every? time/finite-number? (vals (select-keys raw [:time-ms :beat]))))
                              (fail! :invalid-raw-time "Raw timing must supply finite coordinates"))
                            (select-keys raw [:time-ms :beat])))
-               {:keys [grid-info boundary]} (when-not (= grid :off) (grid-boundary grid clock))
+               {:keys [grid-info boundary]} (when-not (= grid :off)
+                                                (grid-boundary grid clock boundary-coordinates))
                result (merge {:command-id id :clock-epoch (:clock-epoch state) :order (:next-order state)
                               :status :pending :mode (get-in command [:launch :mode] :persistent)
                               :grid grid :raw raw :requested-at at} grid-info)

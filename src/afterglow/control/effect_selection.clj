@@ -28,6 +28,17 @@
 (defn- suppression [solo-active? soloed? muted?]
   (cond muted? :mute (and solo-active? (not soloed?)) :solo))
 
+(defn- instance-status [solo? instance]
+  (let [soloed? (selected? instance :solo)
+        muted? (selected? instance :mute)]
+    {:soloed? soloed? :muted? muted? :suppressed-by (suppression solo? soloed? muted?)}))
+
+(defn status-for-instance
+  "Committed Solo, Mute and suppression state for one live instance."
+  [model id]
+  (when-let [instance (get-in model [:instances id])]
+    (instance-status (solo-active? (vals (:instances model))) instance)))
+
 (defn suppressed-instance-ids
   "IDs whose output is gated among the instances participating in this frame."
   [instances]
@@ -131,12 +142,8 @@
   ([model instances]
    (let [solo? (solo-active? instances)
          rows (mapv (fn [instance]
-                      (let [soloed? (selected? instance :solo)
-                            muted? (selected? instance :mute)
-                            layer (layer-id instance)]
-                        (cond-> {:id (:id instance) :soloed? soloed? :muted? muted?
-                                 :suppressed-by (suppression solo? soloed? muted?)}
-                          layer (assoc :layer-id layer))))
+                      (cond-> (assoc (instance-status solo? instance) :id (:id instance))
+                        (layer-id instance) (assoc :layer-id (layer-id instance))))
                     instances)
          layers (group-by :layer-id rows)
          layer-ids (into [] (comp (keep :layer-id) (distinct)) rows)]

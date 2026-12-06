@@ -365,9 +365,16 @@
     (when (unique-indices? target-indices)
       (let [opacities (double-array (count target-ids))
             opacity (double opacity)]
-        (dotimes [row (alength opacities)]
-          (aset opacities row (* opacity (double (get weights (nth target-ids row) 0)))))
-        (assoc-in (dissoc block :native-layer) [:compiled ::opacities] opacities)))))
+        (loop [row 0]
+          (if (= row (alength opacities))
+            (assoc-in (dissoc block :native-layer) [:compiled ::opacities] opacities)
+            (let [weight (double (get weights (nth target-ids row) 0))
+                  effective (* opacity weight)]
+              ;; A positive weight still selects the row for validation even
+              ;; if its effective opacity underflows.
+              (when (or (zero? weight) (pos? effective))
+                (aset opacities row effective)
+                (recur (inc row))))))))))
 
 (defn- masked-assignments [block weights opacity]
   (loop [remaining (seq (:assignments block)), seen (transient #{}), output (transient [])]
@@ -390,9 +397,6 @@
              (recur (next remaining) (into seen columns))))
       true)))
 
-(defn- packed-factor? [x]
-  (or (double? x) (float? x) (integer? x)))
-
 (defn- direct-group [blocks]
   (let [members (ordered-members blocks)
         ordered (vec (mapcat (fn [member] (check-member! member) member) members))
@@ -404,7 +408,7 @@
 
         (or (zero? opacity) (empty? target-weights)) []
 
-        (and (packed-factor? opacity) (every-weight? packed-factor? target-weights)
+        (and (typed/packed-factor? opacity) (every-weight? typed/packed-factor? target-weights)
              (or (= 1 (count ordered)) (independent-columns? ordered)))
         (let [masked (mapv (fn [block]
                              ((if (= :batch (:kind block)) masked-batch masked-assignments)
@@ -423,35 +427,44 @@
 
 (defn- typed-group
   "The typed colour plan for a group, or {::typed/fallback reason} when it
-  needs the general path. A plan needs one member with at most one typed
-  :color batch, explicit or written targets, packed opacities and a
-  colour-only transform program."
-  [high? blocks]
+  needs the general path. A plan needs one member with at most one colour
+  batch or a packable assignment block, explicit or written targets,
+  packed opacities and a colour-only transform program."
+  [high? blocks ctx]
   (let [members (ordered-members blocks)]
     (if (not= 1 (count members))
       {::typed/fallback :members}
       (let [member (first members)
             {:keys [source native-layer] :as first-block} (first member)
-            {:keys [transforms targets inherit-backdrop? opacity target-weights] :or {opacity 1}} native-layer
+            {:keys [transforms targets inherit-backdrop? opacity member-opacity target-weights]
+             :or {opacity 1 member-opacity 1}} native-layer
             batches (filterv #(= :batch (:kind %)) member)
-            compiled (:compiled (first batches))]
+            compiled (:compiled (first batches))
+            assignments (when (and (= :assignments (:kind first-block)) (nil? (next member)))
+                          (not-empty (:assignments first-block)))]
         (cond
-          (not (and (<= (count batches) 1)
-                    (every? #(or (= :batch (:kind %)) (and (= :assignments (:kind %)) (empty? (:assignments %)))) member)
-                    (or (nil? compiled) (= [:color] (mapv :attribute (:columns compiled))))
-                    (nil? (::opacities compiled))))
+          (not (or assignments
+                   (and (<= (count batches) 1)
+                        (every? #(or (= :batch (:kind %)) (and (= :assignments (:kind %)) (empty? (:assignments %)))) member)
+                        (or (nil? compiled) (= [:color] (mapv :attribute (:columns compiled))))
+                        (nil? (::opacities compiled)))))
           {::typed/fallback :member-writes}
 
           (or (some? targets) inherit-backdrop?) {::typed/fallback :previous-targets}
 
-          (not (and (packed-factor? opacity)
-                    (or (nil? target-weights) (every-weight? packed-factor? target-weights))))
+          (not (and (typed/packed-factor? opacity)
+                    (typed/colour-opacity? (some? assignments) member-opacity)
+                    (or (nil? target-weights) (every-weight? typed/packed-factor? target-weights))))
           {::typed/fallback :exact-opacity}
 
           :else
           (if-let [program (typed/program transforms #(evaluate high? % {}))]
-            {:descriptor native-layer :batch compiled :program program :source source
-             :gain (::hdr/member-gain first-block) :gain-target? (::hdr/gain-target? first-block)}
+            (let [batch (if assignments (typed/assignment-batch assignments ctx) compiled)]
+              (if (and assignments (nil? batch))
+                {::typed/fallback :member-writes}
+                {:descriptor native-layer :batch batch :program program :source source
+                 :packed-assignments? (some? assignments)
+                 :gain (::hdr/member-gain first-block) :gain-target? (::hdr/gain-target? first-block)}))
             {::typed/fallback :program}))))))
 
 (defn- typed-stream
@@ -462,12 +475,14 @@
   (let [plans (reduce-kv (fn [m id group]
                            (if (some? (planned id))
                              m
-                             (let [plan (typed-group high? group)]
+                             (let [plan (typed-group high? group ctx)]
                                (if-let [reason (::typed/fallback plan)] (reduced reason) (assoc m id plan)))))
                          {} groups)]
     (if (keyword? plans)
       plans
-      (let [out (reduce-kv
+      (let [ctx (cond-> ctx
+                  (some :packed-assignments? (vals plans)) (assoc :packed-assignments? true))
+            out (reduce-kv
                  (fn [out i {:keys [native-layer] :as block}]
                    (cond
                      (nil? native-layer) (conj out block)

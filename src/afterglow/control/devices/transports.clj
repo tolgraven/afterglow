@@ -311,6 +311,24 @@
           (.setColor graphics (Color. 105 192 236))
           (.draw graphics trace))))))
 
+(defn draw-effect-selection!
+  "Draw the committed selection status on a Push 2 display header."
+  [^BufferedImage image {:keys [effect-selection cue effect]}]
+  (let [{:keys [soloed? muted? suppressed-by]} effect-selection]
+    (when (or soloed? muted? (= :solo suppressed-by))
+      (let [graphics (.createGraphics image)
+            title (str (or (:name cue) (:name effect) "Effect"))
+            status (str (subs title 0 (min 28 (count title)))
+                        (when soloed? " · Solo") (when muted? " · Mute")
+                        (when (= :solo suppressed-by) " · Excluded by Solo"))]
+        (try
+          (.setRenderingHint graphics RenderingHints/KEY_TEXT_ANTIALIASING RenderingHints/VALUE_TEXT_ANTIALIAS_ON)
+          (.setFont graphics (Font. "SansSerif" Font/BOLD 15))
+          (.setColor graphics (if muted? (Color. 255 195 178) (Color. 232 213 148)))
+          (.drawString graphics status (- (.getWidth image) 16 (.stringWidth (.getFontMetrics graphics) status)) 52)
+          (finally (.dispose graphics))))))
+  image)
+
 (defn render-view!
   "Render a shared Push display view into an owned BufferedImage. This AWT
   boundary is independently testable headlessly; it does not send a frame."
@@ -345,7 +363,7 @@
       (doseq [[index label] (map-indexed vector (take 8 (:labels view)))]
         (.setColor graphics (Color. 160 170 184))
         (.drawString graphics (subs (str label) 0 (min 12 (count (str label)))) (+ 8 (* cell index)) (- height 15)))
-      image
+      (draw-effect-selection! image view)
       (finally (.dispose graphics)))))
 
 (defonce ^:private wayang-owner (atom nil))

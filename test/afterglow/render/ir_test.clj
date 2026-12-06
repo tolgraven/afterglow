@@ -37,6 +37,50 @@
   (is (= 0.75 (ir/evaluate {:op :fract :args [(c -0.25)]} {})))
   (is (= [0.5 1.0] (ir/evaluate {:op :sqrt :args [(c [0.25 1.0])]} {}))))
 
+(deftest fixed-arity-operations-preserve-exact-values-and-broadcasts
+  (doseq [[op operands expected] [[:subtract [[1/3 -0.75M]] [-1/3 0.75M]]
+                                  [:divide [5 [2 3]] [5/2 5/3]]
+                                  [:divide [[5 7 9] 2] [5/2 7/2 9/2]]
+                                  [:clamp [1/2 [0 1/4 3/4] [1/4 3/4 1]] [1/4 1/2 3/4]]
+                                  [:pow [2 [0 1 2 3]] [1.0 2.0 4.0 8.0]]
+                                  [:mix [[0.0 4.0] 8.0 0.25] [2.0 5.0]]]]
+    (let [expression {:op op :args (mapv c operands)}]
+      (is (= expected (ir/evaluate expression {})) (pr-str expression)))))
+
+(deftest fixed-arity-operands-are-read-once-in-source-order
+  (let [left {:op :param :key :left}
+        right {:op :param :key :right}
+        fraction {:op :param :key :fraction}]
+    (doseq [[expression values expected reads]
+            [[{:op :divide :args [left right]}
+              {:left 5 :right 2} 5/2 [:left :right]]
+             [{:op :mix :args [left (assoc right :type :vec3) fraction]}
+              {:left 4.0 :right [0.0 4.0 8.0] :fraction 0.25} [3.0 4.0 5.0] [:left :right :fraction]]]]
+      (let [accesses (atom [])
+            params (proxy [java.util.AbstractMap] []
+                     (entrySet [] (.entrySet ^java.util.Map values))
+                     (containsKey [key] (contains? values key))
+                     (get [key]
+                       (swap! accesses conj key)
+                       (get values key)))]
+        (is (= expected (ir/evaluate expression {:params params})))
+        (is (= reads @accesses))))))
+
+(deftest broadcast-faults-preserve-operand-order-and-path
+  (let [evaluate (ir/compile-expression {:op :clamp
+                                        :args [(c [0.0 0.0])
+                                               {:op :param :key :lower :type :vec2}
+                                               {:op :param :key :upper}]})]
+    (doseq [[params path message details]
+            [[{} [:args 1] "Missing expression parameter" {:key :lower}]
+             [{:lower [0.0 2.0]} [:args 2] "Missing expression parameter" {:key :upper}]
+             [{:lower [0.0 2.0] :upper 1.0} [] "Clamp lower bound exceeds upper bound" {}]]]
+      (let [error (try (evaluate {:params params}) nil
+                       (catch clojure.lang.ExceptionInfo error error))]
+        (is (= message (ex-message error)))
+        (is (= (merge {:type ::ir/invalid-expression :path path :message message} details)
+               (ex-data error)))))))
+
 (deftest partial-maximum-blend-uses-the-same-arithmetic-for-scalar-and-packed-results
   (doseq [[prior incoming] [[(c 0.75) (c 0.25)]
                             [(c [0.75 0.25]) (c 0.5)]
