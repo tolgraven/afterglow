@@ -228,6 +228,14 @@
          (catch clojure.lang.ExceptionInfo error
            (reject state id (get (ex-data error) :quantization/error :invalid-grid))))))))
 
+(defn- compare-due-entries [left right]
+  (let [left (:receipt left)
+        right (:receipt right)
+        beat-order (compare (:due-beat left) (:due-beat right))]
+    (if (zero? beat-order)
+      (compare (:order left) (:order right))
+      beat-order)))
+
 (defn tick
   "Return due decisions once, in due beat order and then admission order. A
   paused transport holds queued launches. Ordinary sampled progress may cross
@@ -243,7 +251,7 @@
           capacity (- (:pending-limit state) (count (:dispatched state)))
           due (->> (vals (:pending state))
                    (filter #(not (neg? (compare-beat (:beat at) (:boundary %)))))
-                   (sort-by (juxt #(get-in % [:receipt :due-beat]) #(get-in % [:receipt :order])))
+                   (sort compare-due-entries)
                    (take capacity))]
       (reduce (fn [{:keys [state due]} entry]
                 (let [[state decision] (dispatch state entry at)]

@@ -166,6 +166,18 @@
     (is (= (first receipts) (:receipt (quantization/admit queue first-request admission-clock))))
     (is (= (first receipts) (:receipt (quantization/settle queue :first admission-clock false))))))
 
+(deftest dispatches-mixed-due-beats-in-admission-order-within-each-beat
+  (let [requests (map-indexed (fn [i grid] (launch (str i) {:beats grid}))
+                              (take 12 (cycle [1 1/4 1/2])))
+        committed (reduce (fn [state request]
+                            (:state (quantization/admit state request (clock 3.1 10))))
+                          (quantization/new-state) requests)
+        {:keys [due state]} (quantization/tick committed (clock 4 460))]
+    (is (= ["1" "4" "7" "10" "2" "5" "8" "11" "0" "3" "6" "9"]
+           (mapv :command-id due)))
+    (is (= (vec (mapcat #(repeat 4 %) [13/4 7/2 4])) (mapv :due-beat due)))
+    (is (empty? (:pending state)))))
+
 (deftest release-and-stop-before-due
   (let [initial (quantization/new-state)
         request (assoc-in (launch :held {:beats 1}) [:command :launch :mode] :held)
