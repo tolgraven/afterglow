@@ -130,9 +130,15 @@ Colour modifiers such as the keyhole bloom, the colour guard and the
 darkening sparkle usually cover a whole pixel rig. The renderer composes such
 a group from typed colour columns when all of these hold:
 
-- The group has one member, with at most one typed batch, whose only column
-  is `:color`. A transform-only member over explicit `:target-ids` also
-  qualifies.
+- The group has one member. It can supply a single typed colour column, a
+  single block of eligible colour assignments, or just a transform over
+  explicit `:target-ids`.
+- An eligible assignment has exactly `:target-id`, `:attribute :color`,
+  `:blend` and `:value`. Each row targets a different colour-capable head,
+  uses the same supported blend and provides three finite doubles within
+  that head's colour range. The renderer packs those rows in target order.
+  Exact opacities or backdrop values requiring Clojure's numeric semantics
+  keep the frame on the general path.
 - Every transform writes `:color` with `:multiply`, `:rotate-hue`,
   `:color-grade` or `:color-guard`. Their operands are `:previous`,
   `:incoming` or `:field` colour reads, or literals. A read's default must
@@ -179,7 +185,7 @@ so the typed path defers to it.
 
 Every array belongs to one call. After setup, the loop over heads allocates
 nothing. The output batch's values are fresh and never written after return.
-On 2,048 RGB pixels, a single colour modifier now adds no measurable time to
+In the compact-input benchmark on 2,048 RGB pixels, a single colour modifier added no measurable time to
 the median show tick: -0.10 to 0.13 ms. The general path added 22 to 28 ms.
 The colour guard with the darkening sparkle adds 0.63 ms, down from 56.8 ms.
 The companion Tolglow benchmark `tolglow.perf.pixel-modifiers` measures this

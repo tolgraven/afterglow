@@ -5,6 +5,7 @@
             [afterglow.control.codecs.push-3 :as codec]
             [afterglow.control.codecs.mpe :as mpe-codec]
             [afterglow.control.devices.encoder-gesture :as encoder-gesture]
+            [afterglow.control.devices.held-pad-overlay :as held-overlay]
             [afterglow.control.edit-history :as history]
             [afterglow.control.devices.mpe :as mpe]
             [afterglow.control.devices.push-cue-gesture :as gesture]
@@ -81,7 +82,7 @@
                  :encoder-component-targets
                  :temporary-release-tails :temporary-release-time-ms :pad-overlay :pad-overlay-pads
                  :pad-overlay-generation :pad-overlay-frame :pad-overlay-projection :pad-overlay-presented
-                 :pad-overlay-encoder)
+                 :pad-overlay-encoder :pad-overlay-host-target :pad-overlay-held-targets)
          :pads {} :holds {} :buttons #{} :dedicated-modifier-down? false :touches #{}
          :selected-instance nil :selected-cue nil :selection-token nil :shift-patch nil :last-display nil))
 
@@ -268,6 +269,26 @@
     (cond-> (update state :buttons (if down? conj disj) id)
       (and (not down?) (= :shift (get-in options [:button-bindings id]))) (dissoc :shift-patch))))
 
+(def ^:private selection-actions
+  {:effect-selection/solo :solo :effect-selection/mute :mute})
+
+(defn- default-selection-bindings [{:keys [button-bindings layout effect-selection? effect-selection-reserved-buttons
+                                           temporary-encoder-modifier] :as options}]
+  (if (and (not (false? effect-selection?)) (map? (get options :button-bindings {})))
+    (reduce-kv (fn [configured action id]
+                 (let [address (get-in layout [:buttons id])]
+                   (cond-> configured
+                     (and address (not (#{shift-address accent-address} address))
+                          (not= id temporary-encoder-modifier)
+                          (not= id (get-in options [:pad-overlay :host-button]))
+                          (not (contains? effect-selection-reserved-buttons id))
+                          (not (contains? (::mpe-members options) (:channel address)))
+                          (not (contains? button-bindings id))
+                          (not (some #{action} (vals button-bindings))))
+                     (assoc-in [:button-bindings id] action))))
+               options selection-actions)
+    options))
+
 (defn- button [options state event model]
   (let [id (:control-id event) down? (:pressed? event)
         previously-down? (contains? (:buttons state) id)
@@ -279,6 +300,9 @@
         (case action
         :blackout {:state state :commands [{:op :blackout/set :value (not (:blackout? model))}]}
         :transport {:state state :commands [{:op :transport/set :transport {:playing? (not (get-in model [:transport :playing?]))}}]}
+        (:effect-selection/solo :effect-selection/mute)
+        (let [command (push-view/effect-selection-command state model (selection-actions action) (shift-held? options state))]
+          (cond-> {:state state} command (assoc :commands [command])))
         :target-picker {:state (targets/toggle state (:target-search options) model)}
         :page-left {:state (if (:target-picker state) (targets/page state -1) (assoc state :origin [(max 0 (- x 8)) y]))}
         :page-right {:state (if (:target-picker state) (targets/page state 1) (assoc state :origin [(+ x 8) y]))}
@@ -362,7 +386,7 @@
 (defn- browse-overlay [state selection generation]
   (-> state
       (assoc :pad-overlay selection :pad-overlay-generation generation)
-      (dissoc :pad-overlay-frame :pad-overlay-presented :pad-overlay-encoder)))
+      (dissoc :pad-overlay-frame :pad-overlay-presented :pad-overlay-encoder :pad-overlay-host-target)))
 
 (defn- overlay-encoder [{:keys [pad-overlay layout encoder-bindings]} underlying
                         state {:keys [control-id pressed?] :as event} model envelope]
@@ -388,13 +412,19 @@
 
       :else result)))
 
-(defn- overlay-transition [{:keys [pad-overlay button-bindings]}
+(defn- overlay-transition [{:keys [pad-overlay button-bindings layout]}
                            state event model envelope]
   (let [selection (:pad-overlay state)
-        change ((:input pad-overlay) selection event model
-                {:presented (:pad-overlay-presented state)
-                 :selected-instance (:selected-instance state)
-                 :record? (some #(= :variation/record (button-bindings %)) (:buttons state))})
+        open-held? (and (nil? selection) (= :host/overlay-toggle (:action event)))
+        context (cond-> {:presented (:pad-overlay-presented state)
+                         :selected-instance (:selected-instance state)
+                         :record? (some #(= :variation/record (button-bindings %)) (:buttons state))}
+                  (:host-button pad-overlay) (assoc :held-targets (held-overlay/held-targets state model)
+                                                    :pad-positions (vec (sort-by (juxt second first) (keys (:pads layout))))))
+        response ((:input pad-overlay) selection event model context)
+        host-target (if open-held? (get (:held-targets context) (:hold-encoder response))
+                        (:pad-overlay-host-target state))
+        change (when (or (not open-held?) (and host-target (:state response))) response)
         next-selection (:state change selection)
         prior (:pad-overlay-projection state)
         next-projection (when (and (not= selection next-selection) next-selection
@@ -409,7 +439,8 @@
                          :else
                          (cond-> (browse-overlay state next-selection (:command-id envelope))
                            (and next-selection (:pad-overlay-encoder state))
-                           (assoc :pad-overlay-encoder (:pad-overlay-encoder state))))
+                           (assoc :pad-overlay-encoder (:pad-overlay-encoder state))
+                           (and next-selection host-target) (assoc :pad-overlay-host-target host-target)))
                 :commands (mapv #(merge % (select-keys envelope [:show-id :epoch])) (:commands change))}
         owner (when (:encoder-sample? change)
                 (encoder-gesture/active state (:pad-overlay-encoder state)))]
@@ -431,6 +462,26 @@
                                event model envelope)
                    :state state))))
 
+(defn- held-overlay-touch [{:keys [encoder-bindings] :as options} underlying state
+                           {:keys [control-id pressed?] :as event} model envelope]
+  (let [owned-lift? (and (not pressed?) (= control-id (get-in state [:pad-overlay-host-target :encoder])))
+        result (if (get-in options [:pad-overlay :open-encoder])
+                 (overlay-encoder options underlying state event model envelope)
+                 (underlying state event model envelope))
+        next-state (:state result)
+        owner (encoder-gesture/active next-state control-id)
+        binding (get encoder-bindings control-id)
+        target (when (and (contains? (:touches next-state) control-id)
+                          (not= :temporary (get-in next-state [:encoder-touch-modes control-id])))
+                 (or owner (get-in next-state [:encoder-component-targets control-id])
+                     (when (and (zero? (or (:component binding) 0))
+                                (numeric-parameter model (:selected-instance state) (:param binding)))
+                       {:instance-id (:selected-instance state) :param (:param binding)})))]
+    (update result :state
+            (fn [state]
+              (cond-> (held-overlay/remember-touch state control-id pressed? target owner)
+                owned-lift? (browse-overlay nil (:command-id envelope)))))))
+
 (defn- overlay-input [{:keys [button-bindings pad-overlay encoder-bindings] :as options} underlying
                       state {:keys [type control-id gesture-key pressed?] :as event}
                       model envelope]
@@ -438,6 +489,9 @@
         captured (:pad-overlay-pads state)
         action (get button-bindings control-id)]
     (cond
+      (and (= :encoder-touch type) (:host-button pad-overlay))
+      (held-overlay-touch options underlying state event model envelope)
+
       (and (= :encoder-touch type) (:open-encoder pad-overlay))
       (overlay-encoder options underlying state event model envelope)
 
@@ -457,7 +511,7 @@
 
       (and (= :pad type) pressed? active? (not (live-pad? state gesture-key)))
       (let [state (update state :pad-overlay-pads (fnil conj #{}) gesture-key)]
-        (if (and (:pad-overlay-presented state)
+        (if (and (:pad-overlay-presented state) (held-overlay/live? state model)
                  (some #(= control-id (:position %)) (get-in state [:pad-overlay-frame :display :cells])))
           (overlay-transition options state {:type :pad :position control-id} model envelope)
           {:state state}))
@@ -466,11 +520,22 @@
       (= :mono-pressure type)
       (overlay-mono-input underlying state event model envelope)
 
+      (and (= :button type) (= control-id (:host-button pad-overlay)))
+      (let [edge? (and pressed? (not (contains? (:buttons state) control-id)))
+            state (set-held-button options state control-id pressed?)]
+        (if (and edge? (not (:target-picker state))
+                 (if active?
+                   (and (:pad-overlay-host-target state) (:pad-overlay-presented state)
+                        (held-overlay/live? state model))
+                   (seq (held-overlay/held-targets state model))))
+          (overlay-transition options state (held-overlay/button-event control-id) model envelope)
+          {:state state}))
+
       (and (= :button type) (variation-actions action))
       (let [edge? (and pressed? (not (contains? (:buttons state) control-id)))
             state (set-held-button options state control-id pressed?)]
         (if (and edge? (not (:target-picker state))
-                 (nil? (:pad-overlay-encoder state))
+                 (nil? (:pad-overlay-encoder state)) (nil? (:pad-overlay-host-target state))
                  (or (= :variation/cycle action) (:pad-overlay-presented state))
                  ;; A second cycle during closing must wait for the live view.
                  (or (not active?) (:pad-overlay state)))
@@ -497,8 +562,9 @@
       state)))
 
 (defn- with-pad-overlay [{:keys [input reset-model stale-input] :as profile}
-                         {:keys [button-bindings] :as options}]
-  (let [overlay-button? #(variation-actions (button-bindings %))]
+                         {:keys [button-bindings pad-overlay] :as options}]
+  (let [host-button (:host-button pad-overlay)
+        overlay-button? #(or (= host-button %) (variation-actions (button-bindings %)))]
     (-> profile
         (update-in [:capabilities :controls] conj :pad-overlay)
         (assoc :input (partial overlay-input options input)
@@ -509,6 +575,7 @@
                               (cond-> (assoc (reset-model state)
                                              :pad-overlay-pads (:pad-overlay-pads state)
                                              :buttons (into #{} (filter overlay-button?) (:buttons state)))
+                                host-button (held-overlay/reset-touches state)
                                 (:pad-overlay-generation state)
                                 (browse-overlay nil (:pad-overlay-generation state))))
                :stale-input (fn [state {:keys [type control-id pressed? gesture-key] :as event} envelope]
@@ -519,6 +586,9 @@
                                 (update state :pad-overlay-pads disj gesture-key)
                                 (and (= :pad type) (:pad-overlay-generation state))
                                 (update state :pad-overlay-pads (fnil conj #{}) gesture-key)
+                                (and host-button (= :encoder-touch type))
+                                (held-overlay/remember-touch (if stale-input (stale-input state event envelope) state)
+                                                            control-id pressed? nil nil)
                                 stale-input (stale-input state event envelope)
                                 :else state))))))
 
@@ -621,6 +691,8 @@
       (valid! (and (contains? (:buttons layout) id)
                    (or (display/action? action)
                        (#{:shift :blackout :transport :page-left :page-right :page-up :page-down :suspend :target-picker} action)
+                       (and (selection-actions action) (not= id temporary-encoder-modifier)
+                            (not (contains? (::mpe-members options) (get-in layout [:buttons id :channel]))))
                        (and (::gesture options) (= action (get-in options [::gesture :gesture-modifier])))
                        (and (:pad-overlay options) (variation-actions action))))
               "Button bindings need a captured ID and supported semantic action" {:id id}))
@@ -808,9 +880,10 @@
         touches (parameter-touches slots encoder-bindings controls model instance touched-ids)
         touch (first touches)
         selected (cond-> controls instance (assoc :selected-instance (:id instance) :selected-cue (:cue-id instance)))
-        projection (when-let [selection (:pad-overlay selected)]
-                     (let [result ((:project pad-overlay) selection model (:pad-overlay-projection selected))]
-                       (when (and (map? (:view result)) (map? (:display result))) result)))
+        projection (when (held-overlay/live? selected model)
+                     (when-let [selection (:pad-overlay selected)]
+                       (let [result ((:project pad-overlay) selection model (:pad-overlay-projection selected))]
+                         (when (and (map? (:view result)) (map? (:display result))) result))))
         selected (if (and (:pad-overlay selected) (nil? projection))
                    (browse-overlay selected nil (:command-id envelope))
                    selected)
@@ -904,6 +977,21 @@
                      (assoc (stop latest model envelope disconnected?)
                             :gesture-ends (encoder-gesture/detached-terminals resolved)))))))
 
+(defn- keep-selection-button-state [{:keys [stale-input] :as profile} {:keys [layout button-bindings] :as options}]
+  (let [mpe-layout (when (= :mpe (:expression-mode options)) (codec/compile-layout layout))]
+    (assoc profile
+           :unique-command-prefix? true :fence-captured-commands? true
+           :capabilities (update-in (:capabilities profile) [:controls] conj :effect-selection)
+           :stale-input (fn [state input envelope]
+                          (let [state (if stale-input (stale-input state input envelope) state)
+                                {:keys [type control-id pressed?]} (if mpe-layout (codec/decode mpe-layout input) input)
+                                action (button-bindings control-id)]
+                            (if (and (= :button type) (or (= :shift action) (selection-actions action)))
+                              (if mpe-layout
+                                (update state :controls #(set-held-button options % control-id pressed?))
+                                (set-held-button options state control-id pressed?))
+                              state))))))
+
 (defn profile
   "Build Push 3 User Mode controls. :expression-mode :mpe additionally requires
   :zone and :mpe-note-cells {note [x y]} captured across rotating member channels.
@@ -914,6 +1002,11 @@
   Accent is the default temporary modifier. A captured logical button ID can
   override it. Legacy :shift settings select Accent. Shift defaults to fine
   adjustment when its factory address is available and no Shift is mapped.
+  Free captured User Mode buttons named :solo and :mute default to effect
+  selection. Bind other captured IDs to :effect-selection/solo and
+  :effect-selection/mute to remap them. :effect-selection? false disables
+  automatic bindings. Hold Shift to make either action additive. In MPE,
+  these buttons must use fixed channels outside the MPE member channels.
   Bind a touch note and turn CC to the same logical encoder ID for temporary edits.
   Captured `:layout :encoder-slots` labels the display columns. A slotted
   parameter binding can set zero-based `:component` for direct compound edits.
@@ -935,14 +1028,19 @@
   :sample-context is carried on that sample for admission by the trusted host.
   Optional :edit-encoder receives the selection and its owning encoder's turn
   or lift. A turn can return {:state selection}; lift can return :commands.
-  The overlay requires Poly or Mono Aftertouch, captured pads, a cycle button
-  and a display which receipts presentation via control.display/presented!.
+  Set :host-button to an otherwise unbound captured logical button to receive
+  :host/overlay-toggle button actions. Context adds physical :pad-positions
+  and :held-targets keyed by captured encoder ID. Open with :state and a
+  :hold-encoder from those targets. The held overlay closes on lift. Its next
+  toggle and pad choices wait for presented feedback.
+  The overlay requires Poly or Mono Aftertouch, captured pads, a cycle or host
+  button and a display which receipts presentation via control.display/presented!.
   :launch-grid optionally routes pad launches to a musical grid owned by the host.
   Optional :requires-held-launch? is a pure predicate of model and cue. A
   matching cue uses the held gesture immediately, before the launch-mode
   override or an expressive tap/hold decision."
   [options]
-  (doseq [key [:cue-gestures? :operator-gestures?] :when (contains? options key)]
+  (doseq [key [:cue-gestures? :operator-gestures? :effect-selection?] :when (contains? options key)]
     (valid! (boolean? (get options key)) "Gesture opt-in must be boolean" {:option key}))
   (when (some? (:parameter-editor options))
     (valid! (ifn? (:parameter-editor options)) "Parameter editor must be callable" {}))
@@ -958,22 +1056,30 @@
                                        (:pressure-param options) (update :param-mappings
                                                                         #(merge {(:pressure-param options) :pressure} %))))))
         {:keys [pad-overlay layout button-bindings display temporary-encoder-modifier] :as options}
-        (encoder-modifier-options (shift-options options))
+        (default-selection-bindings (encoder-modifier-options (shift-options options)))
         _ (when pad-overlay
             (let [buttons (when (map? button-bindings)
-                            (filter (comp variation-actions val) button-bindings))]
+                            (filter (comp variation-actions val) button-bindings))
+                  host-button (:host-button pad-overlay)]
               (valid! (and (not mpe?) (true? (:presentation-receipts? display)) (seq (:pads layout))
                            (every? ifn? ((juxt :input :project) pad-overlay))
                            (or (nil? (:open-encoder pad-overlay)) (ifn? (:open-encoder pad-overlay)))
                            (or (nil? (:edit-encoder pad-overlay)) (ifn? (:edit-encoder pad-overlay)))
-                           (some #(= :variation/cycle (val %)) buttons)
+                           (or host-button (some #(= :variation/cycle (val %)) buttons))
                            (not (some #(= (val %) (get-in options [::gesture :gesture-modifier])) buttons))
                            (every? (fn [[id _]]
                                      (and (not (#{:accent :shift} id)) (not= id temporary-encoder-modifier)
                                           (not (#{accent-address shift-address} (get-in layout [:buttons id])))))
                                    buttons))
                       "Pad variations require captured pads and dedicated buttons in an aftertouch mode with a presentation receipt"
-                      {:expression-mode (:expression-mode options)})))
+                      {:expression-mode (:expression-mode options)})
+              (when (some? host-button)
+                (valid! (and (keyword? host-button) (contains? (:buttons layout) host-button)
+                             (not= host-button temporary-encoder-modifier)
+                             (not (contains? button-bindings host-button))
+                             (not (#{:accent :shift} host-button))
+                             (not (#{accent-address shift-address} (get-in layout [:buttons host-button]))))
+                        "Push 3 pad overlay requires an unassigned captured logical button" {:host-button host-button}))))
         profile (cond
                   (and mpe? (::gesture options)) (mpe-gesture-profile options)
                   mpe? (mpe-profile options)
@@ -981,7 +1087,8 @@
     (cond-> (launch/with-grid profile grid (:launch-receipt options))
       (:display options) (assoc :feedback (partial display-feedback options))
       (:operator-gestures? options) (with-encoder-gestures options)
-      pad-overlay (with-pad-overlay options))))
+      pad-overlay (with-pad-overlay options)
+      (some selection-actions (vals button-bindings)) (keep-selection-button-state options))))
 
 (defn connect!
   "Explicitly open an injected MIDI transport. Manual session/suspend! and
