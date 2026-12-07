@@ -12,6 +12,8 @@
             [afterglow.control.devices.encoder-gesture :as encoder-gesture]
             [afterglow.control.devices.active-cue-grid :as active-grid]
             [afterglow.control.devices.held-pad-overlay :as held-overlay]
+            [afterglow.control.devices.expressive :as expressive]
+            [afterglow.control.devices.push-cue-gesture :as cue-gesture]
             [afterglow.control.devices.push-launch :as launch]
             [afterglow.control.devices.push-view :as push-view]
             [afterglow.control.devices.session :as session]
@@ -307,7 +309,10 @@
                        (let [current (get-in model [:registry :effects (:effect-id cue)])]
                          (when (= version (:version current)) current)))
                    (get-in model [:registry :effects (:effect-id cue)]))
-          launch-params (parameter-edit/velocity-values effect (:value event))
+          launch-params (if-let [expression (::expression options)]
+                          (cue-gesture/launch-values expression model (:device-id expression) (:id cue)
+                                                     (:params effect) {:strike (:value event)} {})
+                          (parameter-edit/velocity-values effect (:value event)))
           note (:note event)
           launch-data {:mode mode :velocity (:value event) :params launch-params}
           active (active-for-cue model (:id cue))]
@@ -344,14 +349,20 @@
        :commands (:commands release)})
     {:state state})))
 
-(defn- pressure-pad [state event model]
+(defn- pressure-pad [options state event model]
   (let [id (get-in state [:pad-instances (:note event)])
-        instance (get-in model [:instances id])]
+        instance (get-in model [:instances id])
+        expression (::expression options)]
     {:state state
      :commands (if (and instance (contains? (:pressed-pads state) (:note event))
                          (= :running (:phase instance)))
-                 (mapv (fn [[param value]] {:op :param/set :instance-id id :param param :value value})
-                       (parameter-edit/velocity-values (:definition instance) (:value event))) [])}))
+                 (into [] (comp (remove (fn [[param value]] (and expression (= value (get-in instance [:params param])))))
+                                (map (fn [[param value]] {:op :param/set :instance-id id :param param :value value})))
+                       (if expression
+                         (cue-gesture/launch-values expression model (:device-id expression) (:cue-id instance)
+                                                    (get-in instance [:definition :params]) {:pressure (:value event)}
+                                                    (:params instance))
+                         (parameter-edit/velocity-values (:definition instance) (:value event)))) [])}))
 
 (defn- edit-encoder-gesture [parameter-editor state model {:keys [instance-id param component temporary?] :as gesture} value mode]
   (let [selection (cond-> gesture
@@ -453,7 +464,7 @@
     (and (= :note-on (:type event)) (codec/pad-coordinates (:note event)))
     (or (picker-pad state model (:note event)) (press-pad options grid state event model envelope))
     (= :note-off (:type event)) (release-pad state (:note event) envelope)
-    (= :poly-pressure (:type event)) (pressure-pad state event model)
+    (= :poly-pressure (:type event)) (pressure-pad options state event model)
     (and (= :control-change (:type event)) (<= 71 (:controller event) 78))
     (encoder parameter-editor state event model envelope)
     (and (= :control-change (:type event)) (= 79 (:controller event)))
@@ -846,7 +857,11 @@
   encoders (0-7) Push holds a touch or touch mode for. Return {:state s :commands
   [...]} to consume the event, or nil to leave it to Push. :project takes the
   overlay state and model and returns a map merged into the display view.
-  Optional :reset takes the overlay state when Push resets or stops."
+  Optional :reset takes the overlay state when Push resets or stops.
+  Optional :expression-device-id makes pad velocity and pressure follow the
+  persisted expressive policy of that device ID, with :mapping-policy,
+  :param-mappings and :cue-mappings as profile defaults, the way Push cue
+  gestures do. Without it, the schemas' :velocity flags decide."
   [{:keys [device-id page-id timeout-ms led-batch-size target-search display launch-receipt
            operator-gestures? temporary-encoder-modifier active-cue-grid? pad-overlay parameter-editor
            encoder-overlay effect-selection? effect-selection-buttons]
@@ -868,7 +883,20 @@
                            (and (integer? temporary-encoder-modifier) (<= 0 temporary-encoder-modifier 127))))))
     (throw (ex-info "Temporary encoder edits require operator gestures and an Accent or MIDI button CC setting"
                     {:temporary-encoder-modifier temporary-encoder-modifier})))
-  (let [host-cc (:host-button pad-overlay)
+  (when (some? (:expression-device-id options))
+    (when-not (or (keyword? (:expression-device-id options))
+                  (and (string? (:expression-device-id options)) (seq (:expression-device-id options))))
+      (throw (ex-info "Push 2 :expression-device-id must be a keyword or a string" {})))
+    (expressive/normalize-policy (:mapping-policy options {}))
+    (expressive/normalize-policy {:params (:param-mappings options {})})
+    (doseq [mappings (vals (:cue-mappings options))]
+      (expressive/normalize-policy {:params mappings})))
+  (let [options (cond-> options
+                  (some? (:expression-device-id options))
+                  (assoc ::expression (assoc (select-keys options [:mapping-policy :param-mappings :cue-mappings])
+                                             :device-id (:expression-device-id options)
+                                             :axes #{:strike :pressure} :legacy-velocity? true)))
+        host-cc (:host-button pad-overlay)
         modifier-cc (when (true? operator-gestures?)
                       (if (contains? #{nil :accent :shift 49} temporary-encoder-modifier)
                         accent-cc temporary-encoder-modifier))

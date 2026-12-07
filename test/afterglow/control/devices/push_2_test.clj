@@ -1487,6 +1487,33 @@
         (is (= 16 (:count (values h held-id)))))
       (finally (finish! h)))))
 
+(deftest an-expression-device-id-makes-pads-follow-the-expressive-policy
+  (let [h (let [h (fixture/harness {:profile (push/profile {:expression-device-id "push-2"})})]
+            (swap! (:show h) assoc-in [:registry :effects :wash :params] pressure-schemas)
+            (swap! (:show h) assoc-in [:registry :effects :wash :param-order] order)
+            (fixture/ready! h))]
+    (try
+      (testing "without a policy the :velocity flags still decide"
+        (let [id (launch! h 36)]
+          (is (< (Math/abs (- 0.7 (:level (values h id)))) 1.0e-9))
+          (is (= 0 (:count (values h id))))
+          (receive! h [0x80 36 0])))
+      (testing "the device policy can take :count off velocity"
+        (swap! (:show h) assoc-in [:settings :expressive :devices "push-2" :cues :held :params :count] nil)
+        (let [id (launch! h 36)]
+          (is (< (Math/abs (- 0.7 (:level (values h id)))) 1.0e-9))
+          (is (= 2 (:count (values h id))) "the default, untouched by velocity")
+          (receive! h [0xa0 36 0])
+          (is (= 0.2 (:level (values h id))) "pressure follows the same plan")
+          (is (= 2 (:count (values h id))))))
+      (testing "a device policy that turns expression off stops it"
+        (receive! h [0x80 36 0])
+        (swap! (:show h) assoc-in [:settings :expressive :devices "push-2" :enabled?] false)
+        (let [id (launch! h 36)]
+          (is (= 0.5 (:level (values h id))))
+          (is (= 2 (:count (values h id))))))
+      (finally (finish! h)))))
+
 (deftest shift-can-latch-a-held-cue-without-release-ending-it
   (let [h (harness pressure-schemas)]
     (try
