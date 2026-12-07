@@ -14,7 +14,7 @@ fixture channels. Tolglow supplies show configuration and authored effects.
 * [Fragment-shader video frames with typed uniforms and owned readback](shader-frames.md)
 * [Predictive musical effect keyframes](effect-keyframes.md)
 * [Physical output and RDM](physical-output.md)
-* [Architecture review and historical fixes, 22 November 2026](reviews/2026-11-22.md)
+* [Architecture review and historical fixes, 22 November 2026](https://github.com/tolgraven/tolglow/issues/1284) and the [control, import and device boundary review](https://github.com/tolgraven/tolglow/issues/1285); dated records live in Tolglow issues labelled [`record`](https://github.com/tolgraven/tolglow/issues?q=label%3Arecord+label%3A%22project%3A+afterglow%22)
 * [Documentation index](../../../tolglow/docs/README.md)
 * [Current code survey](../../../tolglow/docs/codebase-survey.md)
 * [Functional runtime](../../../tolglow/docs/architecture/functional-runtime.md)
