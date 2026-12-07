@@ -256,7 +256,7 @@
         shown (push-view/filtered-instances state model)]
     {:state (cond
               (some #(= (:selected-instance state) (:id %)) shown) state
-              (seq shown) (select-instance state (peek shown))
+              (seq shown) (select-instance state (last shown))
               :else (assoc state :selected-instance nil :selected-cue nil :touches {} :touch-order []))}))
 
 (defn- component-button [state model encoder-index]
