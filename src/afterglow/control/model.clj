@@ -263,6 +263,27 @@
     (update result :result assoc :instance-id instance-id
             :render-priority (instance-order/effective-priority (get-in result [:model :instances instance-id])))))
 
+(defn- set-reload-policy
+  "Set a running instance's hot-reload policy, with every member of its native
+  layer. A changed policy clears a recorded reload fault, so the new policy
+  attempts the current definition again; the same policy changes nothing."
+  [model {:keys [instance-id reload-policy]}]
+  (let [source (running-instance! model instance-id)
+        _ (require! (reload-policies reload-policy) :invalid-reload-policy "Unknown reload policy"
+                    {:reload-policy reload-policy :allowed (vec (sort reload-policies))})
+        members (filterv (partial same-unit? source) (vals (:instances model)))
+        changed (filterv #(not= reload-policy (:reload-policy % :pinned)) members)]
+    {:model (reduce (fn [model {:keys [id]}]
+                      (update-in model [:instances id]
+                                 #(-> % (assoc :reload-policy reload-policy) (dissoc :reload-fault))))
+                    model changed)
+     :events (mapv (fn [{:keys [id] :as instance}]
+                     {:type :instance/reload-policy-changed :instance-id id
+                      :from (:reload-policy instance :pinned) :to reload-policy})
+                   (sort-by :id changed))
+     :result {:instance-id instance-id :reload-policy reload-policy
+              :instance-ids (mapv :id (sort-by :id members))}}))
+
 (defn- move-after [model {:keys [instance-id after-instance-id]}]
   (let [source (running-instance! model instance-id)
         target (running-instance! model after-instance-id)
@@ -445,6 +466,7 @@
       (cond-> (launch-instance model command cue effect)
         cue (update :model pages/record-launch (:cue-id command))))
     :instance/set-priority (set-active-priority model command)
+    :instance/set-reload-policy (set-reload-policy model command)
     :instance/move-after (move-after model command)
     :instances/shuffle (shuffle-instances model command)
     :instance/end
@@ -897,6 +919,9 @@
   :instance/set-priority takes a running :instance-id and finite :priority. The
   instance or its active native layer appends to the requested tier. The
   receipt includes the selected instance's effective :render-priority.
+  :instance/set-reload-policy takes a running :instance-id and a :reload-policy
+  from reload-policies. It applies to the instance's whole native layer, and a
+  changed policy clears a recorded :reload-fault so the new policy retries.
   :instance/move-after takes :instance-id and :after-instance-id. Standalone
   moves can change effective priority. Compound members move together within
   one tier. :instances/shuffle takes a signed 64-bit :seed and shuffles running
