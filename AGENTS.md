@@ -43,6 +43,9 @@ an intentional, tested contract changes it.
   dependencies and acceptance checks on the issue.
   Coordinate shared schema changes with the Tolglow owner before editing
   consumers. Link the PR and its verification evidence from the issue.
+- Benchmark results and dated records (reviews, work logs, checkpoint counts)
+  go in Tolglow issues labelled `benchmark` or `record` plus `project: afterglow`,
+  not in `doc/`. Docs keep how things work and how to reproduce a measurement.
 - The new Tolglow studio uses ClojureScript re-frame/Reagent and a Ring backend.
   Device/legacy web code must use common domain operations rather than recreate
   separate lifecycle semantics. Preserve upstream licensing when restructuring.
