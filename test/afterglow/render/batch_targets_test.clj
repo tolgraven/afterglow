@@ -284,6 +284,20 @@
   (doseq [live [24 64 96 160 400]]
     (is (= {:misses 0 :entries live} (steady-misses live 20)) (str live " live vectors"))))
 
+(deftest clustered-identity-hashes-are-rehashed-at-the-size-limit
+  ;; Every key vector starts in the same probe window under the identity hash
+  ;; (salt 0). Doubling cannot separate them, so at the size limit the table
+  ;; is rebuilt under new salts and every live plan stays cached
+  ;; (tolgraven/afterglow#236).
+  (let [plan-hash @#'frame/plan-hash]
+    (with-redefs [frame/plan-hash (fn [salt ids] (if (zero? (long salt)) 7 (plan-hash salt ids)))]
+      (is (= {:misses 0 :entries 400} (steady-misses 400 20)))
+      (let [patch (frame/compile-patch (mixed-rig))
+            pixels (ids "p" 12)
+            held (vec (for [i (range 400)] (vec (take (inc (mod i 12)) (drop (mod i 5) (cycle pixels))))))]
+        (doseq [v held] (#'frame/target-plan patch v))
+        (is (= 400 (memo-entries patch)) "every plan is cached on its first miss, while the table grows")))))
+
 (deftest a-miss-sweeps-a-bounded-run-of-stale-plans
   ;; Each miss clears at most 32 stale slots, continuing from the last, so a
   ;; burst of new target vectors does not sweep the whole table per vector
@@ -297,7 +311,9 @@
           moved (assoc patch :by-id (into {} (:by-id patch)))
           fresh (vec (for [i (range 200)] (vec (take (inc (mod i 12)) (drop (mod i 7) (cycle pixels))))))
           slots (.length ^java.util.concurrent.atomic.AtomicReferenceArray
-                         (.get ^java.util.concurrent.atomic.AtomicReference (.-table ^afterglow.render.frame.TargetPlans (::frame/target-plans patch))))]
+                         (.-slots ^afterglow.render.frame.PlanTable
+                                  (.get ^java.util.concurrent.atomic.AtomicReference
+                                        (.-table ^afterglow.render.frame.TargetPlans (::frame/target-plans patch)))))]
       (is (< 128 filled))
       (#'frame/target-plan moved (first fresh))
       (is (<= (- filled 32) (dec (memo-entries patch)) filled) "one miss clears at most 32 stale plans")
