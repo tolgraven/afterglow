@@ -1343,6 +1343,41 @@
         (is (= 2 (count (:active-effects (view h))))))
       (finally (finish! h)))))
 
+(deftest shift-upper-display-buttons-filter-launches-by-category
+  (let [h (harness)
+        tag! (fn [id categories] (swap! (:show h) assoc-in [:instances id :definition :categories] categories))
+        shift-tap! (fn [cc] (receive! h [0xb0 49 127]) (receive! h [0xb0 cc 127]) (receive! h [0xb0 cc 0]) (receive! h [0xb0 49 0]))]
+    (try
+      (let [moving (launch! h 37) colored (launch! h 36)]
+        (tag! moving [:movement])
+        (tag! colored [:color :intensity])
+        (is (= colored (:instance-id (view h))))
+        (testing "button 4 (movement) shows and selects only movement launches"
+          (shift-tap! 105)
+          (is (= :movement (:category-filter (view h))))
+          (is (= moving (:instance-id (view h))))
+          (is (= [moving] (mapv :id (:active-effects (view h)))))
+          (receive! h [0xb0 63 127])
+          (is (= moving (:instance-id (view h))) "paging stays inside the filter"))
+        (testing "the shown category again shows every launch"
+          (shift-tap! 105)
+          (is (nil? (:category-filter (view h))))
+          (is (= 2 (count (:active-effects (view h)))))
+          (is (= moving (:instance-id (view h))) "the selection stays"))
+        (testing "a category no launch writes selects nothing"
+          (shift-tap! 108)
+          (is (= :atmosphere (:category-filter (view h))))
+          (is (nil? (:instance-id (view h))))
+          (is (= [] (:active-effects (view h)))))
+        (testing "button 1 (all) clears the filter"
+          (shift-tap! 102)
+          (is (nil? (:category-filter (view h))))
+          (is (= colored (:instance-id (view h)))))
+        (testing "without Shift the upper buttons don't filter"
+          (receive! h [0xb0 103 127])
+          (is (nil? (:category-filter (view h))))))
+      (finally (finish! h)))))
+
 (deftest encoder-touch-strip-component-selection-and-picker-do-not-launch-cues
   (let [h (harness)]
     (try

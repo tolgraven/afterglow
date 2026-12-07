@@ -1,6 +1,7 @@
 (ns afterglow.control.devices.push-view
   "Push display projection shared by the two tethered control surfaces."
   (:require [afterglow.control.bindings :as bindings]
+            [afterglow.control.categories :as categories]
             [afterglow.control.devices.target-picker :as targets]
             [afterglow.control.display :as display]
             [afterglow.control.effect-selection :as selection]
@@ -16,9 +17,30 @@
     {:index index :count banks :total (count ids) :offset offset
       :ids (subvec ids (min offset (count ids)) (min (+ offset 8) (count ids)))}))
 
-(defn cue-index [model]
-  (let [active (views/active-instances model)]
-    {:active active :by-cue (group-by :cue-id active)}))
+(def category-filters
+  "What Shift + each upper display button shows on Push 2 (#471): every
+  launch, then the launches whose effect writes one category, in
+  afterglow.control.categories/colors order."
+  [nil :color :intensity :movement :beam-shape :strobe :atmosphere :modulation])
+
+(defn- category-filtered [state active]
+  (if-let [category (:category-filter state)]
+    (filterv #(some #{category} (categories/definition-categories (:definition %))) active)
+    active))
+
+(defn filtered-instances
+  "The active launches a performer pages through and edits: all of them, or
+  only those whose effect writes the state's :category-filter."
+  [state model]
+  (category-filtered state (views/active-instances model)))
+
+(defn cue-index
+  "Active launches for navigation (filtered by the state's :category-filter
+  when given state) and every active launch by cue, for the cue views."
+  ([model] (cue-index {} model))
+  ([state model]
+   (let [active (views/active-instances model)]
+     {:active (category-filtered state active) :by-cue (group-by :cue-id active)})))
 
 (defn effect-selection-command
   "Toggle the current edit target through the shared selection owner."
@@ -78,6 +100,7 @@
       :status status
       :master (:master model) :blackout? (:blackout? model)
       :bpm (get-in model [:transport :bpm])
+      :category-filter (:category-filter state)
       :selected (:selected-cue state)
       :target-picker (targets/view state)
       :epoch (:epoch model) :frame-number (:frame-number model)
