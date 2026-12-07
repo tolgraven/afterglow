@@ -308,6 +308,7 @@
 ;; the array. Patches are softly held so a dropped rig can be collected, and
 ;; failures are never cached. Plain `def`: a namespace reload clears it.
 (def ^:private ^:const patch-memo-slots 4)
+
 (def ^:private patch-memo (java.util.concurrent.atomic.AtomicReference. []))
 
 (defn- memo-hit [fixtures [cached ^objects snapshot ^java.lang.ref.SoftReference held]]
