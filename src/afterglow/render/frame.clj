@@ -159,7 +159,7 @@
 
 (def ^:private ^:const target-plan-max-slots 2048)
 
-(defn compile-patch
+(defn- compile-patch-uncached
   "Validate and compile fixtures to reusable immutable channel scatter metadata.
 
   Channel offsets are 1-based relative to fixture :address. Crossing address 512
@@ -299,6 +299,45 @@
                              (reduce (fn [common fixture] (into #{} (filter (::supported fixture)) common))
                                      (::supported (first compiled)) (rest compiled)) #{})
        :universes universes})))
+
+;; Many callers compile the same rig vector (save validation, budgets,
+;; substitution, the show loop). A compiled patch is immutable apart from its
+;; target-plan memo, which only holds derived answers, so the last few patches
+;; are shared by fixtures-vector identity. A hit also needs every fixture to be
+;; the same object as when compiled, because `vec` of a small Object[] aliases
+;; the array. Patches are softly held so a dropped rig can be collected, and
+;; failures are never cached. Plain `def`: a namespace reload clears it.
+(def ^:private ^:const patch-memo-slots 4)
+
+(def ^:private patch-memo (java.util.concurrent.atomic.AtomicReference. []))
+
+(defn- memo-hit [fixtures [cached ^objects snapshot ^java.lang.ref.SoftReference held]]
+  (when (and (identical? cached fixtures) (== (alength snapshot) (count fixtures)))
+    (when-let [patch (.get held)]
+      (when (loop [i 0]
+              (or (== i (alength snapshot))
+                  (and (identical? (aget snapshot i) (nth fixtures i)) (recur (inc i)))))
+        patch))))
+
+(defn compile-patch
+  "Compile fixtures as `compile-patch-uncached` does. An identical fixtures
+  vector holding the same fixture objects returns the same patch while it is
+  among the last few compiled. Callers that own a rig revision should still
+  hold their patch."
+  [fixtures]
+  (or (when (vector? fixtures)
+        (some #(memo-hit fixtures %) (.get ^java.util.concurrent.atomic.AtomicReference patch-memo)))
+      (let [patch (compile-patch-uncached fixtures)
+            entry [fixtures (object-array fixtures) (java.lang.ref.SoftReference. patch)]]
+        (.updateAndGet ^java.util.concurrent.atomic.AtomicReference patch-memo
+                       (reify java.util.function.UnaryOperator
+                         (apply [_ entries]
+                           (into [entry]
+                                 (comp (remove (fn [[cached _ ^java.lang.ref.SoftReference held]]
+                                                 (or (identical? cached fixtures) (nil? (.get held)))))
+                                       (take (dec patch-memo-slots)))
+                                 entries))))
+        patch)))
 
 (defn validate-patch
   "Return [] when a patch compiles, otherwise structured validation errors."
