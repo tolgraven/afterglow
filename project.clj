@@ -4,7 +4,7 @@
   :license {:name "Eclipse Public License 2.0"
             :url  "https://www.eclipse.org/legal/epl-2.0/"}
   :jvm-opts ["-Dapple.awt.UIElement=true"]  ; Suppress dock icon and focus stealing when compiling on a Mac.
-  :dependencies [[org.clojure/clojure "1.12.7"]
+  :dependencies [[org.clojure/clojure "1.12.8"]
                  [org.clojure/core.cache "1.2.999"]
                  [org.clojure/core.async "1.9.865" :exclusions [org.clojure/tools.reader]]
                  [org.clojure/data.json "2.5.2"]
