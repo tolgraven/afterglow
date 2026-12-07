@@ -45,7 +45,8 @@
 (deftype PlanTable [^long salt ^java.util.concurrent.atomic.AtomicReferenceArray slots])
 
 (deftype TargetPlans [^java.util.concurrent.atomic.AtomicReference table
-                      ^java.util.concurrent.atomic.AtomicInteger sweep]
+                      ^java.util.concurrent.atomic.AtomicInteger sweep
+                      ^java.util.concurrent.atomic.AtomicReference saturated]
   Object
   (toString [_] (str "TargetPlans["
                      (.length ^java.util.concurrent.atomic.AtomicReferenceArray (.-slots ^PlanTable (.get table)))
@@ -297,7 +298,8 @@
        ;; derived, immutable answers; a lost race or eviction just recomputes one.
        ::target-plans (TargetPlans. (java.util.concurrent.atomic.AtomicReference.
                                      (PlanTable. 0 (AtomicReferenceArray. (int target-plan-slots))))
-                                    (java.util.concurrent.atomic.AtomicInteger.))
+                                    (java.util.concurrent.atomic.AtomicInteger.)
+                                    (java.util.concurrent.atomic.AtomicReference.))
        ::common-attributes (if (seq compiled)
                              (reduce (fn [common fixture] (into #{} (filter (::supported fixture)) common))
                                      (::supported (first compiled)) (rest compiled)) #{})
@@ -1205,50 +1207,63 @@
   8)
 
 (defn- rebuilt-table
-  "A table of `size` slots under `salt` holding every live plan of `table`,
-  or nil when some live plan finds no slot in its probe window."
-  [^PlanTable table size salt current?]
+  "A table of `size` slots under `salt` holding every live plan of `table`
+  and `plan` for `ids`, or nil when one of them finds no slot in its window."
+  [^PlanTable table size salt current? plan ids]
   (let [^AtomicReferenceArray old (.-slots table)
-        bigger (AtomicReferenceArray. (int size))]
+        bigger (AtomicReferenceArray. (int size))
+        place! (fn [entry key]
+                 (when-let [free (probe-slot bigger (plan-hash salt key) key current?)]
+                   (.set bigger (int free) entry)
+                   true))]
     (loop [slot 0]
       (if (= slot (.length old))
-        (PlanTable. salt bigger)
+        (when (place! plan ids) (PlanTable. salt bigger))
         (let [entry (.get old slot)]
-          (if (current? entry)
-            (let [key (plan-key entry)]
-              (if-let [free (probe-slot bigger (plan-hash salt key) key current?)]
-                (do (.set bigger (int free) entry) (recur (inc slot)))
-                nil))
-            (recur (inc slot))))))))
+          (cond
+            (not (current? entry)) (recur (inc slot))
+            (place! entry (plan-key entry)) (recur (inc slot))
+            :else nil))))))
 
 (defn- next-table
-  "A table with room for one more plan: twice the size under its salt below
-  the limit, else the same or limit size under each next salt in turn."
-  [^PlanTable table current?]
+  "A table holding the live plans and the new one: twice the size under its
+  salt below the limit, else the same or limit size under each next salt."
+  [^PlanTable table current? plan ids]
   (let [length (.length ^AtomicReferenceArray (.-slots table))
-        salt (.-salt table)]
+        salt (.-salt table)
+        size (min target-plan-max-slots (* 2 length))]
     (or (when (< length target-plan-max-slots)
-          (rebuilt-table table (* 2 length) salt current?))
-        (some #(rebuilt-table table (min target-plan-max-slots (* 2 length))
-                              (unchecked-add salt (unchecked-multiply (long %) -7046029254386353131)) current?)
+          (rebuilt-table table size salt current? plan ids))
+        (some #(rebuilt-table table size (unchecked-add salt (unchecked-multiply (long %) -7046029254386353131))
+                              current? plan ids)
               (range 1 (inc target-plan-reseeds))))))
 
 (defn- remember-plan!
   "Publish a plan without evicting another live one. A full probe window
-  doubles the table up to its limit. At the limit the table is rebuilt under
-  a new hash salt, so clustered identity hashes cannot keep a live plan out;
-  only when no salt places every live plan is this one left uncached."
+  doubles the table up to its limit, and at the limit rebuilds it under a new
+  hash salt, so clustered identity hashes cannot keep a live plan out. When
+  no salt fits, the plan is left uncached and no rebuild is tried again until
+  a full sweep has passed. A plan published into a table that another worker
+  is replacing at that moment can be lost; it is recomputed on its next miss."
   [^TargetPlans plans plan ids current?]
-  (loop [attempts 0]
-    (let [^java.util.concurrent.atomic.AtomicReference holder (.-table plans)
-          ^PlanTable table (.get holder)
-          ^AtomicReferenceArray slots (.-slots table)]
-      (if-let [slot (probe-slot slots (plan-hash (.-salt table) ids) ids current?)]
-        (.set slots (int slot) plan)
-        (when (< attempts 4)
-          (when-let [replacement (next-table table current?)]
-            (.compareAndSet holder table replacement)
-            (recur (inc attempts))))))))
+  (let [^java.util.concurrent.atomic.AtomicReference holder (.-table plans)
+        ^java.util.concurrent.atomic.AtomicReference saturated (.-saturated plans)
+        sweep (.get ^java.util.concurrent.atomic.AtomicInteger (.-sweep plans))]
+    (loop [attempts 0]
+      (let [^PlanTable table (.get holder)
+            ^AtomicReferenceArray slots (.-slots table)]
+        (if-let [slot (probe-slot slots (plan-hash (.-salt table) ids) ids current?)]
+          (let [entry (.get slots (int slot))]
+            ;; A lost race for a free slot re-probes instead of overwriting.
+            (when-not (.compareAndSet slots (int slot) entry plan)
+              (when (< attempts 16) (recur (inc attempts)))))
+          (let [[failed at] (.get saturated)]
+            (when (and (< attempts 16)
+                       (not (and (identical? failed table) (< (Math/abs (- sweep (long at))) (.length slots)))))
+              (if-let [replacement (next-table table current? plan ids)]
+                (when-not (.compareAndSet holder table replacement)
+                  (recur (inc attempts)))
+                (.set saturated [table sweep])))))))))
 
 (defn- target-plan
   "Target indices and common support for a batch's target IDs. Only a

@@ -291,7 +291,12 @@
   ;; (tolgraven/afterglow#236).
   (let [plan-hash @#'frame/plan-hash]
     (with-redefs [frame/plan-hash (fn [salt ids] (if (zero? (long salt)) 7 (plan-hash salt ids)))]
-      (is (= {:misses 0 :entries 400} (steady-misses 400 20))))))
+      (is (= {:misses 0 :entries 400} (steady-misses 400 20)))
+      (let [patch (frame/compile-patch (mixed-rig))
+            pixels (ids "p" 12)
+            held (vec (for [i (range 400)] (vec (take (inc (mod i 12)) (drop (mod i 5) (cycle pixels))))))]
+        (doseq [v held] (#'frame/target-plan patch v))
+        (is (= 400 (memo-entries patch)) "every plan is cached on its first miss, while the table grows")))))
 
 (deftest a-miss-sweeps-a-bounded-run-of-stale-plans
   ;; Each miss clears at most 32 stale slots, continuing from the last, so a
