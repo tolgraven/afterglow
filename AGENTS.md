@@ -10,6 +10,7 @@ an intentional, tested contract changes it.
   Use `lein test` for all discovered tests and `lein run` to launch.
   `lein test-pure` runs the explicit hardware-free core and transport suite.
   `lein test-parity` adds the source-parity regression namespaces.
+  Java 25 is the only supported JVM (tolgraven/tolglow#1249); CI runs `lein test` on it.
   Use owned loopback services and capture sinks when testing.
 - Leave a blank line between adjacent top-level Clojure definitions. Run `lein check-definition-spacing` to check tracked source.
 - `runtime.clj` is the pure frame kernel; `runtime/engine.clj` advances the shared
