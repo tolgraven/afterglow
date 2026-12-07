@@ -3,9 +3,10 @@
   owned primitive arrays (tolgraven/tolglow#908).
 
   `afterglow.render.layers/compose-fields` remains the oracle. This path takes
-  one member whose transforms all write `:color` from `:previous`, `:incoming`
-  and `:field` colour through `:multiply`, `:rotate-hue`, `:color-grade` and
-  `:color-guard`. It reads the lower colour from the typed columns and
+  members whose transforms, if any, all write `:color` from `:previous`,
+  `:incoming` and `:field` colour through `:multiply`, `:rotate-hue`,
+  `:color-grade` and `:color-guard`. Several members compose in order, each
+  over the result of those before it. It reads the lower colour from the typed columns and
   assignments emitted earlier in the stream, evaluates the program per head
   with the general path's arithmetic in the same operation order, and returns
   one typed batch in place of the general path's assignment rows.
@@ -182,10 +183,10 @@
 (defn program
   "Compile a validated transform program, or nil when the typed path cannot
   reproduce it. `fold` evaluates a subexpression without reads on the general
-  path, so literals keep the general path's exact arithmetic."
+  path, so literals keep the general path's exact arithmetic. An empty
+  program leaves each member's blended colour as it is."
   [transforms fold]
-  (when (and (seq transforms)
-             (every? #(and (= :color (:attribute %)) (not (:when-present? %))) transforms))
+  (when (every? #(and (= :color (:attribute %)) (not (:when-present? %))) transforms)
     (loop [state {:registers first-free :consts {} :code []}, remaining transforms, roots []]
       (if-let [{:keys [value]} (first remaining)]
         (let [start (count (:code state))]
@@ -549,11 +550,15 @@
                                           (blend-color! regs field-base scratch (bit-or blend ext (if had? 4 0))))
                                    1 -1))))
                          0)]
-          (if (or (neg? incoming)
-                  (not (run-transforms code roots regs
+          (cond
+            (neg? incoming) -1
+            ;; Without transforms, a hidden row leaves the head unwritten.
+            (and (zero? incoming) (zero? (alength roots))) 0
+            (not (run-transforms code roots regs
                                        (bit-or (if had? 5 0) (if (pos? incoming) 6 0) (if high? 256 0)
-                                               (if (zero? ext) 0 512)))))
+                                               (if (zero? ext) 0 512))))
             -1
+            :else
             (do
               ;; HDR member gain scales the result once, after the transforms.
               (when (and gain (gain-target? id))
@@ -649,6 +654,8 @@
                              (and weights (not (pos? (get weights id 0))))))))
                 target-ids))))
 
+(declare ^:private compose-members)
+
 (defn compose-group
   "Compose one typed colour group against `entries`, the blocks already
   emitted ahead of it. Returns the output blocks ([] when the group writes
@@ -660,8 +667,10 @@
   :fixtures count, :index-of (IFn$OL, -1 when unknown) and, per fixture index,
   :extended? (IFn$LL, nonzero when HDR lets its colour exceed one) and
   :color? (IFn$LL, nonzero when it implements colour)."
-  [{:keys [descriptor batch program source gain gain-target?]} entries high?
+  [{:keys [descriptor batch program source gain gain-target? members] :as group} entries high?
    {:keys [fixtures color? extended? packed-assignments?] :as ctx}]
+  (if members
+    (compose-members group entries high? ctx)
   (let [{:keys [member-opacity opacity target-ids target-weights] :or {member-opacity 1 opacity 1}} descriptor
         fixtures (long fixtures)
         weights target-weights]
@@ -703,4 +712,78 @@
                     (case (.composeRow ^TypedRows rows row)
                       1 (recur (inc row) (inc written) partial?)
                       0 (recur (inc row) written true)
-                      nil)))))))))))
+                      nil))))))))))))
+
+(defn- member-rows
+  "Fold one member's composed batch into the group's per-fixture result:
+  `owner` holds the index of the last member that wrote a fixture, `colours`
+  its colour and `ids` its target ID."
+  [compiled member ^ints owner ^doubles colours ^objects ids]
+  (let [{:keys [target-ids target-indices columns]} compiled
+        ^ints target-indices target-indices
+        ^doubles opacities (:afterglow.render.layers/opacities compiled)
+        ^doubles out (:values (first columns))]
+    (dotimes [row (count target-ids)]
+      (when (or (nil? opacities) (pos? (aget opacities row)))
+        (let [fi (if target-indices (aget target-indices row) row)
+              at (* 3 row)]
+          (aset owner fi (int member))
+          (aset ids fi (nth target-ids row))
+          (write-rgb! colours (* 3 fi) (aget out at) (aget out (+ at 1)) (aget out (+ at 2))))))))
+
+(defn- compose-members
+  "Compose a group of several members. Each member composes as a group of
+  its own at full opacity, over the stream and the members before it, as
+  `layers/apply-member` folds them. The group's opacity and weights then
+  apply once to each fixture's final colour, in one batch per source of the
+  last member that wrote it."
+  [{:keys [members descriptor]} entries high? {:keys [fixtures] :as ctx}]
+  (let [{:keys [opacity target-weights] :or {opacity 1}} descriptor
+        weights target-weights]
+    (cond
+      (zero? opacity) []
+      (and weights (not-any? pos? (vals weights))) []
+      :else
+      (let [;; Members visit the weighted heads at full opacity.
+            mask (when weights (update-vals weights #(if (pos? %) 1.0 0)))
+            composed (reduce (fn [[entries composed] member]
+                               (if-let [out (compose-group
+                                             (update member :descriptor assoc :opacity 1 :target-weights mask)
+                                             entries high? ctx)]
+                                 [(into entries out) (conj composed (first out))]
+                                 (reduced nil)))
+                             [entries []] members)]
+        (when composed
+          (let [fixtures (long fixtures)
+                owner (int-array fixtures -1)
+                colours (double-array (* 3 fixtures))
+                ids (object-array fixtures)]
+            (dorun (map-indexed (fn [k compiled] (when compiled (member-rows (:compiled compiled) k owner colours ids)))
+                                (peek composed)))
+            (let [by-source (java.util.LinkedHashMap.)]
+              (dotimes [fi fixtures]
+                (let [k (aget owner fi)]
+                  (when-not (neg? k)
+                    (let [source (:source (nth members k))
+                          ^java.util.ArrayList rows (or (.get by-source source)
+                                                        (let [l (java.util.ArrayList.)] (.put by-source source l) l))]
+                      (.add rows fi)))))
+              (mapv (fn [[source ^java.util.ArrayList rows]]
+                      (let [n (.size rows)
+                            indices (int-array n)
+                            out (double-array (* 3 n))
+                            row-opacity (when weights (double-array n))]
+                        (loop [row 0, target-ids (transient [])]
+                          (if (= row n)
+                            {:kind :batch :source source
+                             :compiled (cond-> {:target-ids (persistent! target-ids) :target-indices indices
+                                                :columns [{:attribute :color :components 3 :values out
+                                                           :source-stride 3 :slot 0}]
+                                                :blend :replace :opacity opacity}
+                                         weights (assoc :afterglow.render.layers/opacities row-opacity))}
+                            (let [fi (long (.get rows row)) id (aget ids fi) at (* 3 fi)]
+                              (aset indices row (int fi))
+                              (write-rgb! out (* 3 row) (aget colours at) (aget colours (+ at 1)) (aget colours (+ at 2)))
+                              (when weights (aset ^doubles row-opacity row (* (double opacity) (double (get weights id 0)))))
+                              (recur (inc row) (conj! target-ids id)))))))
+                    by-source))))))))

@@ -451,47 +451,62 @@
        :else result))
    [] blocks))
 
+(defn- typed-member
+  "The typed colour plan for one member, or {::typed/fallback reason}."
+  [high? member ctx]
+  (let [{:keys [source native-layer] :as first-block} (first member)
+        {:keys [transforms targets inherit-backdrop? opacity member-opacity target-weights]
+         :or {opacity 1 member-opacity 1}} native-layer
+        batches (filterv #(= :batch (:kind %)) member)
+        compiled (:compiled (first batches))
+        assignments (when (and (= :assignments (:kind first-block)) (nil? (next member)))
+                      (not-empty (:assignments first-block)))]
+    (cond
+      (not (or assignments
+               (and (<= (count batches) 1)
+                    (every? #(or (= :batch (:kind %)) (and (= :assignments (:kind %)) (empty? (:assignments %)))) member)
+                    (or (nil? compiled) (= [:color] (mapv :attribute (:columns compiled))))
+                    (nil? (::opacities compiled)))))
+      {::typed/fallback :member-writes}
+
+      (or (some? targets) inherit-backdrop?) {::typed/fallback :previous-targets}
+
+      (not (and (typed/packed-factor? opacity)
+                (typed/colour-opacity? (some? assignments) member-opacity)
+                (or (nil? target-weights) (every-weight? typed/packed-factor? target-weights))))
+      {::typed/fallback :exact-opacity}
+
+      ;; A member without transforms writes only its own rows.
+      (and (empty? transforms) (nil? assignments) (nil? compiled)) {::typed/fallback :program}
+
+      :else
+      (if-let [program (typed/program transforms #(evaluate high? % {}))]
+        (let [batch (if assignments (typed/assignment-batch assignments ctx) compiled)]
+          (if (and assignments (nil? batch))
+            {::typed/fallback :member-writes}
+            {:descriptor native-layer :batch batch :program program :source source
+             :packed-assignments? (some? assignments)
+             :gain (::hdr/member-gain first-block) :gain-target? (::hdr/gain-target? first-block)}))
+        {::typed/fallback :program}))))
+
 (defn- typed-group
   "The typed colour plan for a group, or {::typed/fallback reason} when it
-  needs the general path. A plan needs one member with at most one colour
-  batch or a packable assignment block, explicit or written targets,
-  packed opacities and a colour-only transform program."
+  needs the general path. Each member needs at most one colour batch or a
+  packable assignment block, explicit or written targets, packed opacities
+  and a colour-only transform program, which may be empty. Several members
+  compose in order, each over the result of those before it."
   [high? blocks ctx]
   (let [members (ordered-members blocks)]
-    (if (not= 1 (count members))
-      {::typed/fallback :members}
-      (let [member (first members)
-            {:keys [source native-layer] :as first-block} (first member)
-            {:keys [transforms targets inherit-backdrop? opacity member-opacity target-weights]
-             :or {opacity 1 member-opacity 1}} native-layer
-            batches (filterv #(= :batch (:kind %)) member)
-            compiled (:compiled (first batches))
-            assignments (when (and (= :assignments (:kind first-block)) (nil? (next member)))
-                          (not-empty (:assignments first-block)))]
-        (cond
-          (not (or assignments
-                   (and (<= (count batches) 1)
-                        (every? #(or (= :batch (:kind %)) (and (= :assignments (:kind %)) (empty? (:assignments %)))) member)
-                        (or (nil? compiled) (= [:color] (mapv :attribute (:columns compiled))))
-                        (nil? (::opacities compiled)))))
-          {::typed/fallback :member-writes}
-
-          (or (some? targets) inherit-backdrop?) {::typed/fallback :previous-targets}
-
-          (not (and (typed/packed-factor? opacity)
-                    (typed/colour-opacity? (some? assignments) member-opacity)
-                    (or (nil? target-weights) (every-weight? typed/packed-factor? target-weights))))
-          {::typed/fallback :exact-opacity}
-
-          :else
-          (if-let [program (typed/program transforms #(evaluate high? % {}))]
-            (let [batch (if assignments (typed/assignment-batch assignments ctx) compiled)]
-              (if (and assignments (nil? batch))
-                {::typed/fallback :member-writes}
-                {:descriptor native-layer :batch batch :program program :source source
-                 :packed-assignments? (some? assignments)
-                 :gain (::hdr/member-gain first-block) :gain-target? (::hdr/gain-target? first-block)}))
-            {::typed/fallback :program}))))))
+    (if (nil? (next members))
+      (typed-member high? (first members) ctx)
+      (let [plans (reduce (fn [plans member]
+                            (let [plan (typed-member high? member ctx)]
+                              (if (::typed/fallback plan) (reduced plan) (conj plans plan))))
+                          [] members)]
+        (if (map? plans)
+          plans
+          {:members plans :descriptor (:native-layer (first blocks))
+           :packed-assignments? (boolean (some :packed-assignments? plans))})))))
 
 (defn- typed-stream
   "Compose the stream with typed colour groups where every native group is
@@ -561,7 +576,7 @@
   this general path's. The returned vector then has
   `:afterglow.render.typed-layers/typed` metadata. When a group sends the
   stream to the general path instead, its metadata names the reason under
-  `:afterglow.render.typed-layers/fallback`: :members, :member-writes,
+  `:afterglow.render.typed-layers/fallback`: :member-writes,
   :previous-targets, :exact-opacity, :program or :values (a value, target or
   field the typed path cannot reproduce)."
   ([blocks rows blend-field validate! high?] (compose-fields blocks rows blend-field validate! high? nil))

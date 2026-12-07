@@ -245,6 +245,72 @@
     (is (< (* 0.25 frames) @engaged) (str @engaged " typed frames"))
     (is (pos? @stacked) "Two typed groups compose in one frame")))
 
+;; Heavy colour in Tolglow's showcase: a macro at opacity 0.9 whose members
+;; are plain :max colour batches with no transforms.
+(defn- members-scenario
+  "A group of two to four members over a lower wash: colour batches with
+  random blends, opacities and overlapping targets, empty or colour programs,
+  member opacities, a shared or separate source, group opacity and weights,
+  HDR gain, and an optional later write."
+  [seed]
+  (let [rng (Random. (long seed))
+        hdr? (< (.nextDouble rng) 0.3)
+        wash-ids (if (< (.nextDouble rng) 0.3) (vec (take 12 (shuffled rng colour-ids))) colour-ids)
+        lower [(color-batch wash-ids (uniform-values rng (count wash-ids) hdr?) :source :wash
+                            :opacity (pick rng [1 1.0 0.7]))]
+        lower (cond-> lower
+                (< (.nextDouble rng) 0.3)
+                (conj (color-batch [:p1 :p2 :p3] (mapv #(* 0.4 %) (uniform-values rng 3 false)) :source :sprinkle
+                                   :blend (pick rng [:add :max]) :opacity (pick rng [0.5 1]))))
+        weights (when (< (.nextDouble rng) 0.3)
+                  (into {} (map (fn [i] [i (pick rng [0 0.5 1 1.0 0.25])])) colour-ids))
+        group {:id :heavy :opacity (pick rng [0.9 1 1.0 0.5 0])}
+        group (cond-> group weights (assoc :target-weights weights))
+        shared? (< (.nextDouble rng) 0.4)
+        members (vec (for [k (range (+ 2 (.nextInt rng 3)))]
+                       (let [ids (if (< (.nextDouble rng) 0.3) colour-ids (vec (take (+ 4 (.nextInt rng 12)) (shuffled rng colour-ids))))
+                             source (if shared? :heavy (keyword (str "slot-" k)))
+                             transforms (if (< (.nextDouble rng) 0.6) [] (pick rng programs))]
+                         (cond-> (assoc (color-batch ids (mapv #(* 0.6 %) (uniform-values rng (count ids) false)) :source source
+                                                     :blend (pick rng [:max :max :add :replace])
+                                                     :opacity (pick rng [1 1.0 0.8 0.35 0]))
+                                        :native-layer (assoc group :member k :transforms transforms
+                                                             :member-opacity (pick rng [1 1 1.0 0.6 0])))
+                           (and hdr? (< (.nextDouble rng) 0.3)) (assoc :emission-gain (pick rng [1.5 0.5]))))))
+        later (when (< (.nextDouble rng) 0.3) [(color-batch [:p0 :p1] [0.2 0.3 0.4 0.9 0.8 0.7] :source :later)])
+        options (cond-> {:master (pick rng [1.0 1.0 0.5])}
+                  hdr? (assoc :hdr {}))]
+    {:contributions (-> lower (into (shuffled rng members)) (into later)) :options options}))
+
+(deftest typed-colour-layers-match-the-general-path-for-several-members
+  (let [engaged (volatile! 0) frames 600]
+    (doseq [seed (range frames)
+            :let [{:keys [contributions options]} (members-scenario seed)]
+            dense? [true false]
+            :let [options (assoc options :include-values? (not dense?) :compact-values? dense?)]]
+      (when (and dense? (typed? contributions options)) (vswap! engaged inc))
+      (is (= (outcome contributions (assoc options :typed-layers? false)) (outcome contributions options))
+          (str "seed " seed (when dense? " dense"))))
+    (is (< (* 0.5 frames) @engaged) (str @engaged " typed frames"))))
+
+(deftest a-macro-of-plain-colour-members-stays-typed
+  (let [member (fn [k ids values source]
+                 (assoc (color-batch ids values :source source :blend :max :opacity 0.8)
+                        :native-layer {:id :heavy :member k :opacity 0.9}))
+        blocks [(color-batch colour-ids (vec (take (* 3 (count colour-ids)) (cycle [0.2 0.1 0.05]))) :source :wash)
+                (member 0 [:p0 :p1 :p2] [0.9 0.0 0.1 0.0 0.0 0.0 0.3 0.3 0.3] :sparks)
+                (member 1 [:p1 :p2 :p3] [0.1 0.8 0.0 0.5 0.5 0.0 0.0 0.0 1.0] :bloom)
+                (member 2 [:p2] [0.0 0.0 0.6] :flakes)]
+        result (frame/resolve-contributions patch blocks {:include-values? true})]
+    (is (= {::typed/typed true} (select-keys (meta result) [::typed/typed ::typed/fallback])))
+    (is (= (outcome blocks {:typed-layers? false}) (frame-outcome result)))
+    (testing "each head keeps the source of the last member that wrote it"
+      (let [[patch _ blocks] (#'frame/prepare-contributions patch blocks {})
+            composed (#'frame/compose-layers patch blocks true)]
+        (is (= {{:effect-id :wash} colour-ids {:effect-id :sparks} [:p0]
+                {:effect-id :bloom} [:p1 :p3] {:effect-id :flakes} [:p2]}
+               (into {} (map (juxt :source #(get-in % [:compiled :target-ids]))) composed)))))))
+
 (defn- transform-only-member [program target-ids]
   {:kind :assignments :assignments [] :source {:effect-id :m}
    :native-layer {:id :m :member 0 :target-ids target-ids :transforms [(step program)]}})
