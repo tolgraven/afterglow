@@ -191,6 +191,24 @@
         result (engine/advance show {:time-ms 5} (compiler {[:pulse 2] (fn [_ _ _ _] value)}))]
     (is (= (assoc value :frames 1) (get-in result [:model :instances "x" :state])))))
 
+(deftest oversized-migration-results-are-reload-faults-not-stack-overflows
+  (let [nest (fn [n] (reduce (fn [inner _] {:next inner}) {} (range n)))
+        run (fn [value]
+              (let [show (model {:effects {:pulse (assoc definition :version 2) :other other}}
+                                (instance "x" :reload-policy :migrate))
+                    result (engine/advance show {:time-ms 5} (compiler {[:pulse 2] (fn [_ _ _ _] value)}))
+                    instance (get-in result [:model :instances "x"])]
+                [(:effect-version instance) (get-in instance [:reload-fault :stage])
+                 (get-in instance [:reload-fault :message])]))]
+    (testing "nesting far past any stack is refused by depth"
+      (is (= [1 :migrate "A migrated state may nest at most 128 collections deep"]
+             (run (nest 100000)))))
+    (testing "a wide state past the value budget is refused by size"
+      (is (= [1 :migrate "A migrated state may hold at most 1000000 values"]
+             (run {:frames (vec (range 1000001))}))))
+    (testing "states within both limits migrate"
+      (is (= [2 nil nil] (run (assoc (nest 120) :frames 0)))))))
+
 (deftest attaching-keeps-a-direct-unary-step-and-its-metadata
   (is (thrown-with-msg? clojure.lang.ExceptionInfo #"must be a function"
                         (engine/with-state-migration (step definition) {:op :rename})))
