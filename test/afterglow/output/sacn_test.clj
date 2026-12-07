@@ -41,7 +41,12 @@
   (is (thrown? clojure.lang.ExceptionInfo (sacn/data-packet (assoc identity-map :priority 201) 1 0 0 [0])))
   (is (thrown? clojure.lang.ExceptionInfo (sacn/open-sacn! {:source-name (apply str (repeat 64 "x"))})))
   (is (thrown? clojure.lang.ExceptionInfo (sacn/open-sacn! {:priority 201})))
-  (is (thrown? clojure.lang.ExceptionInfo (sacn/open-sacn! {:cid "not-a-uuid"}))))
+  (is (thrown? clojure.lang.ExceptionInfo (sacn/open-sacn! {:cid "not-a-uuid"})))
+  (is (thrown? clojure.lang.ExceptionInfo (sacn/open-sacn! {:interface :eth0})))
+  (is (thrown? clojure.lang.ExceptionInfo (sacn/open-sacn! {:interface "no-such-interface-0"})))
+  (is (thrown? clojure.lang.ExceptionInfo (sacn/data-packet {:priority 100} 1 0 0 [0])) "missing cid is an ex-info")
+  (is (thrown? clojure.lang.ExceptionInfo (sacn/multicast-address 0)))
+  (is (thrown? clojure.lang.ExceptionInfo (sacn/multicast-address 64000))))
 
 (deftest packet-does-not-alias-its-input
   (let [source (byte-array [1 2 3]) packet (sacn/data-packet identity-map 1 0 0 source)]
@@ -69,6 +74,7 @@
           "universes go out in order and each keeps its own sequence, even when the frame number repeats")
       (testing "an invalid universe refuses the whole frame before anything is sent"
         (is (thrown? clojure.lang.ExceptionInfo ((:send! sink) {1 (byte-array [1]) 64000 (byte-array [1])} 2)))
+        (is (thrown? clojure.lang.ExceptionInfo ((:send! sink) [[1 (byte-array [1])] [1 (byte-array [2])]] 2)) "a frame must be a map")
         (is (thrown? SocketTimeoutException (.setSoTimeout receiver 200) (receive))))
       (.setSoTimeout receiver 2000)
       ((:close! sink))

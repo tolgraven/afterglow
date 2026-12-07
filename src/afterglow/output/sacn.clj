@@ -46,14 +46,16 @@
   ^bytes [{:keys [^bytes cid ^bytes source-name priority] :or {priority 100}} universe sequence-number options values]
   (let [bytes? (instance? byte-array-class values)
         n (if bytes? (alength ^bytes values) (count values))]
+    (when-not (and (instance? byte-array-class cid) (= 16 (alength cid))
+                   (instance? byte-array-class source-name) (<= (alength source-name) 63))
+      (throw (ex-info "sACN needs a 16-byte cid and a source name of at most 63 bytes" {})))
     (when-not (and (integer? universe) (<= 1 universe 63999)
                    (integer? sequence-number) (<= 0 sequence-number 255)
                    (integer? priority) (<= 0 priority 200)
                    (integer? options) (<= 0 options 255)
-                   (<= 1 n 512)
-                   (= 16 (alength cid)) (<= (alength source-name) 63))
-      (throw (ex-info "sACN needs universe 1..63999, sequence 0..255, priority 0..200 and 1..512 slots"
-                      {:universe universe :slots n})))
+                   (<= 1 n 512))
+      (throw (ex-info "sACN needs universe 1..63999, sequence 0..255, priority 0..200, options 0..255 and 1..512 slots"
+                      {:universe universe :sequence sequence-number :priority priority :options options :slots n})))
     (let [length (+ 126 n)
           packet (byte-array length)]
       ;; Root layer
@@ -91,16 +93,21 @@
 (defn multicast-address
   "The E1.31 multicast group for a universe: 239.255.hi.lo."
   ^InetAddress [universe]
+  (when-not (and (integer? universe) (<= 1 universe 63999))
+    (throw (ex-info "sACN universe must be 1..63999" {:universe universe})))
   (InetAddress/getByAddress (byte-array (map unchecked-byte [239 255 (bit-shift-right universe 8) (bit-and universe 255)]))))
 
 (defn- open-socket ^DatagramSocket [interface ttl]
   (if (or interface ttl)
-    (let [socket (MulticastSocket.)]
-      (when interface
-        (.setNetworkInterface socket (or (NetworkInterface/getByName interface)
-                                         (throw (ex-info "Unknown network interface" {:interface interface})))))
-      (when ttl (.setTimeToLive socket (int ttl)))
-      socket)
+    (let [network-interface (when interface
+                              (or (NetworkInterface/getByName ^String interface)
+                                  (throw (ex-info "Unknown network interface" {:interface interface}))))
+          socket (MulticastSocket.)]
+      (try
+        (when network-interface (.setNetworkInterface socket network-interface))
+        (when ttl (.setTimeToLive socket (int ttl)))
+        socket
+        (catch Throwable error (.close socket) (throw error))))
     (DatagramSocket.)))
 
 (defn open-sacn!
@@ -118,8 +125,9 @@
                  (integer? priority) (<= 0 priority 200)
                  (string? source-name)
                  (or (nil? cid) (instance? UUID cid))
+                 (or (nil? interface) (and (string? interface) (seq interface)))
                  (or (nil? ttl) (and (integer? ttl) (<= 0 ttl 255))))
-    (throw (ex-info "sACN needs an optional host, port 1..65535, priority 0..200, a source name and a UUID cid" {})))
+    (throw (ex-info "sACN needs an optional host, port 1..65535, priority 0..200, a source name, a UUID cid, an interface name and ttl 0..255" {})))
   (let [identity {:cid (cid-bytes (or cid (UUID/randomUUID)))
                   :source-name (source-name-bytes source-name)
                   :priority priority}
@@ -129,13 +137,15 @@
         last-sizes (volatile! {})
         closed (volatile! false)
         destination (fn [universe] (or unicast (multicast-address universe)))
-        emit! (fn [packets]
-                (doseq [[universe ^bytes bytes] packets]
-                  (.send socket (DatagramPacket. bytes (alength bytes) ^InetAddress (destination universe) (int port)))))
+        send-one! (fn [universe ^bytes bytes]
+                    (.send socket (DatagramPacket. bytes (alength bytes) ^InetAddress (destination universe) (int port))))
+        emit! (fn [packets] (doseq [[universe bytes] packets] (send-one! universe bytes)))
         next-sequence (fn [universe] (bit-and (inc (get @sequences universe -1)) 255))]
     {:send! (fn [universes _frame-number]
               (locking socket
                 (when @closed (throw (ex-info "sACN sink is closed" {})))
+                (when-not (map? universes)
+                  (throw (ex-info "sACN frame must map universe IDs to DMX buffers" {})))
                 ;; Validate and detach the entire frame before emitting its first universe.
                 (let [ordered (sort-by key universes)
                       packets (mapv (fn [[universe data]]
@@ -149,14 +159,17 @@
                (locking socket
                  (when-not @closed
                    (vreset! closed true)
-                   (try
-                     (dotimes [_ 3]
-                       (emit! (mapv (fn [[universe size]]
-                                      [universe (data-packet identity universe (let [s (next-sequence universe)]
-                                                                                 (vswap! sequences assoc universe s) s)
-                                                             stream-terminated (byte-array size))])
-                                    (sort-by key @last-sizes))))
-                     (finally (.close socket))))))
+                   ;; Keep terminating the other universes if one send fails.
+                   (let [error (reduce (fn [error [universe size]]
+                                         (let [s (next-sequence universe)]
+                                           (vswap! sequences assoc universe s)
+                                           (try (send-one! universe (data-packet identity universe s stream-terminated (byte-array size)))
+                                                error
+                                                (catch Exception failure
+                                                  (if error (doto ^Throwable error (.addSuppressed failure)) failure)))))
+                                       nil (apply concat (repeat 3 (sort-by key @last-sizes))))]
+                     (.close socket)
+                     (when error (throw error))))))
      :description (cond-> {:type :sacn :port port :priority priority :source-name source-name}
                     host (assoc :host host)
                     (not host) (assoc :multicast true))}))
