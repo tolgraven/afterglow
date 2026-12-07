@@ -420,19 +420,36 @@
       (when-not (faults/recoverable? error) (throw error))
       {:error error})))
 
-(defn- portable-state?
-  "Plain EDN only: no functions, records, mutable/host objects, lazy or
-  unbounded sequences, or non-finite floating-point numbers."
+(def max-migrated-state-depth
+  "Deepest collection nesting a migrated state may have. Deeper data is a
+  :migrate fault rather than a recursion that could overflow the stack."
+  128)
+
+(def max-migrated-state-nodes
+  "Most values, keys included, that a migrated state may hold."
+  1000000)
+
+(defn- portable-state-error
+  "Return nil for plain EDN state, otherwise :non-portable, :too-deep or
+  :too-large. Plain EDN means no functions, records, mutable/host objects, lazy
+  or unbounded sequences (return a vector, not a mapped list), or non-finite
+  floating-point numbers. #inst values are accepted as EDN reads them."
   [value]
-  (cond
-    (or (nil? value) (boolean? value) (string? value) (char? value)
-        (keyword? value) (symbol? value) (uuid? value) (inst? value)) true
-    (or (integer? value) (ratio? value) (decimal? value)) true
-    (float? value) (Double/isFinite (double value))
-    (record? value) false
-    (map? value) (every? (fn [[k v]] (and (portable-state? k) (portable-state? v))) value)
-    (or (vector? value) (set? value) (list? value)) (every? portable-state? value)
-    :else false))
+  (let [nodes (long-array 1)]
+    (letfn [(check [value depth]
+              (aset nodes 0 (inc (aget nodes 0)))
+              (cond
+                (> (aget nodes 0) max-migrated-state-nodes) :too-large
+                (or (nil? value) (boolean? value) (string? value) (char? value)
+                    (keyword? value) (symbol? value) (uuid? value) (inst? value)) nil
+                (or (integer? value) (ratio? value) (decimal? value)) nil
+                (float? value) (when-not (Double/isFinite (double value)) :non-portable)
+                (record? value) :non-portable
+                (> depth max-migrated-state-depth) :too-deep
+                (map? value) (some (fn [[k v]] (or (check k (inc depth)) (check v (inc depth)))) value)
+                (or (vector? value) (set? value) (list? value)) (some #(check % (inc depth)) value)
+                :else :non-portable))]
+      (check value 1))))
 
 (defn- migrate-prepared
   "Run a pending :migrate transform for the candidate definition. Returns the
@@ -457,9 +474,13 @@
                             (throw (ex-info "State migration failed"
                                             {:type ::state-migration-failed :path [:state-migration]
                                              :from-version from-version :to-version to-version} error))))]
-        (when-not (portable-state? migrated)
-          (fail! ::invalid-migrated-state "A state migration must return plain EDN state data"
-                 {:path [:state-migration] :from-version from-version :to-version to-version}))
+        (when-let [reason (portable-state-error migrated)]
+          (fail! ::invalid-migrated-state
+                 (case reason
+                   :too-deep (str "A migrated state may nest at most " max-migrated-state-depth " collections deep")
+                   :too-large (str "A migrated state may hold at most " max-migrated-state-nodes " values")
+                   "A state migration must return plain EDN state data")
+                 {:path [:state-migration] :reason reason :from-version from-version :to-version to-version}))
         {:prepared (-> prepared
                        (dissoc :migration)
                        (assoc :input-state migrated)
