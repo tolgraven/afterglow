@@ -494,3 +494,14 @@
                  (render [base (assoc-in overlay [:native-layer :transforms 0 :value :op] :add)] {})))
     (is (thrown? clojure.lang.ExceptionInfo
                  (layers/validate-transforms! [(assoc rgb-step :when-present? :invalid)])))))
+
+(deftest written-targets-keep-the-printed-key-order
+  ;; Strings that pr-str escapes, prefixes followed by characters below the
+  ;; quote, and non-string IDs all sort as (sort-by (comp pr-str key) m).
+  (let [ids ["pixel-1" "pixel-1 x" "pixel-1!" "pixel-10" "a\"b" "a\\b" "tab\there" "nl\nx" "" "é"
+             "pixel-1\u0001" :head :a/b 3 2.5 'sym [1 2]]]
+    (dotimes [seed 50]
+      (let [m (zipmap (shuffle ids) (range))]
+        (is (= (sort-by (comp pr-str key) m) (layers/sort-by-printed m)))))
+    (is (= "\"pixel-1\"" (layers/printed-key "pixel-1")))
+    (is (= (pr-str "a\"b") (layers/printed-key "a\"b")))))
