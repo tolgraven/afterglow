@@ -7,6 +7,9 @@ and readback. Effect steps return data to the renderer.
 
 - `frame/compile-patch` validates relative offsets, universe spans and physical
   channel ownership. Reuse its immutable plan until the rig revision changes.
+  It also keeps the last four patches, softly, keyed by the fixtures vector's
+  identity and rechecked against each fixture object (aliased `Object[]`), so
+  callers without a revision get a hit for an unchanged rig. Failures are not cached.
 - `frame/resolve-frame` accepts ordered contributions. Levels and linear RGB
   components are normalized to [0,1]; invalid values and overflowing blends fail.
   Color vectors and explicit emitter channels have distinct precedence. RGBW

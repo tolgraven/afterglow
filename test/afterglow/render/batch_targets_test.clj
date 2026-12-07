@@ -86,10 +86,10 @@
         patch (frame/compile-patch rig)]
     (doseq [frame (range 6) options option-sets]
       (let [batches (frame-batches frame)
-            expected (bytes-of (frame/resolve-frame (frame/compile-patch rig) (assignments batches) options))]
+            expected (bytes-of (frame/resolve-frame (frame/compile-patch (into [] rig)) (assignments batches) options))]
         (testing (str "frame " frame " " options)
           (is (= expected (bytes-of (frame/resolve-batches patch batches options))) "warm patch")
-          (is (= expected (bytes-of (frame/resolve-batches (frame/compile-patch rig) batches options))) "cold patch")
+          (is (= expected (bytes-of (frame/resolve-batches (frame/compile-patch (into [] rig)) batches options))) "cold patch (a new vector misses the shared patch memo)")
           (is (= expected (bytes-of (frame/resolve-batches patch batches (assoc options :hdr {:white-mix 1.0}))))
               "a per-frame HDR patch keeps the target plans"))))))
 
@@ -132,7 +132,7 @@
           (dotimes [_ 3]
             (is (= expected (outcome #(frame/resolve-batches patch [batch] {:include-values? false}))))
             (is (= expected (outcome #(frame/resolve-batches patch [batch])))))
-          (is (= expected (outcome #(frame/resolve-batches (frame/compile-patch rig) [batch] {:include-values? false})))))))))
+          (is (= expected (outcome #(frame/resolve-batches (frame/compile-patch (into [] rig)) [batch] {:include-values? false})))))))))
 
 (deftest a-target-vector-accepted-for-one-attribute-still-rejects-another
   (let [patch (frame/compile-patch (mixed-rig))

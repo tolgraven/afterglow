@@ -1117,3 +1117,23 @@
       (is (= [1 0 0] (fast [0 0 0] [1 0 0] :add 1)))
       (is (= [0.5 0.7 0.9] (fast [0.5 0.2 0.9] [0.1 0.7 0.3] :max 1)))
       (is (= 0.75 (fast 0.5 0.25 :add 1))))))
+
+(deftest an-identical-rig-vector-shares-its-compiled-patch
+  (let [a {:id :a :universe 1 :address 1 :channels {:red 1 :green 2 :blue 3}}
+        b {:id :b :universe 1 :address 4 :channels {:red 1 :green 2 :blue 3}}
+        rig [a b]
+        patch (frame/compile-patch rig)]
+    (is (identical? patch (frame/compile-patch rig)) "same vector, same fixtures")
+    (is (not (identical? patch (frame/compile-patch (into [] rig)))) "an equal new vector compiles fresh")
+    (testing "a vector aliasing a mutated array is rechecked"
+      (let [array (object-array [a b])
+            aliased (vec array)
+            shared (frame/compile-patch aliased)]
+        (aset array 1 (assoc b :address 7))
+        (is (not (identical? shared (frame/compile-patch aliased))) "recompiled for the moved fixture")
+        (aset array 1 (assoc b :address 1))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"overlap" (frame/compile-patch aliased)))))
+    (testing "failures are not cached"
+      (let [bad [a (assoc b :address 1)]]
+        (dotimes [_ 2]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"overlap" (frame/compile-patch bad))))))))
