@@ -15,11 +15,11 @@ fixture channels. Tolglow supplies show configuration and authored effects.
 * [Predictive musical effect keyframes](effect-keyframes.md)
 * [Physical output and RDM](physical-output.md)
 * [Architecture review and historical fixes, 22 November 2026](https://github.com/tolgraven/tolglow/issues/1284) and the [control, import and device boundary review](https://github.com/tolgraven/tolglow/issues/1285); dated records live in Tolglow issues labelled [`record`](https://github.com/tolgraven/tolglow/issues?q=label%3Arecord+label%3A%22project%3A+afterglow%22)
-* [Documentation index](../../../tolglow/docs/README.md)
-* [Current code survey](../../../tolglow/docs/codebase-survey.md)
-* [Functional runtime](../../../tolglow/docs/architecture/functional-runtime.md)
-* [Rendering and acceleration](../../../tolglow/docs/architecture/rendering.md)
-* [Shared controls and web](../../../tolglow/docs/architecture/control-and-web.md)
+* [Documentation index](https://github.com/tolgraven/tolglow/blob/master/docs/README.md)
+* [Code survey, 21 November 2026 (record)](https://github.com/tolgraven/tolglow/issues/1280)
+* [Functional runtime](https://github.com/tolgraven/tolglow/blob/master/docs/architecture/functional-runtime.md)
+* [Rendering and acceleration](https://github.com/tolgraven/tolglow/blob/master/docs/architecture/rendering.md)
+* [Shared controls and web](https://github.com/tolgraven/tolglow/blob/master/docs/architecture/control-and-web.md)
 * [Implementation status and work on both projects](https://github.com/tolgraven/tolglow/issues)
 
 The companion documentation links assume a sibling Tolglow checkout. In the

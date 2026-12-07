@@ -54,7 +54,7 @@ Nested source, effects, runtime, render, control/devices, controller, web,
 resources, development and test guidance supplies folder-specific rules.
 
 Expanded expressive work is specified in the companion
-[performance requirements](../tolglow/docs/product/expressive-performance.md).
+[performance requirements](https://github.com/tolgraven/tolglow/blob/master/docs/product/expressive-performance.md).
 MPE, Push 3/Seaboard and X-Touch/extender profiles keep device/channel/note/instance
 identity and use verified message formats; support claims name the actual mode.
 Category colors/widgets and automapping consume shared metadata, never duplicate
