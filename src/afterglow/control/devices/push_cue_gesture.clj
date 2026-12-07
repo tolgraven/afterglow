@@ -77,6 +77,15 @@
                  (edit/velocity-values {:params (:legacy-params plan)} value))]
     (merge legacy (expressive/values plan axes current))))
 
+(defn launch-values
+  "The parameter values a press (axes {:strike v}) or pressure ({:pressure v})
+  gives cue-id's schemas on device-id, resolving profile defaults and the
+  persisted expressive policy as cue gestures do. options takes :axes,
+  :legacy-velocity? and the mapping options of configure. current holds
+  the instance's present values (empty at launch)."
+  [options model device-id cue-id schemas axes current]
+  (expression-values (expression-plan options model device-id cue-id schemas) axes current))
+
 (defn- edit-commands [options model pad axes]
   (let [instance (get-in model [:instances (:instance-id pad)])]
     (when (= :running (:phase instance))
