@@ -58,7 +58,7 @@
 
 (defn- selected-state [state model]
   (if (get-in model [:instances (:selected-instance state)]) state
-      (if-let [instance (last (views/active-instances model))]
+      (if-let [instance (last (push-view/filtered-instances state model))]
         (select-instance state instance)
         (let [touches (into {} (filter (comp :target val)) (:touches state))]
           (assoc state :selected-instance nil :touches touches
@@ -238,11 +238,26 @@
           next-bank (int (bindings/clamp (+ (:index bank) direction) [0 (dec (:count bank))]))]
       {:state (-> state (assoc-in [:parameter-banks (:id instance)] next-bank)
                   (assoc :touches {} :touch-order []))})
-    (let [instances (views/active-instances model)
+    (let [instances (push-view/filtered-instances state model)
           index (or (first (keep-indexed #(when (= (:id %2) (:selected-instance state)) %1) instances))
                     (dec (count instances)))
           next-index (int (bindings/clamp (+ index direction) [0 (max 0 (dec (count instances)))]))]
       {:state (if-let [instance (nth instances next-index nil)] (select-instance state instance) state)})))
+
+(defn- category-button
+  "Shift + upper display button n shows only the launches of category n of
+  push-view/category-filters; pressing the shown category again shows all.
+  A selected launch outside the filter gives way to the latest one inside
+  it, or to none."
+  [state model n]
+  (let [category (nth push-view/category-filters n)
+        category (when-not (= category (:category-filter state)) category)
+        state (assoc state :category-filter category)
+        shown (push-view/filtered-instances state model)]
+    {:state (cond
+              (some #(= (:selected-instance state) (:id %)) shown) state
+              (seq shown) (select-instance state (peek shown))
+              :else (assoc state :selected-instance nil :selected-cue nil :touches {} :touch-order []))}))
 
 (defn- component-button [state model encoder-index]
   (if-let [{:keys [instance-id param component] :as selection} (parameter-at state model encoder-index)]
@@ -427,6 +442,9 @@
     (release-encoder state (:note event) envelope)
     (= :pitch-bend (:type event))
     (edit-touch-strip parameter-editor state model (:value event))
+    (and (= :control-change (:type event)) (pos? (:raw-value event)) (:shift? state)
+         (<= 102 (:controller event) 109))
+    (category-button state model (- (:controller event) 102))
     (and (= :control-change (:type event)) (pos? (:raw-value event)) (#{62 63} (:controller event)))
     (page-control state model (if (= 62 (:controller event)) -1 1))
     (and (= :control-change (:type event)) (pos? (:raw-value event)) (<= 20 (:controller event) 27))
@@ -473,7 +491,7 @@
   "Device-independent labels/values. A display transport draws this map."
   [state model]
   (let [grid (active-grid/project (:active-grid state) model)]
-    (cond-> (indexed-display state model (push-view/cue-index model))
+    (cond-> (indexed-display state model (push-view/cue-index state model))
       grid (assoc :active-cue-grid (:view grid)))))
 
 (defn- strip-feedback [state model]
@@ -664,7 +682,7 @@
                 (assoc state :fault :led-timeout)
                 timed-out? (-> state (assoc :awaiting-led-ack? false :last-leds {}) (update :led-retries (fnil inc 0)))
                 :else state)
-        index (push-view/cue-index model)
+        index (push-view/cue-index state model)
         grid (active-grid/project (:active-grid state) model)
         overlay (when (held-overlay/live? state model)
                   (when-let [overlay-state (:pad-overlay state)]
@@ -945,7 +963,7 @@
                                              :grid-selection :grid-presses :pad-overlay :pad-overlay-pressed
                                              :pad-overlay-clearing? :pad-overlay-projection :pad-overlay-presented
                                              :pad-overlay-host-target)
-                                     :display-buttons #{} :pads {} :holds {} :selected-instance nil :selected-cue nil :last-leds {} :last-touch-strip nil
+                                     :display-buttons #{} :pads {} :holds {} :selected-instance nil :selected-cue nil :category-filter nil :last-leds {} :last-touch-strip nil
                                      :parameter-banks {} :components {} :touches {} :touch-order [] :shift? false :shift-patch nil :record? false
                                      :temporary-encoder-modifier-down? false :pressed-pads #{} :pad-instances {})
                         modifier-key (assoc modifier-key (boolean (get state modifier-key)))
