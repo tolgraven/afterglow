@@ -290,3 +290,45 @@
       (is (= ::replay/mismatch
              (try (replay/replay recording (replay-compiler {})) nil
                   (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))))
+
+(deftest a-running-instance-can-change-its-reload-policy-and-retry
+  (let [calls (atom 0)
+        v2 (assoc definition :version 2)
+        compile (compiler {[:pulse 2] (throwing-migration calls)})
+        show (control/new-show (model {:effects {:pulse v2 :other other}}
+                                      (instance "x" :reload-policy :migrate :state {:frames 4})
+                                      (instance "m1" :order 1 :source {:native-layer {:id :pair}})
+                                      (instance "m2" :order 2 :source {:native-layer {:id :pair}})))
+        command (fn [model body] (control/apply-command model (merge {:command-id (str (gensym "c")) :source :test
+                                                                      :show-id (:show-id model) :epoch (:epoch model)}
+                                                                     body)))
+        failed (:model (engine/advance show {:time-ms 10} compile))
+        changed (command failed {:op :instance/set-reload-policy :instance-id "x" :reload-policy :preserve-state})]
+    (is (= :migrate (get-in failed [:instances "x" :reload-fault :stage])))
+    (is (= :accepted (get-in changed [:ack :status])))
+    (is (= [{:type :instance/reload-policy-changed :instance-id "x" :from :migrate :to :preserve-state}]
+           (:events changed)))
+    (is (nil? (get-in changed [:model :instances "x" :reload-fault])) "a changed policy clears the recorded fault")
+    (testing "the new policy adopts the definition the old one could not"
+      (let [frame (engine/advance (:model changed) {:time-ms 20} compile)
+            adopted (get-in frame [:model :instances "x"])]
+        (is (some #(= :effect/recovered (:type %)) (concat (:fault-events frame) (:intents frame)
+                                                           (get-in frame [:model :variables :runtime :events])))
+            "listeners hear that the fault is over")
+        (is (nil? (:retry-fault adopted)))
+        (is (= 2 (:effect-version adopted)))
+        (is (= {:frames 6} (:state adopted)) "preserve-state keeps the private state")
+        (is (= 1 @calls) "the throwing migration is not attempted again")))
+    (testing "native layer members change together; the same policy changes nothing"
+      (let [layer (command show {:op :instance/set-reload-policy :instance-id "m1" :reload-policy :restart})
+            again (command (:model layer) {:op :instance/set-reload-policy :instance-id "m2" :reload-policy :restart})]
+        (is (= [:restart :restart] (mapv #(get-in layer [:model :instances % :reload-policy]) ["m1" "m2"])))
+        (is (= ["m1" "m2"] (get-in layer [:ack :instance-ids])))
+        (is (= :accepted (get-in again [:ack :status])))
+        (is (empty? (:events again)))))
+    (testing "an unknown policy or ended instance is rejected"
+      (is (= :invalid-reload-policy
+             (get-in (command show {:op :instance/set-reload-policy :instance-id "x" :reload-policy :later}) [:ack :code])))
+      (is (= :rejected
+             (get-in (command show {:op :instance/set-reload-policy :instance-id "gone" :reload-policy :pinned})
+                     [:ack :status]))))))
