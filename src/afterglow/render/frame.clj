@@ -276,17 +276,20 @@
        ::moving-heads (filterv #(contains? (::supported %) :aim) compiled)
        :target-order (mapv :id compiled) ::attribute-slots attribute-slots
        ::stride (+ 10 (count extra-attributes))
+       ;; Object arrays: the packer walks every fixture and channel each frame.
        ::dense-fixtures
-       (mapv (fn [fixture]
+       (object-array
+        (map (fn [fixture]
                (DenseFixture.
                 (::emitter? fixture) (::dimmer? fixture) (= :extract-min (:rgbw-policy fixture))
                 (:emission-color fixture [1.0 1.0 1.0])
-                (mapv (fn [[attribute channel]]
+                (object-array
+                 (map (fn [[attribute channel]]
                         (DenseChannel. (long (case attribute :dimmer 0 :red 1 :green 2 :blue 3 :white 4 :fog (if (::fog-off channel) 7 6) (if (contains? extra-emitters attribute) 5 6)))
                                        (long (get attribute-slots attribute))
                                        (long (or (::compact-index channel) -1))
-                                       (::scatter channel) channel)) (:compiled-channels fixture))
-                (::tints fixture) (compile-color-correction (:color-correction fixture)))) compiled)
+                                       (::scatter channel) channel)) (:compiled-channels fixture)))
+                (::tints fixture) (compile-color-correction (:color-correction fixture)))) compiled))
        ;; A bounded memo of batch target plans (see target-plan). It holds only
        ;; derived, immutable answers; a lost race or eviction just recomputes one.
        ::target-plans (TargetPlans. (java.util.concurrent.atomic.AtomicReference.
@@ -868,7 +871,8 @@
 (defn- pack-dense-state
   [patch ^doubles values ^booleans present {:keys [master blackout? compact-values?] :as options}]
   (let [stride (int (::stride patch)), master (double master)
-        fixtures (::dense-fixtures patch), fixture-count (count fixtures)
+        ^objects fixtures (::dense-fixtures patch), fixture-count (alength fixtures)
+        ^booleans dark-mask (::dark options)
         ^objects general (::general-assigned options)
         explicit-overrides (::explicit-emitter-overrides options)
         {:keys [universes indexed]} (create-buffers patch)
@@ -882,8 +886,8 @@
     (dotimes [index fixture-count]
       (if-let [assigned (when general (aget general index))]
         (pack-target! (nth (:fixtures patch) index) assigned options universes indexed compact)
-        (let [^DenseFixture fixture (nth fixtures index)
-              blackout? (or blackout? (dark? options index))
+        (let [^DenseFixture fixture (aget fixtures index)
+              blackout? (or blackout? (and dark-mask (aget dark-mask index)))
               base (* stride index)
               dimmer (if (aget present (+ base 3)) (aget values (+ base 3)) (if (.-emitter fixture) 1.0 0.0))
               intensity (if blackout? 0.0 (* master dimmer))
@@ -906,9 +910,9 @@
               white (if (and correction (not (if overrides (contains? overrides :white) white?)))
                       (* white (.-white correction)) white)
               scale (if (and (not blackout?) (.-dimmer fixture)) 1.0 intensity)
-              channels (.-channels fixture)]
-          (dotimes [channel-index (count channels)]
-            (let [^DenseChannel channel (nth channels channel-index)
+              ^objects channels (.-channels fixture)]
+          (dotimes [channel-index (alength channels)]
+            (let [^DenseChannel channel (aget channels channel-index)
                   kind (.-kind channel)
                   fog-idle? (and (== 7 kind) (or blackout? (zero? master)
                                                   (not (aget present (+ base (.-slot channel))))))
