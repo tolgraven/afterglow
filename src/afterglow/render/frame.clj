@@ -912,6 +912,28 @@
                     (when values (packed-hdr/->Storage values present stride general))
                     (and (:observe-hdr? options) (not (:blackout? options)) (pos? (:master options)))))))
 
+;; Packing a large rig splits fixtures into ranges on the common fork-join
+;; pool while the owner packs the last range. Every fixture owns its DMX slots
+;; and compact rows, so the bytes match a serial pack. A failure rethrows the
+;; first failing range's error, which is the serial pack's error.
+(def ^:private ^:const parallel-pack-min 4096)
+
+(def ^:private ^:const parallel-pack-chunk 1024)
+
+(defn- run-ranges! [^long n f]
+  (let [workers (.getParallelism (java.util.concurrent.ForkJoinPool/commonPool))
+        chunks (min (inc workers) (quot n parallel-pack-chunk))]
+    (if (or (< n parallel-pack-min) (< chunks 2))
+      (f 0 n)
+      (let [bound (fn [^long i] (quot (* i n) chunks))
+            run (fn [^long i] (try (f (bound i) (bound (inc i))) nil (catch Throwable error error)))
+            tasks (mapv (fn [i] (.submit (java.util.concurrent.ForkJoinPool/commonPool)
+                                         ^java.util.concurrent.Callable (fn [] (run i))))
+                        (range (dec chunks)))
+            last-error (run (dec chunks))
+            errors (conj (mapv #(.get ^java.util.concurrent.Future %) tasks) last-error)]
+        (when-let [error (first (remove nil? errors))] (throw error))))))
+
 (defn- pack-dense-state
   [patch ^doubles values ^booleans present {:keys [master blackout? compact-values?] :as options}]
   (let [stride (int (::stride patch)), master (double master)
@@ -927,67 +949,72 @@
     (when compact
       (java.util.Arrays/fill ^booleans (aget compact-masks 5) true)
       (java.util.Arrays/fill ^booleans (aget compact-masks 6) true))
-    (dotimes [index fixture-count]
-      (if-let [assigned (when general (aget general index))]
-        (pack-target! (nth (:fixtures patch) index) assigned options universes indexed compact)
-        (let [^DenseFixture fixture (aget fixtures index)
-              blackout? (or blackout? (and dark-mask (aget dark-mask index)))
-              base (* stride index)
-              dimmer (if (aget present (+ base 3)) (aget values (+ base 3)) (if (.-emitter fixture) 1.0 0.0))
-              intensity (if blackout? 0.0 (* master dimmer))
-              extracted (if (.-extractMin fixture)
-                          (min (aget values base) (min (aget values (inc base)) (aget values (+ base 2)))) 0.0)
-              red? (aget present (+ base 4)), green? (aget present (+ base 5))
-              blue? (aget present (+ base 6)), white? (aget present (+ base 7))
-              red (if red? (aget values (+ base 4)) (- (aget values base) extracted))
-              green (if green? (aget values (+ base 5)) (- (aget values (inc base)) extracted))
-              blue (if blue? (aget values (+ base 6)) (- (aget values (+ base 2)) extracted))
-              white (if white? (aget values (+ base 7)) extracted)
-              ^ColorCorrection correction (.-correction fixture)
-              overrides (when (and correction explicit-overrides) (get explicit-overrides index))
-              red (if (and correction (not (if overrides (contains? overrides :red) red?)))
-                    (* red (.-red correction)) red)
-              green (if (and correction (not (if overrides (contains? overrides :green) green?)))
-                      (* green (.-green correction)) green)
-              blue (if (and correction (not (if overrides (contains? overrides :blue) blue?)))
-                     (* blue (.-blue correction)) blue)
-              white (if (and correction (not (if overrides (contains? overrides :white) white?)))
-                      (* white (.-white correction)) white)
-              scale (if (and (not blackout?) (.-dimmer fixture)) 1.0 intensity)
-              ^objects channels (.-channels fixture)]
-          (dotimes [channel-index (alength channels)]
-            (let [^DenseChannel channel (aget channels channel-index)
-                  kind (.-kind channel)
-                  fog-idle? (and (== 7 kind) (or blackout? (zero? master)
-                                                  (not (aget present (+ base (.-slot channel))))))
-                  level (case kind
-                          0 intensity 1 (* scale red) 2 (* scale green)
-                          3 (* scale blue) 4 (* scale white)
-                          5 (* scale (aget values (+ base (.-slot channel))))
-                          (aget values (+ base (.-slot channel))))
-                  scatter (.-scatter channel), compact-index (.-compactIndex channel)]
-              (if fog-idle?
-                (write-off-bytes! universes (::fog-off (.-fallback channel)))
-                (if scatter (pack-scatter! indexed scatter level)
-                    (pack-value! universes (.-fallback channel) level)))
-              (when (and compact (>= compact-index 0))
-                (aset ^doubles (aget compact-arrays (int compact-index)) index level)
-                (aset ^booleans (aget compact-masks (int compact-index)) index true))))
-          (when compact
-            (aset intensities index intensity)
-            (let [color-base (* index 3)]
-              (cond
-                (and (not (.-emitter fixture)) (.-dimmer fixture))
-                (let [emission (.-emission fixture)]
-                  (dotimes [component 3]
-                    (aset colors (+ color-base component) (* intensity (double (nth emission component))))))
-                (seq (.-tints fixture))
-                (write-emitter-tints! (.-tints fixture) nil values base colors color-base
-                                      (+ red white) (+ green white) (+ blue white) intensity)
-                :else
-                (do (aset colors color-base (* intensity (min 1.0 (+ red white))))
-                    (aset colors (inc color-base) (* intensity (min 1.0 (+ green white))))
-                    (aset colors (+ color-base 2) (* intensity (min 1.0 (+ blue white)))))))))))
+    (run-ranges! fixture-count
+      ;; Fixtures write disjoint DMX slots and compact rows, so ranges pack in parallel.
+      (fn [^long start ^long end]
+        (loop [index start]
+          (when (< index end)
+          (if-let [assigned (when general (aget general index))]
+            (pack-target! (nth (:fixtures patch) index) assigned options universes indexed compact)
+            (let [^DenseFixture fixture (aget fixtures index)
+                  blackout? (or blackout? (and dark-mask (aget dark-mask index)))
+                  base (* stride index)
+                  dimmer (if (aget present (+ base 3)) (aget values (+ base 3)) (if (.-emitter fixture) 1.0 0.0))
+                  intensity (if blackout? 0.0 (* master dimmer))
+                  extracted (if (.-extractMin fixture)
+                              (min (aget values base) (min (aget values (inc base)) (aget values (+ base 2)))) 0.0)
+                  red? (aget present (+ base 4)), green? (aget present (+ base 5))
+                  blue? (aget present (+ base 6)), white? (aget present (+ base 7))
+                  red (if red? (aget values (+ base 4)) (- (aget values base) extracted))
+                  green (if green? (aget values (+ base 5)) (- (aget values (inc base)) extracted))
+                  blue (if blue? (aget values (+ base 6)) (- (aget values (+ base 2)) extracted))
+                  white (if white? (aget values (+ base 7)) extracted)
+                  ^ColorCorrection correction (.-correction fixture)
+                  overrides (when (and correction explicit-overrides) (get explicit-overrides index))
+                  red (if (and correction (not (if overrides (contains? overrides :red) red?)))
+                        (* red (.-red correction)) red)
+                  green (if (and correction (not (if overrides (contains? overrides :green) green?)))
+                          (* green (.-green correction)) green)
+                  blue (if (and correction (not (if overrides (contains? overrides :blue) blue?)))
+                         (* blue (.-blue correction)) blue)
+                  white (if (and correction (not (if overrides (contains? overrides :white) white?)))
+                          (* white (.-white correction)) white)
+                  scale (if (and (not blackout?) (.-dimmer fixture)) 1.0 intensity)
+                  ^objects channels (.-channels fixture)]
+              (dotimes [channel-index (alength channels)]
+                (let [^DenseChannel channel (aget channels channel-index)
+                      kind (.-kind channel)
+                      fog-idle? (and (== 7 kind) (or blackout? (zero? master)
+                                                      (not (aget present (+ base (.-slot channel))))))
+                      level (case kind
+                              0 intensity 1 (* scale red) 2 (* scale green)
+                              3 (* scale blue) 4 (* scale white)
+                              5 (* scale (aget values (+ base (.-slot channel))))
+                              (aget values (+ base (.-slot channel))))
+                      scatter (.-scatter channel), compact-index (.-compactIndex channel)]
+                  (if fog-idle?
+                    (write-off-bytes! universes (::fog-off (.-fallback channel)))
+                    (if scatter (pack-scatter! indexed scatter level)
+                        (pack-value! universes (.-fallback channel) level)))
+                  (when (and compact (>= compact-index 0))
+                    (aset ^doubles (aget compact-arrays (int compact-index)) index level)
+                    (aset ^booleans (aget compact-masks (int compact-index)) index true))))
+              (when compact
+                (aset intensities index intensity)
+                (let [color-base (* index 3)]
+                  (cond
+                    (and (not (.-emitter fixture)) (.-dimmer fixture))
+                    (let [emission (.-emission fixture)]
+                      (dotimes [component 3]
+                        (aset colors (+ color-base component) (* intensity (double (nth emission component))))))
+                    (seq (.-tints fixture))
+                    (write-emitter-tints! (.-tints fixture) nil values base colors color-base
+                                          (+ red white) (+ green white) (+ blue white) intensity)
+                    :else
+                    (do (aset colors color-base (* intensity (min 1.0 (+ red white))))
+                        (aset colors (inc color-base) (* intensity (min 1.0 (+ green white))))
+                        (aset colors (+ color-base 2) (* intensity (min 1.0 (+ blue white))))))))))
+            (recur (unchecked-inc index))))))
     (cond-> {:values nil :universes universes :target-order (:target-order patch)}
       compact (assoc :compact (:view compact)))))
 

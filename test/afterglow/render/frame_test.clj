@@ -1137,3 +1137,18 @@
       (let [bad [a (assoc b :address 1)]]
         (dotimes [_ 2]
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"overlap" (frame/compile-patch bad))))))))
+
+(deftest a-large-rig-packs-in-parallel-ranges-to-the-serial-bytes
+  ;; 6,000 RGBW pixels cross the parallel packing threshold. The general path
+  ;; (resolved values requested) packs serially; both must write every byte alike.
+  (let [rig (vec (for [i (range 6000)]
+                   {:id (keyword (str "p" i)) :universe (inc (quot (* 4 i) 512)) :address (inc (mod (* 4 i) 512))
+                    :channels {:red 1 :green 2 :blue 3 :white 4}}))
+        patch (frame/compile-patch rig)
+        assignments (vec (for [i (range 0 6000 7)]
+                           {:target-id (keyword (str "p" i)) :attribute :color
+                            :value [(/ (mod i 13) 12.0) (/ (mod i 5) 4.0) 0.25]}))
+        bytes-of (fn [out] (into {} (map (fn [[u b]] [u (vec b)])) (:universes out)))
+        parallel (frame/resolve-frame patch assignments {:include-values? false :compact-values? true})
+        serial (frame/resolve-frame patch assignments {:include-values? true})]
+    (is (= (bytes-of serial) (bytes-of parallel)))))
