@@ -661,7 +661,8 @@
   emitted ahead of it. Returns the output blocks ([] when the group writes
   nothing) or nil to fall back to the general path.
 
-  `group` carries the member's :descriptor, :batch (validated, or nil for a
+  `group` is either a :members vector of member plans, composed in order
+  under the group :descriptor, or one member's plan. A plan carries the member's :descriptor, :batch (validated, or nil for a
   transform-only member over explicit targets), :program, :source and the
   member's HDR :gain and :gain-target?. `ctx` supplies the patch's
   :fixtures count, :index-of (IFn$OL, -1 when unknown) and, per fixture index,
@@ -702,7 +703,8 @@
                                 weights gain gain-target? extended? color? (boolean high?))]
                 (loop [row 0, written 0, partial? (some? weights)]
                   (if (= row n)
-                    (when (pos? written)
+                    (if (zero? written)
+                      []
                       [{:kind :batch :source source
                         :compiled (cond-> {:target-ids ids :target-indices indices
                                            :columns [{:attribute :color :components 3 :values out
@@ -760,30 +762,38 @@
                 ids (object-array fixtures)]
             (dorun (map-indexed (fn [k compiled] (when compiled (member-rows (:compiled compiled) k owner colours ids)))
                                 (peek composed)))
-            (let [by-source (java.util.LinkedHashMap.)]
+            (let [sources (vec (distinct (map :source members)))
+                  source-of (int-array (map #(.indexOf ^java.util.List sources (:source %)) members))
+                  counts (int-array (count sources))]
               (dotimes [fi fixtures]
                 (let [k (aget owner fi)]
                   (when-not (neg? k)
-                    (let [source (:source (nth members k))
-                          ^java.util.ArrayList rows (or (.get by-source source)
-                                                        (let [l (java.util.ArrayList.)] (.put by-source source l) l))]
-                      (.add rows fi)))))
-              (mapv (fn [[source ^java.util.ArrayList rows]]
-                      (let [n (.size rows)
-                            indices (int-array n)
-                            out (double-array (* 3 n))
-                            row-opacity (when weights (double-array n))]
-                        (loop [row 0, target-ids (transient [])]
-                          (if (= row n)
-                            {:kind :batch :source source
-                             :compiled (cond-> {:target-ids (persistent! target-ids) :target-indices indices
-                                                :columns [{:attribute :color :components 3 :values out
-                                                           :source-stride 3 :slot 0}]
-                                                :blend :replace :opacity opacity}
-                                         weights (assoc :afterglow.render.layers/opacities row-opacity))}
-                            (let [fi (long (.get rows row)) id (aget ids fi) at (* 3 fi)]
-                              (aset indices row (int fi))
-                              (write-rgb! out (* 3 row) (aget colours at) (aget colours (+ at 1)) (aget colours (+ at 2)))
-                              (when weights (aset ^doubles row-opacity row (* (double opacity) (double (get weights id 0)))))
-                              (recur (inc row) (conj! target-ids id)))))))
-                    by-source))))))))
+                    (let [s (aget source-of k)] (aset counts s (inc (aget counts s)))))))
+              (into []
+                    (keep (fn [s]
+                            (let [n (aget counts s)]
+                              (when (pos? n)
+                                (let [indices (int-array n)
+                                      out (double-array (* 3 n))
+                                      row-opacity (when weights (double-array n))]
+                                  (loop [fi 0, row 0, target-ids (transient [])]
+                                    (cond
+                                      (= row n)
+                                      {:kind :batch :source (nth sources s)
+                                       :compiled (cond-> {:target-ids (persistent! target-ids) :target-indices indices
+                                                          :columns [{:attribute :color :components 3 :values out
+                                                                     :source-stride 3 :slot 0}]
+                                                          :blend :replace :opacity opacity}
+                                                   weights (assoc :afterglow.render.layers/opacities row-opacity))}
+
+                                      (let [k (aget owner fi)] (or (neg? k) (not= s (aget source-of k))))
+                                      (recur (inc fi) row target-ids)
+
+                                      :else
+                                      (let [id (aget ids fi) at (* 3 fi)]
+                                        (aset indices row (int fi))
+                                        (write-rgb! out (* 3 row) (aget colours at) (aget colours (+ at 1)) (aget colours (+ at 2)))
+                                        (when weights
+                                          (aset ^doubles row-opacity row (* (double opacity) (double (get weights id 0)))))
+                                        (recur (inc fi) (inc row) (conj! target-ids id))))))))))
+                    (range (count sources))))))))))

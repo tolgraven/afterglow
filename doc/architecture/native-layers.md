@@ -130,16 +130,17 @@ Colour modifiers such as the keyhole bloom, the colour guard and the
 darkening sparkle usually cover a whole pixel rig. The renderer composes such
 a group from typed colour columns when all of these hold:
 
-- The group has one member. It can supply a single typed colour column, a
-  single block of eligible colour assignments, or just a transform over
-  explicit `:target-ids`.
+- Each member supplies a single typed colour column, a single block of
+  eligible colour assignments, or just a transform over explicit
+  `:target-ids`. A member without transforms needs a column or assignments.
+  A group can have several members, such as a macro of plain colour cues.
 - An eligible assignment has exactly `:target-id`, `:attribute :color`,
   `:blend` and `:value`. Each row targets a different colour-capable head,
   uses the same supported blend and provides three finite doubles within
   that head's colour range. The renderer packs those rows in target order.
   Exact opacities or backdrop values requiring Clojure's numeric semantics
   keep the frame on the general path.
-- Every transform writes `:color` with `:multiply`, `:rotate-hue`,
+- Every transform, if there are any, writes `:color` with `:multiply`, `:rotate-hue`,
   `:color-grade` or `:color-guard`. Their operands are `:previous`,
   `:incoming` or `:field` colour reads, or literals. A read's default must
   be a literal colour.
@@ -150,7 +151,10 @@ a group from typed colour columns when all of these hold:
 The renderer folds the colour of the typed batches and assignments emitted
 beneath the layer into a private array for the member's heads. It evaluates
 the program per head in primitive registers and returns one typed batch at
-the layer's position. This replaces one assignment map per head. Its
+the layer's position. Several members compose in order at full opacity, each
+over the stream and the members before it. The group opacity and weights then
+apply once to each head's final colour, in one batch per source of the last
+member that wrote it. This replaces one assignment map per head. Its
 arithmetic follows the general path's operations in order. For example,
 `:rotate-hue` clamps the colour to [0,1], as thi.ng's conversion does, and
 uses the same epsilon. Validation of values, blends and transform results
@@ -166,7 +170,7 @@ returned frame's metadata reports the outcome. It holds
 the frame. Otherwise `:afterglow.render.typed-layers/fallback` names why the
 frame fell back:
 
-- `:members`, `:member-writes`, `:previous-targets`, `:exact-opacity` or
+- `:member-writes`, `:previous-targets`, `:exact-opacity` or
   `:program` when a group's shape sent the frame to the general path
 - `:values` when a value, target or field could not be reproduced
 - `:fault-replay` when the frame was composed again after a fault
