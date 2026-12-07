@@ -310,7 +310,12 @@
            (:events changed)))
     (is (nil? (get-in changed [:model :instances "x" :reload-fault])) "a changed policy clears the recorded fault")
     (testing "the new policy adopts the definition the old one could not"
-      (let [adopted (get-in (engine/advance (:model changed) {:time-ms 20} compile) [:model :instances "x"])]
+      (let [frame (engine/advance (:model changed) {:time-ms 20} compile)
+            adopted (get-in frame [:model :instances "x"])]
+        (is (some #(= :effect/recovered (:type %)) (concat (:fault-events frame) (:intents frame)
+                                                           (get-in frame [:model :variables :runtime :events])))
+            "listeners hear that the fault is over")
+        (is (nil? (:retry-fault adopted)))
         (is (= 2 (:effect-version adopted)))
         (is (= {:frames 6} (:state adopted)) "preserve-state keeps the private state")
         (is (= 1 @calls) "the throwing migration is not attempted again")))

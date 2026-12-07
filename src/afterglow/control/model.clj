@@ -275,7 +275,9 @@
         changed (filterv #(not= reload-policy (:reload-policy % :pinned)) members)]
     {:model (reduce (fn [model {:keys [id]}]
                       (update-in model [:instances id]
-                                 #(-> % (assoc :reload-policy reload-policy) (dissoc :reload-fault))))
+                                 ;; As :instance/retry: the engine reports recovery once it adopts.
+                                 #(cond-> (-> % (assoc :reload-policy reload-policy) (dissoc :reload-fault))
+                                    (:reload-fault %) (assoc :retry-fault (:reload-fault %)))))
                     model changed)
      :events (mapv (fn [{:keys [id] :as instance}]
                      {:type :instance/reload-policy-changed :instance-id id
