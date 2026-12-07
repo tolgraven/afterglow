@@ -449,7 +449,7 @@
                 (map? value) (some (fn [[k v]] (or (check k (inc depth)) (check v (inc depth)))) value)
                 (or (vector? value) (set? value) (list? value)) (some #(check % (inc depth)) value)
                 :else :non-portable))]
-      (check value 0))))
+      (check value 1))))
 
 (defn- migrate-prepared
   "Run a pending :migrate transform for the candidate definition. Returns the
