@@ -159,7 +159,7 @@
 
 (def ^:private ^:const target-plan-max-slots 2048)
 
-(defn compile-patch
+(defn- compile-patch-uncached
   "Validate and compile fixtures to reusable immutable channel scatter metadata.
 
   Channel offsets are 1-based relative to fixture :address. Crossing address 512
@@ -299,6 +299,29 @@
                              (reduce (fn [common fixture] (into #{} (filter (::supported fixture)) common))
                                      (::supported (first compiled)) (rest compiled)) #{})
        :universes universes})))
+
+;; Many callers compile the same rig vector (save validation, budgets,
+;; substitution, the show loop). A compiled patch is immutable apart from its
+;; target-plan memo, which only holds derived answers, so the last few patches
+;; are shared by fixtures-vector identity. Failures are never cached.
+(def ^:private ^:const patch-memo-slots 4)
+(defonce ^:private patch-memo (java.util.concurrent.atomic.AtomicReference. []))
+
+(defn compile-patch
+  "Like compile-patch-uncached; see its docstring. Returns the same patch for
+  an identical fixtures vector while it is among the last few compiled."
+  [fixtures]
+  (if-let [hit (some (fn [[cached patch]] (when (identical? cached fixtures) patch))
+                     (.get ^java.util.concurrent.atomic.AtomicReference patch-memo))]
+    hit
+    (let [patch (compile-patch-uncached fixtures)]
+      (.updateAndGet ^java.util.concurrent.atomic.AtomicReference patch-memo
+                     (reify java.util.function.UnaryOperator
+                       (apply [_ entries]
+                         (into [[fixtures patch]]
+                               (comp (remove #(identical? (first %) fixtures)) (take (dec patch-memo-slots)))
+                               entries))))
+      patch)))
 
 (defn validate-patch
   "Return [] when a patch compiles, otherwise structured validation errors."
