@@ -181,3 +181,8 @@
   "Return the blocking [f jobs] mapper accepted by engine/advance."
   [pool]
   (partial map-work pool))
+
+(defn workers
+  "The pool's worker count, for callers that split work into that many jobs."
+  [^WorkerPool pool]
+  (.getMaximumPoolSize ^ThreadPoolExecutor (:executor pool)))

@@ -4,7 +4,8 @@
             [afterglow.render.ir :as ir]
             [afterglow.render.coverage :as coverage]
             [afterglow.render.fields :as fields]
-            [afterglow.render.frame :as frame]))
+            [afterglow.render.frame :as frame]
+            [afterglow.runtime.executor :as executor]))
 
 (def rgb {:id :rgb :position [1 2 3] :universe 1 :address 1
           :channels {:red 1 :green 2 :blue 3}})
@@ -1137,3 +1138,52 @@
       (let [bad [a (assoc b :address 1)]]
         (dotimes [_ 2]
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"overlap" (frame/compile-patch bad))))))))
+
+(deftest a-large-rig-packs-in-parallel-ranges-to-the-serial-bytes
+  ;; 6,000 pixels plus moving heads cross the parallel packing threshold. The
+  ;; heads take the general target path inside their ranges. Packing with the
+  ;; caller's workers must write every byte and compact row as a serial pack.
+  (with-open [pool (executor/create {:workers 3 :timeout-ms 5000})]
+    (let [pixels (for [i (range 6000)]
+                   {:id (keyword (str "p" i)) :universe (inc (quot (* 4 i) 512)) :address (inc (mod (* 4 i) 512))
+                    :channels {:red 1 :green 2 :blue 3 :white 4}})
+          heads (for [i (range 8)]
+                  {:id (keyword (str "m" i)) :universe 100 :address (inc (* 8 i)) :position [(double i) 3.0 0.0]
+                   :channels {:pan 1 :tilt 2 :dimmer 3 :red 4 :green 5 :blue 6}})
+          ;; Interleave so moving heads fall in different ranges.
+          rig (vec (concat (take 1500 pixels) (take 4 heads) (drop 1500 pixels) (drop 4 heads)))
+          patch (frame/compile-patch rig)
+          assignments (vec (concat
+                            (for [i (range 0 6000 7)]
+                              {:target-id (keyword (str "p" i)) :attribute :color
+                               :value [(/ (mod i 13) 12.0) (/ (mod i 5) 4.0) 0.25]})
+                            (for [i (range 8)]
+                              {:target-id (keyword (str "m" i)) :attribute :aim :value [0.0 0.0 (double i)]})))
+          bytes-of (fn [out] (into {} (map (fn [[u b]] [u (vec b)])) (:universes out)))
+          options {:include-values? false :compact-values? true}
+          blocks [{:kind :assignments :assignments assignments}]
+          serial (frame/resolve-contributions patch blocks options)
+          parallel (frame/resolve-contributions patch blocks (assoc options :pack-mapper (executor/mapper pool) :pack-workers (executor/workers pool)))
+          ids (range 0 (count rig) 211)]
+      (is (= (bytes-of serial) (bytes-of parallel)))
+      (is (= (frame/project-compact (:compact serial) ids) (frame/project-compact (:compact parallel) ids)))
+      (is (= (bytes-of (frame/resolve-frame patch assignments {:include-values? true})) (bytes-of parallel))
+          "and match the general path"))))
+
+(deftest a-parallel-pack-rethrows-the-first-failing-range
+  (with-open [pool (executor/create {:workers 3 :timeout-ms 5000})]
+    (let [rig (vec (for [i (range 5000)]
+                     {:id i :universe (inc (quot (* 3 i) 510)) :address (inc (mod (* 3 i) 510))
+                      :channels {:red 1 :green 2 :blue 3}}))
+          patch (frame/compile-patch rig)
+          failures (atom [])
+          pack-scatter @#'frame/pack-scatter!]
+      (with-redefs [frame/pack-scatter! (fn [buffers channel ^double level]
+                                          (pack-scatter buffers channel level)
+                                          (when (zero? (mod (.-index ^afterglow.render.frame.ChannelScatter channel) 509))
+                                            (throw (ex-info "boom" {:universe (.-universe ^afterglow.render.frame.ChannelScatter channel)}))))]
+        (doseq [options [{} {:pack-mapper (executor/mapper pool) :pack-workers 3}]]
+          (swap! failures conj (try (frame/resolve-frame patch [] (assoc options :include-values? false)) nil
+                                    (catch clojure.lang.ExceptionInfo error (ex-data error))))))
+      (is (= 1 (count (distinct @failures))))
+      (is (= {:universe 0} (first @failures))))))
