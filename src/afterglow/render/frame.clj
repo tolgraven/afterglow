@@ -304,12 +304,45 @@
        (catch clojure.lang.ExceptionInfo error
          [(assoc (ex-data error) :message (.getMessage error))])))
 
-(defn- blend-value [previous value blend opacity]
+(defn- double3? [v]
+  (and (instance? clojure.lang.PersistentVector v) (== 3 (count v))
+       (instance? Double (nth v 0)) (instance? Double (nth v 1)) (instance? Double (nth v 2))))
+
+(defn- mix-replace ^double [^double o ^double before ^double v]
+  (+ before (* o (- v before))))
+
+(defn- mix-add ^double [^double o ^double before ^double v]
+  (+ before (* o (- (+ before v) before))))
+
+(defn- blend-double3
+  "`blend-value-general` for three Doubles under :replace or :add, with the
+  same operation order in primitive arithmetic: bit-identical, with no
+  closure or boxed step per component."
+  [previous value add? opacity]
+  (let [p0 (if previous (double (nth previous 0)) 0.0)
+        p1 (if previous (double (nth previous 1)) 0.0)
+        p2 (if previous (double (nth previous 2)) 0.0)
+        v0 (double (nth value 0)) v1 (double (nth value 1)) v2 (double (nth value 2))]
+    (if (== 1 opacity)
+      (if add? [(+ p0 v0) (+ p1 v1) (+ p2 v2)] value)
+      (let [o (double opacity)]
+        (if add?
+          [(mix-add o p0 v0) (mix-add o p1 v1) (mix-add o p2 v2)]
+          [(mix-replace o p0 v0) (mix-replace o p1 v1) (mix-replace o p2 v2)])))))
+
+(defn- blend-value-general [previous value blend opacity]
   (let [op (case blend :replace (fn [_ value] value) :max max :add +)
         composite (if (== 1 opacity) op (fn [before value] (+ before (* opacity (- (op before value) before)))))]
     (if (vector? value)
       (mapv composite (or previous (vec (repeat (count value) 0))) value)
       (composite (or previous 0) value))))
+
+(defn- blend-value [previous value blend opacity]
+  (if (and (or (identical? :replace blend) (identical? :add blend))
+           (double3? value) (or (nil? previous) (double3? previous))
+           (or (instance? Double opacity) (and (number? opacity) (== 1 opacity))))
+    (blend-double3 previous value (identical? :add blend) opacity)
+    (blend-value-general previous value blend opacity)))
 
 (defn- profiled-fog-channel [fixture]
   (let [channel (get-in fixture [:compiled-channels :fog])]

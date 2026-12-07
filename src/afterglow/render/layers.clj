@@ -14,7 +14,10 @@
 
 (defn- xyz? [v] (and (vector? v) (= 3 (count v)) (every? finite? v)))
 
-(defn- color? [x] (and (record? x) (satisfies? color/IRGBConvert x)))
+(defn- color? [x]
+  ;; The interface check answers thi.ng's own colour records without
+  ;; `satisfies?`'s protocol lookup; `satisfies?` still covers extensions.
+  (and (record? x) (or (instance? thi.ng.color.core.IRGBConvert x) (satisfies? color/IRGBConvert x))))
 
 (defn- rgb [x]
   (if (color? x)

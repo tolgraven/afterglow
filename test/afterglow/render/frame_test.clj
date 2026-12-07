@@ -1096,3 +1096,24 @@
       (is (= (frame/portable-frame (render expanded)) (frame/portable-frame (render compact))))
       (is (= [128 64 128] (bytes-at (render compact) 1 1 4 7))))
     (is (= rgb-tuple (vec (:values compact))))))
+
+(deftest primitive-colour-blends-match-the-general-blend-bit-for-bit
+  (let [fast #'frame/blend-value
+        general #'frame/blend-value-general
+        bits (fn [v] (if (vector? v) (mapv #(Double/doubleToRawLongBits (double %)) v) v))
+        components [0.0 -0.0 1.0 0.5 0.1 0.2 0.3 0.7 1e-300 0.9999999999 2.5]
+        rng (java.util.Random. 908)
+        pick #(nth components (.nextInt rng (count components)))]
+    (dotimes [_ 20000]
+      (let [blend (if (.nextBoolean rng) :replace :add)
+            previous (when (pos? (.nextInt rng 4)) [(pick) (pick) (pick)])
+            value [(pick) (pick) (pick)]
+            opacity (nth [1 1.0 0.5 0.0 (pick)] (.nextInt rng 5))
+            expected (general previous value blend opacity)
+            actual (fast previous value blend opacity)]
+        (is (= (bits expected) (bits actual)) [previous value blend opacity])
+        (is (= (map class expected) (map class actual)))))
+    (testing "other shapes and blends take the general path"
+      (is (= [1 0 0] (fast [0 0 0] [1 0 0] :add 1)))
+      (is (= [0.5 0.7 0.9] (fast [0.5 0.2 0.9] [0.1 0.7 0.3] :max 1)))
+      (is (= 0.75 (fast 0.5 0.25 :add 1))))))
