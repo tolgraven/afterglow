@@ -42,11 +42,14 @@
 
 ;; The patch's bounded memo of typed batch target plans (see target-plan). It
 ;; prints as one short line, not as its slots.
+(deftype PlanTable [^long salt ^java.util.concurrent.atomic.AtomicReferenceArray slots])
+
 (deftype TargetPlans [^java.util.concurrent.atomic.AtomicReference table
                       ^java.util.concurrent.atomic.AtomicInteger sweep]
   Object
   (toString [_] (str "TargetPlans["
-                     (.length ^java.util.concurrent.atomic.AtomicReferenceArray (.get table)) " slots]")))
+                     (.length ^java.util.concurrent.atomic.AtomicReferenceArray (.-slots ^PlanTable (.get table)))
+                     " slots]")))
 
 (defn- compile-color-correction [trims]
   (when (seq trims)
@@ -293,7 +296,7 @@
        ;; A bounded memo of batch target plans (see target-plan). It holds only
        ;; derived, immutable answers; a lost race or eviction just recomputes one.
        ::target-plans (TargetPlans. (java.util.concurrent.atomic.AtomicReference.
-                                     (AtomicReferenceArray. (int target-plan-slots)))
+                                     (PlanTable. 0 (AtomicReferenceArray. (int target-plan-slots))))
                                     (java.util.concurrent.atomic.AtomicInteger.))
        ::common-attributes (if (seq compiled)
                              (reduce (fn [common fixture] (into #{} (filter (::supported fixture)) common))
@@ -1187,30 +1190,65 @@
             slot
             (recur (inc probe))))))))
 
-(defn- grown-table
-  "A table twice the size holding the live plans of `table`."
-  [^AtomicReferenceArray table current?]
-  (let [bigger (AtomicReferenceArray. (* 2 (.length table)))]
-    (dotimes [slot (.length table)]
-      (let [entry (.get table slot)]
-        (when (current? entry)
-          (let [key (plan-key entry)]
-            (when-let [free (probe-slot bigger (System/identityHashCode key) key current?)]
-              (.set bigger (int free) entry))))))
-    bigger))
+(defn- plan-hash
+  "The probe origin of a key vector. Salt 0 is the identity hash; another salt
+  scrambles it, so a rebuilt table separates keys whose hashes cluster."
+  [salt ids]
+  (let [h (System/identityHashCode ids)]
+    (if (zero? (long salt))
+      h
+      (let [h (unchecked-multiply (bit-xor (long h) (long salt)) -7046029254386353131)]
+        (bit-and (bit-xor h (unsigned-bit-shift-right h 32)) 0x7fffffff)))))
+
+(def ^:private ^:const target-plan-reseeds
+  "Salts tried at the size limit before a plan is left uncached."
+  8)
+
+(defn- rebuilt-table
+  "A table of `size` slots under `salt` holding every live plan of `table`,
+  or nil when some live plan finds no slot in its probe window."
+  [^PlanTable table size salt current?]
+  (let [^AtomicReferenceArray old (.-slots table)
+        bigger (AtomicReferenceArray. (int size))]
+    (loop [slot 0]
+      (if (= slot (.length old))
+        (PlanTable. salt bigger)
+        (let [entry (.get old slot)]
+          (if (current? entry)
+            (let [key (plan-key entry)]
+              (if-let [free (probe-slot bigger (plan-hash salt key) key current?)]
+                (do (.set bigger (int free) entry) (recur (inc slot)))
+                nil))
+            (recur (inc slot))))))))
+
+(defn- next-table
+  "A table with room for one more plan: twice the size under its salt below
+  the limit, else the same or limit size under each next salt in turn."
+  [^PlanTable table current?]
+  (let [length (.length ^AtomicReferenceArray (.-slots table))
+        salt (.-salt table)]
+    (or (when (< length target-plan-max-slots)
+          (rebuilt-table table (* 2 length) salt current?))
+        (some #(rebuilt-table table (min target-plan-max-slots (* 2 length))
+                              (unchecked-add salt (unchecked-multiply (long %) -7046029254386353131)) current?)
+              (range 1 (inc target-plan-reseeds))))))
 
 (defn- remember-plan!
   "Publish a plan without evicting another live one. A full probe window
-  doubles the table up to its limit; past that the plan is simply not cached."
-  [^TargetPlans plans plan ids hash current?]
-  (loop []
+  doubles the table up to its limit. At the limit the table is rebuilt under
+  a new hash salt, so clustered identity hashes cannot keep a live plan out;
+  only when no salt places every live plan is this one left uncached."
+  [^TargetPlans plans plan ids current?]
+  (loop [attempts 0]
     (let [^java.util.concurrent.atomic.AtomicReference holder (.-table plans)
-          ^AtomicReferenceArray table (.get holder)]
-      (if-let [slot (probe-slot table hash ids current?)]
-        (.set table (int slot) plan)
-        (when (< (.length table) target-plan-max-slots)
-          (.compareAndSet holder table (grown-table table current?))
-          (recur))))))
+          ^PlanTable table (.get holder)
+          ^AtomicReferenceArray slots (.-slots table)]
+      (if-let [slot (probe-slot slots (plan-hash (.-salt table) ids) ids current?)]
+        (.set slots (int slot) plan)
+        (when (< attempts 4)
+          (when-let [replacement (next-table table current?)]
+            (.compareAndSet holder table replacement)
+            (recur (inc attempts))))))))
 
 (defn- target-plan
   "Target indices and common support for a batch's target IDs. Only a
@@ -1228,9 +1266,10 @@
   (let [^TargetPlans plans (::target-plans patch)]
     (if-not (and plans (instance? clojure.lang.PersistentVector ids))
       (compute-target-plan patch ids)
-      (let [^AtomicReferenceArray table (.get ^java.util.concurrent.atomic.AtomicReference (.-table plans))
+      (let [^PlanTable salted (.get ^java.util.concurrent.atomic.AtomicReference (.-table plans))
+            ^AtomicReferenceArray table (.-slots salted)
             by-id (:by-id patch), order (:target-order patch)
-            mask (dec (.length table)), hash (System/identityHashCode ids)
+            mask (dec (.length table)), hash (plan-hash (.-salt salted) ids)
             current? (fn [^TargetPlan plan]
                        (and plan (identical? by-id (.-by-id plan)) (identical? order (.-target-order plan))
                             (some? (plan-key plan))))]
@@ -1247,14 +1286,14 @@
                       entry (.get table slot)]
                   (when (and entry (not (current? entry)))
                     (.compareAndSet table slot entry nil))))
-              (remember-plan! plans plan ids hash current?)
+              (remember-plan! plans plan ids current?)
               plan))))))
 
 (defn- memoized-target-plans
   "The number of plans a compiled patch currently retains (for tests)."
   [patch]
-  (let [^AtomicReferenceArray table (.get ^java.util.concurrent.atomic.AtomicReference
-                                          (.-table ^TargetPlans (::target-plans patch)))]
+  (let [^AtomicReferenceArray table (.-slots ^PlanTable (.get ^java.util.concurrent.atomic.AtomicReference
+                                                              (.-table ^TargetPlans (::target-plans patch))))]
     (count (filter #(.get table %) (range (.length table))))))
 
 (defn batch-field-type
