@@ -1,5 +1,5 @@
 (ns afterglow.output.scheduler-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
             [afterglow.render.frame :as render]
             [afterglow.render.presentation :as presentation]
             [afterglow.output.retirement :as retirement]
@@ -322,6 +322,32 @@
         (is (= 75 (present 225)) "The first slot after the 210 ms delayed target can use the sample")
         (is (false? (finish (begin 10 250 240 fractional) 261 155)))
         (is (= 45 (present 275)) "Fallback fades the last valid 75-byte source"))
+      (finally (scheduler/close! owner)))))
+
+(deftest a-late-direct-sample-makes-its-deadline-while-the-publisher-has-not-sent-it
+  (let [physical (atom 0) sent (atom []) owner (capture physical sent)
+        begin (fn [slot due start]
+                (reset! physical start)
+                (scheduler/begin-frame! owner 0 @patch {} false {:slot slot :started-at-ms start :deadline-ms due}))
+        finish (fn [token at red] (reset! physical at) (scheduler/complete! owner token (frame red 0 0)))
+        present (fn [due at]
+                  (reset! physical at)
+                  (scheduler/publish! owner due)
+                  (first (get-in (last @sent) [:bytes 0])))]
+    (try
+      (is (true? (finish (begin 1 25 15) 20 11)))
+      (is (= 11 (present 25 25.5)))
+      (testing "ready 0.8 ms late, before the 50 ms send wakes"
+        (is (true? (finish (begin 2 50 45) 50.8 22)))
+        (is (= 22 (present 50 51.6))))
+      (testing "ready after the 75 ms send already went out"
+        (let [late (begin 3 75 70)]
+          (is (= 22 (present 75 75.4)))
+          (is (false? (finish late 76 33)))))
+      (let [status (scheduler/status owner)]
+        (is (= 1 (:rescued-late-renders status)))
+        (is (= 1 (:missed-render-deadlines status)))
+        (is (zero? (:expired-at-publication status 0))))
       (finally (scheduler/close! owner)))))
 
 (deftest presented-direct-samples-are-not-counted-as-expired-when-they-retire

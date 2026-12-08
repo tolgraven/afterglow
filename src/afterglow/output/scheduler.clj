@@ -39,6 +39,7 @@
      :receipt-drops (AtomicLong. 0)
      :queue (atom []) :lock (Object.) :closed? (atom false)
      :scheduler (atom nil) :timeline (atom nil) :ready (atom nil) :state (atom nil)
+     :published-through (atom nil)
      :status (atom {:published 0 :coalesced 0})}))
 
 (defn- gate! [owner epoch patch options dark? {:keys [timeline-id output-context]}]
@@ -120,9 +121,14 @@
           entry {:generation (:generation token) :packet packet :due-at-ms expiry}]
       (when (:slot token)
         (reset! (:ready owner) (assoc (select-keys token [:slot :time-ms :show-time-ms :beat :inputs-at-ms]) :ready-at-ms ready)))
-      (if (and due (> ready due))
-        (do (swap! (:status owner) update :missed-render-deadlines (fnil inc 0)) false)
-        (enqueue! owner entry)))))
+      ;; A direct sample ready after its deadline still makes that deadline's
+      ;; send if the publisher has not reached it: its wake runs ~1.6 ms late
+      ;; on macOS (tolglow#298). Buffered samples keep the strict target.
+      (cond
+        (not (and due (> ready due))) (enqueue! owner entry)
+        (and (zero? latency) (< (or @(:published-through owner) Double/NEGATIVE_INFINITY) due))
+        (do (swap! (:status owner) update :rescued-late-renders (fnil inc 0)) (enqueue! owner entry))
+        :else (do (swap! (:status owner) update :missed-render-deadlines (fnil inc 0)) false)))))
 
 (defn- admit-completion [gate deadline-ms state {:keys [generation due-at-ms packet]}]
   (cond
@@ -283,7 +289,8 @@
    (locking (:lock owner)
      (when-not @(:closed? owner)
        (when-let [gate @(:gate owner)]
-         (let [now ((:now-ms owner))
+         (let [_ (when deadline-ms (swap! (:published-through owner) #(max (or % deadline-ms) deadline-ms)))
+               now ((:now-ms owner))
                previous @(:state owner)
                state (current-policy gate previous deadline-ms)
                entries @(:queue owner)
