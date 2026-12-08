@@ -122,13 +122,15 @@
       (when (:slot token)
         (reset! (:ready owner) (assoc (select-keys token [:slot :time-ms :show-time-ms :beat :inputs-at-ms]) :ready-at-ms ready)))
       ;; A direct sample ready after its deadline still makes that deadline's
-      ;; send if the publisher has not reached it: its wake runs ~1.6 ms late
-      ;; on macOS (tolglow#298). Buffered samples keep the strict target.
-      (cond
-        (not (and due (> ready due))) (enqueue! owner entry)
-        (and (zero? latency) (< (or @(:published-through owner) Double/NEGATIVE_INFINITY) due))
-        (do (swap! (:status owner) update :rescued-late-renders (fnil inc 0)) (enqueue! owner entry))
-        :else (do (swap! (:status owner) update :missed-render-deadlines (fnil inc 0)) false)))))
+      ;; send if the scheduled publisher has not reached it: its wake runs
+      ;; ~1.6 ms late on macOS (tolglow#298). Buffered samples keep the strict
+      ;; target. A sample that loses the race to the publisher's queue read
+      ;; expires at the next send; publish! counts the rescues it presents.
+      (if (or (not (and due (> ready due)))
+              (and (zero? latency)
+                   (when-let [published @(:published-through owner)] (< published due))))
+        (enqueue! owner entry)
+        (do (swap! (:status owner) update :missed-render-deadlines (fnil inc 0)) false)))))
 
 (defn- admit-completion [gate deadline-ms state {:keys [generation due-at-ms packet]}]
   (cond
@@ -138,7 +140,9 @@
     :else
     (let [{next-state :state accepted? :accepted?} (policy/complete state packet)]
       (if accepted?
-        (update next-state :history
+        (update (cond-> next-state (and due-at-ms (> (:completed-at-ms packet) due-at-ms))
+                  (update :rescued-late-renders (fnil inc 0)))
+                :history
                 (fn [history]
                   (update history (dec (count history)) merge
                           (assoc (select-keys packet [:calibration :calibration-verified? :inputs-at-ms :safety-state])
@@ -279,7 +283,8 @@
   (swap! (:status owner) #(-> % (update :published inc)
                               (assoc :last (:presentation packet)
                                      :accepted (:accepted state) :dropped (:dropped state)
-                                     :expired-at-publication (:expired-at-publication state 0)))))
+                                     :expired-at-publication (:expired-at-publication state 0)
+                                     :rescued-late-renders (:rescued-late-renders state 0)))))
 
 (defn publish!
   "Present one physical deadline. Safe to call manually with an injected clock.

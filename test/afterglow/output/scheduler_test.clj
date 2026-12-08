@@ -344,10 +344,26 @@
         (let [late (begin 3 75 70)]
           (is (= 22 (present 75 75.4)))
           (is (false? (finish late 76 33)))))
+      (testing "the publisher reads its queue between the check and the enqueue"
+        (let [token (begin 4 100 95)
+              enqueue @#'scheduler/enqueue!]
+          (with-redefs [scheduler/enqueue! (fn [o entry] (scheduler/publish! o 100) (enqueue o entry))]
+            (is (true? (finish token 100.5 44))))
+          (is (= 22 (present 125 125.3)) "the lost sample expires instead of presenting")))
       (let [status (scheduler/status owner)]
-        (is (= 1 (:rescued-late-renders status)))
+        (is (= 1 (:rescued-late-renders status)) "only the presented rescue counts")
         (is (= 1 (:missed-render-deadlines status)))
-        (is (zero? (:expired-at-publication status 0))))
+        (is (= 1 (:expired-at-publication status 0))))
+      (finally (scheduler/close! owner)))))
+
+(deftest late-direct-samples-are-dropped-until-a-scheduled-deadline-was-published
+  (let [physical (atom 0) sent (atom []) owner (capture physical sent)]
+    (try
+      (reset! physical 15)
+      (let [token (scheduler/begin-frame! owner 0 @patch {} false {:slot 1 :started-at-ms 15 :deadline-ms 25})]
+        (reset! physical 400)
+        (is (false? (scheduler/complete! owner token (frame 9 0 0)))))
+      (is (= 1 (:missed-render-deadlines (scheduler/status owner))))
       (finally (scheduler/close! owner)))))
 
 (deftest presented-direct-samples-are-not-counted-as-expired-when-they-retire
