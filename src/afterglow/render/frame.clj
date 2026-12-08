@@ -1226,11 +1226,17 @@
     (TargetPlan. (java.lang.ref.WeakReference. ids) (:by-id patch) (:target-order patch)
                  indices (common-support (:by-id patch) ids))))
 
+(def ^:private ^:const aliasable-rows
+  "The most rows `vec`/`createOwning` keep in the caller's array (one 32-slot
+  tail). A longer PersistentVector copies its source, so it cannot change."
+  32)
+
 (defn- rows-match?
   "Whether every row still names the patch row the plan maps it to. `vec` of a
   small Object[] aliases that array, so a vector's identity does not prove its
   contents; equality with the mapped target-order ID does, because :by-id is
-  an ordinary hash map over the same IDs."
+  an ordinary hash map over the same IDs. A vector longer than one tail owns
+  its arrays, so the plan built from it still holds."
   [^TargetPlan plan ^clojure.lang.PersistentVector ids]
   (let [^ints indices (.-indices plan)
         ^clojure.lang.PersistentVector order (.-target-order plan)
@@ -1240,6 +1246,7 @@
         prefix (when-not indices (.iterator order))]
     (loop [row 0]
       (or (= row n)
+          (> n (long aliasable-rows))
           (let [id (.next rows)
                 expected (if prefix (.next ^java.util.Iterator prefix) (.nth order (aget indices row)))]
             (and (or (identical? id expected) (= id expected))
@@ -1457,24 +1464,29 @@
   (let [^doubles source values, row-count (count target-ids), components (int components)
         stride (long stride) opacity (double opacity) source-stride (long source-stride)
         skip (long (::coverage/validate-prefix column 0))
-        high? (and (::hdr? patch) (hdr/light-attributes attribute))]
+        high? (and (::hdr? patch) (hdr/light-attributes attribute))
+        ;; Per-row HDR permission reads a fixture only for a dimmer column.
+        fixtures (when (and high? (= :dimmer attribute)) (:fixtures patch))
+        ;; Resolved once: a keyword `case` hashes its key on every value.
+        blend-code (long (case blend :replace 0 :add 1 :max 2 3))]
     (when (pos? skip)
       (validate-covered-prefix! patch attribute high? source components source-stride skip excluded))
     (dotimes [offset (- row-count skip)]
       (let [row (+ skip offset)
             index (if target-indices (long (aget ^ints target-indices row)) row)
             base (* index stride)
-            opacity (if opacities (aget ^doubles opacities row) opacity)]
+            opacity (if opacities (aget ^doubles opacities row) opacity)
+            permitted? (boolean (and high? (or (nil? fixtures) (::emission-channels (nth fixtures index)))))]
         (when-not (or (and opacities (zero? opacity)) (and excluded (aget excluded (int index))))
           (dotimes [component components]
-            (let [value (aget source (+ (* row source-stride) component))
-                  permitted? (and high? (or (not= :dimmer attribute)
-                                             (::emission-channels (nth (:fixtures patch) index))))]
+            (let [value (aget source (+ (* row source-stride) component))]
               (when-not (and (Double/isFinite value) (<= 0.0 value) (or permitted? (<= value 1.0)))
                 (fail! "Typed batch value must be finite and within [0,1]" {:attribute attribute :row row :value value}))
               (let [destination (+ base (int slot) component)
                     before (aget target-values destination)
-                    blended (case blend :replace value :add (+ before value) :max (max before value))
+                    blended (case blend-code
+                              0 value 1 (+ before value) 2 (max before value)
+                              (throw (IllegalArgumentException. (str "No matching clause: " blend))))
                     level (if (== 1.0 opacity) blended (+ before (* opacity (- blended before))))]
                 (when-not (and (Double/isFinite level) (<= 0.0 level) (or permitted? (<= level 1.0)))
                   (fail! "Blended assignment exceeds its finite attribute range"
