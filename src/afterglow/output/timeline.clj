@@ -31,9 +31,15 @@
   The wake reserve is the largest of the recent wake lags, not an upper
   percentile: OS timer coalescing (macOS, background process) releases the
   worker up to ~8 ms late in bursts, and a p90 reserve missed ~3% of frames
-  that rendered in ~1.3 ms (tolglow#298)."
+  that rendered in ~1.3 ms (tolglow#298). A lag beyond half a period is a
+  stall (GC, preemption), not coalescing: it counts only while it is the
+  latest sample, so one stall cannot hold the lead (and latency) high."
   [{:keys [costs wake-lags period-ms]}]
-  (let [wake (if (seq wake-lags) (min period-ms (reduce max wake-lags)) 0)]
+  (let [stall (/ period-ms 2.0)
+        wake (if (seq wake-lags)
+               (min period-ms (max (peek wake-lags)
+                                   (reduce (fn [m lag] (if (<= lag stall) (max m lag) m)) 0.0 wake-lags)))
+               0)]
     (if (seq costs)
       (let [latest (peek costs)
             confirmed (if (> (count costs) 1) (min latest (nth costs (- (count costs) 2))) 0)

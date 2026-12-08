@@ -49,3 +49,16 @@
         lead (t/lead-ms state)]
     (is (>= lead (+ 8.1 1.3)) "the worst recent wake plus a normal render fits")
     (is (< lead 11.0) "the reserve stays within a few ms of that")))
+
+(deftest one-stall-does-not-hold-the-lead-high
+  ;; A 40 ms stall counts while it is the latest wake, then drops out at once.
+  (let [run (fn [lags]
+              (reduce (fn [state [i lag]]
+                        (let [ticket (t/next-render state (* 25 i))
+                              started (+ (:start-at-ms ticket) lag)]
+                          (t/observed state ticket started (+ started 1.3) (+ started 1.4))))
+                      (t/timeline 0 25) (map-indexed vector lags)))
+        stalled (run (concat (repeat 20 2.0) [40.0]))
+        after (run (concat (repeat 20 2.0) [40.0 2.0]))]
+    (is (>= (t/lead-ms stalled) 25) "the latest stall is reserved")
+    (is (< (t/lead-ms after) 5.0) "one prompt wake later the reserve is back to normal")))
