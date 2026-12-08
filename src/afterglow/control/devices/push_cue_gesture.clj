@@ -53,7 +53,7 @@
           (when (= version (:version current)) current))
       current)))
 
-(defn- expression-plan [options model device-id cue-id schemas]
+(defn- expression-plan [options model device-id cue-id schemas param-order]
   (let [policy (expressive/policy model device-id cue-id (expressive/profile-defaults options cue-id))
         overrides (:params policy)
         disabled-axes (into #{} (map keyword) (:disabled-axes policy))
@@ -68,7 +68,10 @@
                                                     (not (contains? overrides param))) param)))
                               schemas))]
     (assoc (expressive/plan (apply dissoc schemas legacy-params) (:axes options) overrides
-                            (dissoc policy :params))
+                            (cond-> (dissoc policy :params)
+                              (seq param-order) (assoc :param-order param-order)
+                              ;; Legacy velocity flags already drive pressure on Push 2.
+                              (and (seq legacy-params) (seq legacy-axes)) (assoc :fallback-skip-axes legacy-axes)))
            :legacy-axes legacy-axes :legacy-params (select-keys schemas legacy-params))))
 
 (defn- expression-values [plan axes current]
@@ -82,15 +85,19 @@
   gives cue-id's schemas on device-id, resolving profile defaults and the
   persisted expressive policy as cue gestures do. options takes :axes,
   :legacy-velocity? and the mapping options of configure. current holds
-  the instance's present values (empty at launch)."
-  [options model device-id cue-id schemas axes current]
-  (expression-values (expression-plan options model device-id cue-id schemas) axes current))
+  the instance's present values (empty at launch). param-order is the
+  definition's :param-order, which orders fallback mappings."
+  ([options model device-id cue-id schemas axes current]
+   (launch-values options model device-id cue-id schemas axes current nil))
+  ([options model device-id cue-id schemas axes current param-order]
+   (expression-values (expression-plan options model device-id cue-id schemas param-order) axes current)))
 
 (defn- edit-commands [options model pad axes]
   (let [instance (get-in model [:instances (:instance-id pad)])]
     (when (= :running (:phase instance))
       (let [current (:params instance)
-            plan (expression-plan options model (:device-id pad) (:cue-id pad) (get-in instance [:definition :params]))]
+            plan (expression-plan options model (:device-id pad) (:cue-id pad) (get-in instance [:definition :params])
+                                  (get-in instance [:definition :param-order]))]
         (into [] (comp (remove (fn [[param value]] (= value (get current param))))
                        (map (fn [[param value]] {:op :param/set :instance-id (:id instance) :param param :value value})))
               (sort-by (comp str key) (expression-values plan axes current)))))))
@@ -125,8 +132,10 @@
                           (or (:launch-mode options) (:launch-mode cue) (when (:held cue) :held)
                               (:default-launch-mode options) :persistent))
           device-id (or (:mapping-id options) (:session-id options) (get-in envelope [:source :session-id]))
-          plan (expression-plan options model device-id cue-id (:params cue-definition {}))
-          expressive? (or (seq (:mappings plan)) (seq (:legacy-params plan)))
+          plan (expression-plan options model device-id cue-id (:params cue-definition {}) (:param-order cue-definition))
+          ;; Fallback mappings (every cue gets some expression) keep the cue's
+          ;; tap/hold choice: they act once its instance is held, not at launch.
+          expressive? (or (seq (remove #(= :fallback (:origin %)) (:mappings plan))) (seq (:legacy-params plan)))
           modifier? (modifier-held? options surface)
           strike (cond-> (select-keys axes (:axes options)) (some? value) (assoc :strike value))
           target (:target-selector surface)
@@ -139,7 +148,9 @@
           launch-data (when (#{:launch :idle-wait} kind)
                         (let [current (merge (update-vals (:params cue-definition {}) :default)
                                              (:params cue) (:saved-params cue))]
-                          (cond-> {:velocity (:strike strike) :params (expression-values plan strike current)}
+                          (cond-> {:velocity (:strike strike)
+                                   ;; Resting MPE axes at note-on must not move fallback params.
+                                   :params (expression-values (expressive/without-fallback plan) strike current)}
                             target (assoc :selector target))))
           token (:command-id envelope)
           pad {:kind kind :token token :cue-id cue-id :cue-version (:version cue)
