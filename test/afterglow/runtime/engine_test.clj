@@ -741,7 +741,13 @@
             ok (late "ok" 2.5)]
         (is (= :invalid-launch (get-in (late "passed" 1.9) [:ack :code])) "beat 2.0 at 1000")
         (is (= [1250.0 2.5] ((juxt :started-at-ms :started-at-beat)
-                             (get-in ok [:model :instances (get-in ok [:ack :instance-id])]))))))
+                             (get-in ok [:model :instances (get-in ok [:ack :instance-id])]))))
+        (testing "or from the transport's own time, where the host advanced it before commands"
+          (let [hosted (control/apply-command (-> show (assoc :time-ms 0) (assoc-in [:transport :time-ms] 750))
+                                              {:op :cue/launch :cue-id :music :command-id "hosted" :show-id (:show-id show)
+                                               :epoch (:epoch show) :time-ms 750 :source {:adapter :test}
+                                               :launch {:start-at-beat 2.0}})]
+            (is (= 1000.0 (get-in hosted [:model :instances (get-in hosted [:ack :instance-id]) :started-at-ms])))))))
     (testing "paused before its start, its frozen clock moves to the frame that starts it"
       (let [paused (control! (assoc ahead :time-ms 800) {:op :instance/pause :instance-id id})
             started (at paused 1050 2.02 true)]

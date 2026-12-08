@@ -421,11 +421,13 @@
   1000)
 
 (defn- projected-ms
-  "When the playing transport, at the model's beat and time, reaches `beat`
-  at its current tempo."
+  "When the playing transport reaches `beat` at its current tempo, from its
+  beat at its own :time-ms when it has one (a host that advances the
+  transport before commands), else at the model's."
   [model beat]
-  (let [{current :beat bpm :bpm} (:transport model)]
-    (+ (double (:time-ms model)) (* (- (double beat) (double current)) (/ 60000.0 (double bpm))))))
+  (let [{current :beat bpm :bpm at :time-ms} (:transport model)]
+    (+ (double (if (params/finite-number? at) at (:time-ms model)))
+       (* (- (double beat) (double current)) (/ 60000.0 (double bpm))))))
 
 (defn- start-at-beat
   "Check a launch's :start-at-beat: a finite beat that the playing transport
