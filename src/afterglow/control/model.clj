@@ -249,6 +249,12 @@
       (require! effect :unknown-effect "Cue refers to an unknown effect or version")
       (require! (params/finite-number? (get definition :priority 0))
                 :invalid-definition "Priority must be finite")
+      (require! (or (nil? (:effect-key definition)) (keyword? (:effect-key definition)))
+                :invalid-definition "Effect key must be a keyword" {:path [:effect-key]})
+      (require! (or (nil? (:end-keys definition))
+                    (and (coll? (:end-keys definition)) (not (map? (:end-keys definition)))
+                         (every? keyword? (:end-keys definition))))
+                :invalid-definition "End keys must be a collection of keywords" {:path [:end-keys]})
       ;; An explicit nil policy predates validation and means the default, :pinned.
       (when (some? (:reload-policy definition))
         (require! (reload-policies (:reload-policy definition)) :invalid-definition
@@ -513,6 +519,7 @@
                    (contains? launch :targets) (assoc :targets targets)
                    musical-release (assoc :release-duration musical-release)
                    (:gesture-id command) (assoc :gesture-id (:gesture-id command))
+                   (keyword? (:effect-key cue)) (assoc :effect-key (:effect-key cue))
                    (> (double time) (double admitted)) (assoc ::waiting true)
                    start-beat (assoc ::start-beat start-beat))
         _ (doseq [source [effect cue launch] :when (contains? source :system)]
@@ -539,15 +546,17 @@
 
 (defn- keyed-instances
   "IDs of running instances a launch of cue ends (legacy Afterglow effect
-  keys): those whose cue's :effect-key is the cue's own :effect-key or one of
-  its :end-keys. An instance already releasing is left to finish."
+  keys): those launched with an :effect-key that is the cue's own :effect-key
+  or one of its :end-keys. The key is the one the instance was launched with,
+  so editing or deleting its cue later changes nothing. An instance already
+  releasing is left to finish; one still waiting to start is removed. Ends
+  happen when the launch is admitted, also for a launch with a future start."
   [model cue]
-  (let [ends (cond-> (set (filter keyword? (:end-keys cue)))
-               (keyword? (:effect-key cue)) (conj (:effect-key cue)))]
+  (let [ends (cond-> (set (:end-keys cue))
+               (:effect-key cue) (conj (:effect-key cue)))]
     (when (seq ends)
       (->> (vals (:instances model))
-           (filter #(and (= :running (:phase %))
-                         (contains? ends (get-in model [:registry :cues (:cue-id %) :effect-key]))))
+           (filter #(and (= :running (:phase %)) (contains? ends (:effect-key %))))
            (sort-by :order)
            (mapv :id)))))
 
@@ -600,13 +609,15 @@
                     (reject! :unknown-cue "Cue does not exist" {:cue-id (:cue-id command)})))
           effect (if cue (effect-definition model cue) (get-in model [:registry :effects (:effect-id command)]))]
       (require! effect :unknown-effect "Effect is not published")
-      (let [launched (launch-instance model command cue effect)
-            launched (cond-> launched cue (update :model pages/record-launch (:cue-id command)))
-            ended (keyed-instances model cue)]
-        (reduce (fn [acc id]
-                  (let [r (apply-operation (:model acc) (assoc command :op :instance/end :instance-id id :force? false))]
-                    (-> acc (assoc :model (:model r)) (update :events into (:events r)))))
-                launched ended)))
+      ;; Keyed instances end before the launch, as legacy Afterglow did, so
+      ;; event consumers never see two running instances of one key.
+      (let [ended (reduce (fn [acc id]
+                            (let [r (apply-operation (:model acc) (assoc command :op :instance/end :instance-id id :force? false))]
+                              (-> acc (assoc :model (:model r)) (update :events into (:events r)))))
+                          {:model model :events []} (keyed-instances model cue))
+            launched (launch-instance (:model ended) command cue effect)]
+        (cond-> (update launched :events #(into (:events ended) %))
+          cue (update :model pages/record-launch (:cue-id command)))))
     :instance/set-priority (set-active-priority model command)
     :instance/set-reload-policy (set-reload-policy model command)
     :instance/move-after (move-after model command)

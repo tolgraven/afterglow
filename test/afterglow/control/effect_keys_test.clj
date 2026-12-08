@@ -32,10 +32,10 @@
         [s _] (launch s :sparkle-a)
         [s events] (launch s :sparkle-b)]
     (is (= {:wash :running :sparkle-a :releasing :sparkle-b :running} (phases s)))
-    (is (= [:instance/launched :instance/released] (mapv :type events)) "in the same transaction")
+    (is (= [:instance/released :instance/launched] (mapv :type events)) "ended first, in the same transaction")
     (testing "a relaunch of the same keyed cue replaces its earlier instance"
       (let [[s _] (launch s :sparkle-b)]
-        (is (= 1 (count (filter #(and (= :sparkle-b (:cue-id %)) (= :running (:phase %))) (vals (:instances s))))))))))
+        (is (= [:releasing :running] (map :phase (sort-by :order (filter #(= :sparkle-b (:cue-id %)) (vals (:instances s)))))))))))
 
 (deftest end-keys-end-other-keys-one-way
   (let [s (show [{:id :movement :effect-key :movement}
@@ -52,3 +52,35 @@
         [s events] (launch s :b)]
     (is (= {:a :running :b :running} (phases s)))
     (is (= [:instance/launched] (mapv :type events)))))
+
+(deftest the-key-is-the-one-launched-with
+  (let [s (show [{:id :old :effect-key :sparkle} {:id :new :effect-key :sparkle}])
+        [s _] (launch s :old)
+        s (:model (apply! s {:op :cue/delete :cue-id :old}))
+        {s :model :keys [events ack]} (apply! s {:op :cue/launch :cue-id :new})]
+    (is (= {:old :releasing :new :running} (phases s)) "a deleted cue's instance still ends by key")
+    (is (= (:id (first (filter #(= :new (:cue-id %)) (vals (:instances s))))) (:instance-id ack)
+           (:id (:instance (last events)))))))
+
+(deftest releasing-and-effect-launches
+  (let [s (show [{:id :a :effect-key :sparkle} {:id :b :effect-key :sparkle} {:id :c :effect-key :sparkle}])
+        [s _] (launch s :a)
+        [s _] (launch s :b)
+        [s events] (launch s :c)]
+    (is (= {:a :releasing :b :releasing :c :running} (phases s)))
+    (is (= [:instance/released :instance/launched] (mapv :type events)) "a releasing instance is left alone")
+    (let [{s :model :keys [events]} (apply! s {:op :effect/launch :effect-id :glow})]
+      (is (= [:instance/launched] (mapv :type events)) "an effect launch has no key"))))
+
+(deftest a-waiting-launch-is-removed
+  (let [s (show [{:id :a :effect-key :sparkle} {:id :b :effect-key :sparkle}])
+        s (:model (apply! s {:op :cue/launch :cue-id :a :launch {:start-at-ms (+ 500 (:time-ms s))}}))
+        [s events] (launch s :b)]
+    (is (= {:b :running} (phases s)))
+    (is (= [:instance/removed :instance/launched] (mapv :type events)))))
+
+(deftest malformed-keys-are-rejected
+  (doseq [cue [{:id :x :effect-id :glow :end-keys :uv} {:id :x :effect-id :glow :end-keys ["uv"]}
+               {:id :x :effect-id :glow :effect-key "sparkle"} {:id :x :effect-id :glow :end-keys {:a :b}}]]
+    (let [result (model/apply-command (show []) (command (show []) {:op :cue/put :cue cue}))]
+      (is (= :rejected (get-in result [:ack :status])) (pr-str cue)))))
