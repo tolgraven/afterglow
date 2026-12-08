@@ -650,7 +650,8 @@
         {:model (update model :instances dissoc (:instance-id command))
          :events [{:type :instance/removed :instance-id (:instance-id command)}]
          :result {:instance-id (:instance-id command)}})
-    (:instance/pause :instance/resume :instance/opacity-set :instance/gain-set :instance/opacity-toggle :instance/envelope-set)
+    (:instance/pause :instance/resume :instance/opacity-set :instance/gain-set :instance/opacity-toggle :instance/envelope-set
+     :instance/steps-set)
     (let [id (:instance-id command), instance (instance! model id)
           time (time! model command)
           ;; Before its start a launch takes controls at its start time.
@@ -665,8 +666,9 @@
     (let [action (:action command)
           _ (require! (and (map? action)
                            (#{:instance/pause :instance/resume :instance/remove :instance/end
-                              :instance/opacity-set :instance/gain-set :instance/opacity-toggle :instance/envelope-set} (:op action))
-                           (every? #{:op :value :envelope :force?} (keys action)))
+                              :instance/opacity-set :instance/gain-set :instance/opacity-toggle :instance/envelope-set
+                              :instance/steps-set} (:op action))
+                           (every? #{:op :value :envelope :force? :steps} (keys action)))
                       :invalid-action "Group actions accept only instance system/lifecycle operations")
           _ (time! model command)
           _ (case (:op action)
