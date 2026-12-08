@@ -248,6 +248,21 @@
         (is (= {:message "Unknown batch target" :data {:target-id :gone :type ::frame/invalid-frame}}
                (cold batch) (warm batch)))))))
 
+;; rows-match? skips its row walk for vectors longer than one tail, relying on
+;; vec copying (not adopting) a longer array. This guards that assumption.
+(deftest a-vector-longer-than-one-tail-owns-its-rows
+  (let [patch (frame/compile-patch (mixed-rig))
+        array (object-array (take 40 (cycle (ids "p" 12))))
+        ids (vec array)
+        batch (one ids :red)
+        before (outcome #(frame/resolve-batches patch [batch] {:include-values? false}))]
+    (is (contains? before :bytes))
+    (aset array 0 :d0) (aset array 39 :gone)
+    (is (= :p0 (first ids)) "vec copied the array")
+    (is (= before
+           (outcome #(frame/resolve-batches patch [batch] {:include-values? false}))
+           (outcome #(frame/resolve-batches (frame/compile-patch (mixed-rig)) [batch] {:include-values? false}))))))
+
 (deftest only-persistent-vectors-are-memoized-and-the-memo-stays-bounded
   (let [patch (frame/compile-patch (mixed-rig))
         pixels (ids "p" 12)]
