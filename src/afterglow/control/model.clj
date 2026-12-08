@@ -537,6 +537,20 @@
             :invalid-value "Master must be in [0,1]")
   {:model (assoc model :master value) :events [{:type :master/changed :value value}]})
 
+(defn- keyed-instances
+  "IDs of running instances a launch of cue ends (legacy Afterglow effect
+  keys): those whose cue's :effect-key is the cue's own :effect-key or one of
+  its :end-keys. An instance already releasing is left to finish."
+  [model cue]
+  (let [ends (cond-> (set (filter keyword? (:end-keys cue)))
+               (keyword? (:effect-key cue)) (conj (:effect-key cue)))]
+    (when (seq ends)
+      (->> (vals (:instances model))
+           (filter #(and (= :running (:phase %))
+                         (contains? ends (get-in model [:registry :cues (:cue-id %) :effect-key]))))
+           (sort-by :order)
+           (mapv :id)))))
+
 (defn- apply-operation [model {:keys [op] :as command}]
   (case op
     (:effect-selection/configure :effect-selection/toggle) (effect-selection/apply-operation model command)
@@ -586,8 +600,13 @@
                     (reject! :unknown-cue "Cue does not exist" {:cue-id (:cue-id command)})))
           effect (if cue (effect-definition model cue) (get-in model [:registry :effects (:effect-id command)]))]
       (require! effect :unknown-effect "Effect is not published")
-      (cond-> (launch-instance model command cue effect)
-        cue (update :model pages/record-launch (:cue-id command))))
+      (let [launched (launch-instance model command cue effect)
+            launched (cond-> launched cue (update :model pages/record-launch (:cue-id command)))
+            ended (keyed-instances model cue)]
+        (reduce (fn [acc id]
+                  (let [r (apply-operation (:model acc) (assoc command :op :instance/end :instance-id id :force? false))]
+                    (-> acc (assoc :model (:model r)) (update :events into (:events r)))))
+                launched ended)))
     :instance/set-priority (set-active-priority model command)
     :instance/set-reload-policy (set-reload-policy model command)
     :instance/move-after (move-after model command)
