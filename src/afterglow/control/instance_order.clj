@@ -79,7 +79,9 @@
 (defn ordered [model]
   (vec (sort render-instance-comparator (vals (:instances model)))))
 
-(defn- layer-id [instance]
+(defn layer-id
+  "The native layer an instance renders in, or nil."
+  [instance]
   (get-in instance [:source :native-layer :id]))
 
 (defn priority-override-errors

@@ -598,6 +598,67 @@
        reload-inputs (assoc :reload-inputs reload-inputs)
        (seq (:intent-emissions evaluated)) (assoc :intent-emissions (:intent-emissions evaluated))))))
 
+(declare ^:private reject-output* ^:private advance*)
+
+;; Instances admitted ahead of their start (a launch :start-at-ms after the
+;; frame time) wait outside the frame: nothing reads, evaluates or renders
+;; them until a frame reaches their start, and they return to the model
+;; unchanged.
+
+(defn- pending-instances [model time-ms]
+  (not-empty (into {} (filter (fn [[_ instance]] (or (::control/held instance)
+                                                                (> (double (:started-at-ms instance)) (double time-ms)))))
+                   (:instances model))))
+
+(defn- rekey-overrides
+  "A frame priority override may name a waiting member of a native layer for
+  the whole layer: name a live member instead, or drop it when none is live."
+  [frame model pending]
+  (if-let [overrides (not-empty (::priority-overrides frame))]
+    (assoc frame ::priority-overrides
+           (reduce-kv (fn [result id priority]
+                        (if-let [waiting (get pending id)]
+                          (let [layer (instance-order/layer-id waiting)
+                                live (when layer (some (fn [[other instance]]
+                                                         (when (and (not (contains? pending other))
+                                                                    (= layer (instance-order/layer-id instance)))
+                                                           other))
+                                                       (:instances model)))]
+                            (cond-> (dissoc result id) live (assoc live priority)))
+                          result))
+                      overrides overrides))
+    frame))
+
+(defn- activate-waiting
+  "A launch admitted ahead projected its start beat from the tempo at
+  admission. On the first frame at or after its start, re-anchor its beat
+  clocks to the beat this frame reports for that time, so it runs as a launch
+  admitted at its start would. A paused frame holds it until the transport
+  plays, as the grid queue holds a launch."
+  [model {:keys [time-ms] :as frame}]
+  (let [clock (musical-time/frame-clock (merge {:transport (:transport model)} frame))
+        due (keep (fn [[id instance]]
+                    (when (and (::control/waiting instance) (<= (double (:started-at-ms instance)) (double time-ms)))
+                      id))
+                  (:instances model))]
+    (reduce (fn [model id]
+              (update-in model [:instances id]
+                         (if (:playing? clock) #(control/anchor-waiting % clock) control/hold-waiting)))
+            model due)))
+
+(defn- with-pending
+  "Return `pending` to a frame result's model, and keep it with the result's
+  evaluation record so a later `reject-output` returns it too."
+  [result pending]
+  (if (and pending (map? result) (:model result))
+    (cond-> (update-in result [:model :instances] merge pending)
+      ;; A fallback already carrying this pending set is wrapped once.
+      (and (::evaluation result) (not (identical? pending (get-in result [::evaluation ::pending]))))
+      (update ::evaluation
+              #(cond-> (assoc % ::pending pending)
+                 (:fallback %) (update :fallback (fn [f] (fn [rejected] (with-pending (f rejected) pending)))))))
+    result))
+
 (defn reject-output
   "Reject one renderer-attributed output, preserving all other evaluated results.
   Unknown/global errors and a repeated rejection remain whole-frame failures.
@@ -605,6 +666,9 @@
   one exception to keeping the other results: that frame is evaluated again on
   its fallback inputs, as it is for every earlier rejection stage."
   [result error]
+  (with-pending (reject-output* result error) (::pending (::evaluation result))))
+
+(defn- reject-output* [result error]
   (let [{:keys [model snapshot descriptors results reload-inputs fallback]} (::evaluation result)
         source (:effect-source (ex-data error))
         index (first (keep-indexed #(when (= (:instance-id source) (:id %2)) %1) results))
@@ -672,6 +736,8 @@
   opacity and AR level at the contribution boundary, including native member
   opacity. Factors stay outside the effect context and committed instance.
   A removed registry definition leaves captured running instances valid.
+  An instance whose :started-at-ms is after the frame time (a launch admitted
+  ahead with :start-at-ms) waits outside the frame and returns unchanged.
 
   Solo and Mute filter contributions without interrupting private clocks, effect
   state or intents. An expired instance leaves the selection before the frame
@@ -727,6 +793,14 @@
    (advance model frame compile-effect mapv))
   ([model frame compile-effect map-work]
    (validate-input! model frame compile-effect)
+   (let [model (activate-waiting model frame)]
+     (if-let [pending (pending-instances model (:time-ms frame))]
+       (with-pending (advance* (update model :instances #(apply dissoc % (keys pending)))
+                               (rekey-overrides frame model pending) compile-effect map-work)
+                     pending)
+       (advance* model frame compile-effect map-work)))))
+
+(defn- advance* [model frame compile-effect map-work]
    (let [time-ms (:time-ms frame)
          frame-number (inc (get model :frame-number 0))
          delta-ms (get frame :delta-ms (- time-ms (get model :last-frame-time-ms (:time-ms model))))
@@ -793,4 +867,4 @@
            (finish own prepared
                    (into (mapv #(settle (:snapshot own) compiled (:factors own) % (get trials (instance-id %))) candidates)
                          (evaluate own (filterv (complement :candidate?) prepared)))
-                   {:reload-inputs :frame :fallback evaluate-fallback})))))))
+                   {:reload-inputs :frame :fallback evaluate-fallback}))))))

@@ -60,6 +60,66 @@
 (defn- clock [model time-ms]
   (musical-time/frame-clock {:time-ms time-ms :transport (:transport model)}))
 
+(defn- start-clock
+  "The clock at a time after the model's, its beat projected at the current
+  tempo while the transport plays. The engine re-anchors it to the frame's
+  own beat when a frame reaches that time (`anchor-waiting`)."
+  [model time-ms]
+  (let [{:keys [beat bpm playing?]} (:transport model)
+        ahead (- (double time-ms) (double (:time-ms model)))]
+    (cond-> (clock model time-ms)
+      (and playing? (params/finite-number? beat) (params/finite-number? bpm) (pos? ahead))
+      (assoc :beat (+ (double beat) (* ahead (/ (double bpm) 60000.0)))))))
+
+(defn- waiting?
+  "A launch admitted ahead that has not started at `time-ms`: before its
+  start, or held at it by a paused transport."
+  [instance time-ms]
+  (and (::waiting instance)
+       (or (::held instance) (> (double (:started-at-ms instance)) (double time-ms)))))
+
+(defn- shift-timer [timer unit delta]
+  (cond-> timer
+    (and timer (= unit (get-in timer [:duration :unit]))) (update :started-at + delta)))
+
+(defn- shift-beat-timer [timer delta] (shift-timer timer :beats delta))
+
+(defn- shift-ms-timers [instance delta]
+  (cond-> (update instance :started-at-ms + delta)
+    (:duration-timer instance) (update :duration-timer shift-timer :ms delta)
+    (get-in instance [:system :gate :timer]) (update-in [:system :gate :timer] shift-timer :ms delta)))
+
+(defn hold-waiting
+  "A launch admitted ahead whose start a frame reached while the transport was
+  paused waits for the transport, as a queued grid launch does. It starts on
+  the first playing frame (`anchor-waiting`)."
+  [instance]
+  (assoc instance ::held true))
+
+(defn anchor-waiting
+  "Re-anchor a launch admitted ahead to the beat `clock` (a playing frame at
+  or after its start) reports for its start time, and mark it started. A
+  launch held by a pause starts at this frame's time instead."
+  [instance clock]
+  (let [{:keys [beat bpm playing? time-ms]} clock
+        ;; Held by a pause, it starts at this frame, as a grid launch held in
+        ;; the queue would.
+        instance (cond-> instance
+                   (::held instance) (-> (shift-ms-timers (- time-ms (:started-at-ms instance)))
+                                         (dissoc ::held)))
+        start (:started-at-ms instance)
+        beat-at-start (when (params/finite-number? beat)
+                        (if (and playing? (params/finite-number? bpm))
+                          (- (double beat) (* (- (double time-ms) (double start)) (/ (double bpm) 60000.0)))
+                          (double beat)))
+        delta (when (and beat-at-start (params/finite-number? (:started-at-beat instance)))
+                (- beat-at-start (double (:started-at-beat instance))))]
+    (cond-> (dissoc instance ::waiting)
+      (and delta (not (zero? delta)))
+      (-> (update :started-at-beat + delta)
+          (cond-> (:duration-timer instance) (update :duration-timer shift-beat-timer delta)
+                  (get-in instance [:system :gate :timer]) (update-in [:system :gate :timer] shift-beat-timer delta))))))
+
 (defn new-show
   "Create an inert model. Optional :history-limit bounds accepted-command retry
   receipts (default 1024). Initial registry/maps may be supplied by trusted code."
@@ -339,10 +399,23 @@
               :invalid-time "An explicit nondecreasing time-ms is required")
     time))
 
+(def max-start-ahead-ms
+  "How far after its command a launch's :start-at-ms may be."
+  1000)
+
 (defn- launch-instance [model command cue effect]
-  (let [time (time! model command)
+  (let [admitted (time! model command)
         launch (get command :launch {})
         _ (require! (map? launch) :invalid-launch "Launch options must be a map")
+        ;; :start-at-ms admits a launch ahead of its start: it waits outside the
+        ;; engine until a frame reaches that time, and its clocks start there.
+        time (if (contains? launch :start-at-ms)
+               (let [start (:start-at-ms launch)]
+                 (require! (and (params/finite-number? start) (>= start admitted)
+                                (<= start (+ admitted max-start-ahead-ms)))
+                           :invalid-launch "Launch :start-at-ms must be a time from the command's to 1 s after it")
+                 start)
+               admitted)
         targets (:targets launch)
         _ (when (contains? launch :targets)
             (require! (and (vector? targets) (every? identifier? targets)
@@ -372,7 +445,7 @@
         release (if (contains? release-option :duration) 0 (get release-option :legacy 0))
         _ (when (contains? release-option :duration) (check-duration! musical-release false))
         _ (require! (nonnegative? release) :invalid-duration "Release duration must be nonnegative")
-        clock (clock model time)
+        clock (if (> (double time) (double admitted)) (start-clock model time) (clock model time))
         reload-policy (or (:reload-policy launch) (:reload-policy cue) :pinned)
         _ (require! (reload-policies reload-policy) :invalid-launch "Unknown reload policy")
         next-id (loop [candidate (inc (get-in model [:control :next-instance]))]
@@ -393,7 +466,8 @@
                    (assoc :duration musical-duration :duration-timer (musical-time/start musical-duration clock))
                    (contains? launch :targets) (assoc :targets targets)
                    musical-release (assoc :release-duration musical-release)
-                   (:gesture-id command) (assoc :gesture-id (:gesture-id command)))
+                   (:gesture-id command) (assoc :gesture-id (:gesture-id command))
+                   (> (double time) (double admitted)) (assoc ::waiting true))
         _ (doseq [source [effect cue launch] :when (contains? source :system)]
             (system/validate-options (:system source)))
         instance (system/initialize instance
@@ -476,8 +550,10 @@
           instance (instance! model id)
           time (time! model command)
           force? (get command :force? false)
-          global-clock (clock model time)]
-      (require! (instance? Boolean force?) :invalid-value "Force must be boolean")
+          global-clock (clock model time)
+          ;; A launch ended before its start never starts: nothing to release.
+          force? (or force? (waiting? instance time))]
+      (require! (instance? Boolean (get command :force? false)) :invalid-value "Force must be boolean")
       {:model (if force? (update model :instances dissoc id)
                   (let [resumed (system/apply-control instance {:op :instance/resume} global-clock)]
                     (assoc-in model [:instances id]
@@ -499,7 +575,12 @@
          :result {:instance-id (:instance-id command)}})
     (:instance/pause :instance/resume :instance/opacity-set :instance/gain-set :instance/opacity-toggle :instance/envelope-set)
     (let [id (:instance-id command), instance (instance! model id)
-          changed (system/apply-control instance command (clock model (time! model command)))]
+          time (time! model command)
+          ;; Before its start a launch takes controls at its start time.
+          changed (system/apply-control instance command
+                                        (if (waiting? instance time)
+                                          (start-clock model (:started-at-ms instance))
+                                          (clock model time)))]
       {:model (assoc-in model [:instances id] changed)
        :events [{:type :instance/system-changed :instance-id id :system (:system changed)}]
        :result {:instance-id id}})
@@ -917,6 +998,11 @@
   payload is rejected. Retry history is bounded, so callers must expire sessions
   rather than replay commands after receipts have been evicted. Restart changes
   epoch and drops active instances and their edit history.
+
+  A launch's optional :launch :start-at-ms, from the command's :time-ms to
+  `max-start-ahead-ms` after it, admits the launch ahead: the receipt and
+  instance exist now, its clocks start at that time and the engine leaves it
+  out of every frame before it.
 
   :instance/set-priority takes a running :instance-id and finite :priority. The
   instance or its active native layer appends to the requested tier. The
