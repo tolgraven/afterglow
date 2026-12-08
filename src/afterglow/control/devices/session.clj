@@ -250,6 +250,17 @@
     (try (if (= kind :schedule) (handle) ((get-in session [:options kind :close!]) handle))
          (catch Throwable error (record-error! session error)))))
 
+(defn- detach-midi!
+  "Take the MIDI handle out of the session under its lock and return a thunk
+  that closes it. Run the thunk after releasing the lock: CoreMIDI's disconnect
+  waits for an in-flight input callback, and that callback waits for the lock
+  in receive!. The generation has already moved, so the late input is ignored."
+  [session]
+  (when-let [handle (:midi @(:resources session))]
+    (swap! (:resources session) dissoc :midi)
+    #(try ((get-in session [:options :midi :close!]) handle)
+          (catch Throwable error (record-error! session error)))))
+
 (defn- start-schedule! [session]
   (when-let [schedule! (when (= :active (:status @(:state session)))
                         (get-in session [:options :schedule!]))]
@@ -262,33 +273,37 @@
 
 (defn open!
   "Acquire owned transports and start the profile. Repeated open is idempotent.
-  On partial failure, acquired resources are closed before the error propagates."
+  On partial failure, acquired resources are closed before the error propagates;
+  MIDI closes after the lock is released (see detach-midi!)."
   [session]
-  (locking (:lock session)
-    (when (#{:closed :failed} (:status @(:state session)))
-      (let [{:keys [profile midi model!]} (:options session)
-            generation (inc (:generation @(:state session)))]
-        (update-state! session assoc :status :opening :generation generation
-                       :local (:initial-state profile {}) :epoch (:epoch (model!)) :show-id (:show-id (model!))
-                       :failure nil :last-ack nil)
-        (try
-          (when midi
-            (let [handle ((:open! midi) #(receive! session generation %))]
-              (reset! (:resources session) (assoc @(:resources session) :midi handle))))
-          (open-display! session)
-          (update-state! session assoc :status :active)
-          (when-let [start (:start profile)]
-            (enact! session (start (:local @(:state session)) (model!) (envelope! session))))
-          (refresh! session)
-          (start-schedule! session)
-          (catch Throwable error
-            (record-error! session error)
-            (update-state! session assoc :status :failed :generation (inc generation))
-            (close-resource! session :schedule)
-            (close-resource! session :feedback-source)
-            (close-resource! session :display)
-            (close-resource! session :midi)
-            (throw error)))))
+  (let [close-midi (volatile! nil)]
+    (try
+      (locking (:lock session)
+        (when (#{:closed :failed} (:status @(:state session)))
+          (let [{:keys [profile midi model!]} (:options session)
+                generation (inc (:generation @(:state session)))]
+            (update-state! session assoc :status :opening :generation generation
+                           :local (:initial-state profile {}) :epoch (:epoch (model!)) :show-id (:show-id (model!))
+                           :failure nil :last-ack nil)
+            (try
+              (when midi
+                (let [handle ((:open! midi) #(receive! session generation %))]
+                  (reset! (:resources session) (assoc @(:resources session) :midi handle))))
+              (open-display! session)
+              (update-state! session assoc :status :active)
+              (when-let [start (:start profile)]
+                (enact! session (start (:local @(:state session)) (model!) (envelope! session))))
+              (refresh! session)
+              (start-schedule! session)
+              (catch Throwable error
+                (record-error! session error)
+                (update-state! session assoc :status :failed :generation (inc generation))
+                (close-resource! session :schedule)
+                (close-resource! session :feedback-source)
+                (close-resource! session :display)
+                (vreset! close-midi (detach-midi! session))
+                (throw error))))))
+      (finally (when-let [close @close-midi] (close))))
     session))
 
 (defn receive!
@@ -412,26 +427,30 @@
 
 (defn close!
   "Release only this session's gestures/resources. disconnected? skips protocol
-  restoration while still releasing held show instances and closing handles."
+  restoration while still releasing held show instances and closing handles.
+  MIDI closes after the lock is released (see detach-midi!)."
   ([session] (close! session false))
   ([session disconnected?]
-   (locking (:lock session)
-     (let [{:keys [profile model!]} (:options session)
-           status (:status @(:state session))]
-       (when-not (= :closed status)
-         (update-state! session assoc :status :closing)
-         (update-state! session update :generation inc)
-         (close-resource! session :schedule)
-         (try
-           (adopt-epoch! session (model!))
-           (when (and (= status :active) (:stop profile))
-             (enact! session ((:stop profile) (:local @(:state session)) (model!) (envelope! session) disconnected?)))
-           (catch Exception error (record-error! session error))
-           (finally
-             (close-resource! session :feedback-source)
-            (close-resource! session :display)
-             (close-resource! session :midi)
-             (update-state! session assoc :status :closed :local (:initial-state profile {}))))))
+   (let [close-midi (volatile! nil)]
+     (try
+       (locking (:lock session)
+         (let [{:keys [profile model!]} (:options session)
+               status (:status @(:state session))]
+           (when-not (= :closed status)
+             (update-state! session assoc :status :closing)
+             (update-state! session update :generation inc)
+             (close-resource! session :schedule)
+             (try
+               (adopt-epoch! session (model!))
+               (when (and (= status :active) (:stop profile))
+                 (enact! session ((:stop profile) (:local @(:state session)) (model!) (envelope! session) disconnected?)))
+               (catch Exception error (record-error! session error))
+               (finally
+                 (close-resource! session :feedback-source)
+                 (close-resource! session :display)
+                 (vreset! close-midi (detach-midi! session))
+                 (update-state! session assoc :status :closed :local (:initial-state profile {})))))))
+       (finally (when-let [close @close-midi] (close))))
      (snapshot session))))
 
 (defn reconnect! [session]

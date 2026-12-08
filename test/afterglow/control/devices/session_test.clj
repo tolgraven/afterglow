@@ -553,3 +553,22 @@
       (dotimes [_ 7] (led-ack! h))
       (is (= (set coords) (set (keys (get-in (session/snapshot (:session h)) [:local :last-leds])))))
       (finally (session/close! (:session h))))))
+
+(deftest closing-midi-waits-for-an-in-flight-input-without-deadlock
+  ;; CoreMIDI's disconnect blocks until a running input callback returns, and
+  ;; that callback takes the session lock in receive!. Closing the port while
+  ;; holding the lock froze a Push 3 disconnect on hardware.
+  (let [finished (promise)
+        h (harness)
+        callback (fn [] (last @(:callbacks h)))
+        midi (assoc (get-in h [:options :midi])
+                    :close! (fn [_]
+                              (let [input (Thread. #((callback) [0x90 36 127]))]
+                                (.start input)
+                                (.join input 2000)
+                                (deliver finished (not (.isAlive input))))))
+        h (assoc h :session (session/create (assoc (:options h) :midi midi)))]
+    (ready! h)
+    (session/close! (:session h))
+    (is (true? (deref finished 3000 :timeout)))
+    (is (= :closed (:status (session/snapshot (:session h)))))))
