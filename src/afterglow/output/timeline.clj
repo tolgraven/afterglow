@@ -27,9 +27,13 @@
 
 (defn lead-ms
   "Reserve observed render cost, time to wake the worker and jitter headroom.
-  Two successive expensive renders can justify reserving multiple periods."
+  Two successive expensive renders can justify reserving multiple periods.
+  The wake reserve is the largest of the recent wake lags, not an upper
+  percentile: OS timer coalescing (macOS, background process) releases the
+  worker up to ~8 ms late in bursts, and a p90 reserve missed ~3% of frames
+  that rendered in ~1.3 ms (tolglow#298)."
   [{:keys [costs wake-lags period-ms]}]
-  (let [wake (if (seq wake-lags) (min period-ms (recent-upper wake-lags)) 0)]
+  (let [wake (if (seq wake-lags) (min period-ms (reduce max wake-lags)) 0)]
     (if (seq costs)
       (let [latest (peek costs)
             confirmed (if (> (count costs) 1) (min latest (nth costs (- (count costs) 2))) 0)

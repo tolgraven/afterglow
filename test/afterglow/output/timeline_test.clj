@@ -36,3 +36,16 @@
     (is (= 1 (:skipped after)))
     (is (< (+ (:start-at-ms retry) 2 0.3) (:deadline-ms retry))
         "The same OS wake delay must leave time for the next short effect")))
+
+(deftest the-wake-reserve-covers-the-largest-recent-wake-lag
+  ;; Mostly prompt wakes with a few ~8 ms OS delays: a p90 reserve would
+  ;; leave the next delayed wake plus a 1.3 ms render past its deadline.
+  (let [lags (concat (repeat 20 2.0) [8.0 7.5 8.1 2.0])
+        state (reduce (fn [state [i lag]]
+                        (let [ticket (t/next-render state (* 25 i))
+                              started (+ (:start-at-ms ticket) lag)]
+                          (t/observed state ticket started (+ started 1.3) (+ started 1.4))))
+                      (t/timeline 0 25) (map-indexed vector lags))
+        lead (t/lead-ms state)]
+    (is (>= lead (+ 8.1 1.3)) "the worst recent wake plus a normal render fits")
+    (is (< lead 11.0) "the reserve stays within a few ms of that")))
