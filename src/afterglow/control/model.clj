@@ -666,8 +666,9 @@
     (let [action (:action command)
           _ (require! (and (map? action)
                            (#{:instance/pause :instance/resume :instance/remove :instance/end
-                              :instance/opacity-set :instance/gain-set :instance/opacity-toggle :instance/envelope-set} (:op action))
-                           (every? #{:op :value :envelope :force?} (keys action)))
+                              :instance/opacity-set :instance/gain-set :instance/opacity-toggle :instance/envelope-set
+                              :instance/steps-set} (:op action))
+                           (every? #{:op :value :envelope :force? :steps} (keys action)))
                       :invalid-action "Group actions accept only instance system/lifecycle operations")
           _ (time! model command)
           _ (case (:op action)

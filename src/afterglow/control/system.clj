@@ -12,15 +12,22 @@
   "The longest step pattern a launch takes."
   64)
 
+(def max-step-bars
+  "The longest step length, in bars (or four times as many beats)."
+  64)
+
 (defn- validate-steps
   "A step gate (tolglow#1433): {:pattern [true false ...] :step {:beats 1/2}},
-  1 to max-steps booleans and one positive beats or bars step."
-  [{:keys [pattern step] :as steps}]
-  (when-not (and (map? steps) (= #{:pattern :step} (set (keys steps)))
-                 (vector? pattern) (<= 1 (count pattern) max-steps) (every? boolean? pattern)
-                 (map? step) (= 1 (count step)) (#{:beats :bars} (ffirst step))
-                 (empty? (time/validate-duration step)) (pos? (val (first step))))
-    (invalid! "A step gate needs 1-64 boolean steps and one positive beats or bars step length")))
+  1 to max-steps booleans and one positive beats or bars step of at most
+  max-step-bars bars."
+  [steps]
+  (let [{:keys [pattern step]} (when (map? steps) steps)]
+    (when-not (and (map? steps) (= #{:pattern :step} (set (keys steps)))
+                   (vector? pattern) (<= 1 (count pattern) max-steps) (every? boolean? pattern)
+                   (map? step) (= 1 (count step)) (#{:beats :bars} (ffirst step))
+                   (empty? (time/validate-duration step)) (pos? (val (first step)))
+                   (<= (val (first step)) (if (= :bars (ffirst step)) max-step-bars (* 4 max-step-bars))))
+      (invalid! "A step gate needs 1-64 boolean steps and one positive beats or bars step length of at most 64 bars"))))
 
 (defn validate-options [options]
   (when-not (and (map? options) (every? #{:opacity :gain :attack :release :steps} (keys options)))
@@ -45,8 +52,8 @@
 (defn step-open?
   "Does the launch's step gate let this beat through? Steps run on the beat
   grid of the launch's private clock (beat 0 starts step 0), so a pattern
-  lines up with bars whenever the launch started. True without a gate or a
-  beat."
+  lines up with bars whenever the launch started, until a pause shifts its
+  clock. True without a gate or a beat."
   [instance clock]
   (let [{:keys [pattern step]} (get-in instance [:system :steps])
         beat (:beat clock)]
@@ -56,16 +63,20 @@
         (nth pattern (mod index (count pattern))))
       true)))
 
+(defn envelope-level
+  "The attack/release envelope's level alone, without the step gate: where a
+  new envelope stage starts from."
+  [instance clock]
+  (if-let [{:keys [kind timer from]} (get-in instance [:system :gate])]
+    (let [progress (:progress (time/sample timer clock))]
+      (+ from (* (- (if (= kind :release) 0.0 1.0) from) progress)))
+    1.0))
+
 (defn gain
   "Independent AR compositing gate times the step gate, sampled without
   changing authored parameters."
   [instance clock]
-  (if (step-open? instance clock)
-    (if-let [{:keys [kind timer from]} (get-in instance [:system :gate])]
-      (let [progress (:progress (time/sample timer clock))]
-        (+ from (* (- (if (= kind :release) 0.0 1.0) from) progress)))
-      1.0)
-    0.0))
+  (if (step-open? instance clock) (envelope-level instance clock) 0.0))
 
 (defn- gate [instance kind duration clock from]
   (assoc-in instance [:system :gate]
@@ -93,7 +104,7 @@
       (let [next (assoc instance :phase :releasing :release-at-ms (:time-ms clock)
                                 :release-at-beat (:beat clock))]
         (if-let [duration (get-in instance [:system :release])]
-          (gate next :release duration clock (gain instance clock))
+          (gate next :release duration clock (envelope-level instance clock))
           (cond-> next
             (:release-duration instance)
             (assoc :release-timer (time/start (:release-duration instance)
@@ -154,7 +165,7 @@
                              (every? #{:attack :release} (keys envelope)))
                 (invalid! "Envelope needs attack and/or release durations"))
             _ (validate-options envelope)
-            level (gain instance clock)
+            level (envelope-level instance clock)
             changed (update instance :system merge envelope)
             stage (get-in instance [:system :gate :kind])]
         (cond

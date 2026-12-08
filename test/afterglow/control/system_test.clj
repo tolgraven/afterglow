@@ -215,12 +215,27 @@
       (is (nil? (get-in (apply! show {:op :instance/steps-set :instance-id "0:1" :steps nil}) [:instances "0:1" :system :steps])))
       (doseq [bad [{:pattern [] :step {:beats 1}} {:pattern [1 0] :step {:beats 1}}
                    {:pattern [true] :step {:ms 100}} {:pattern [true] :step {:beats 0}}
-                   {:pattern (vec (repeat 65 true)) :step {:beats 1}}]]
+                   {:pattern (vec (repeat 65 true)) :step {:beats 1}} {:pattern [true] :step {:bars 1e308}}
+                   (list 1 2 3)]]
         (is (= :rejected (get-in (model/apply-command show {:command-id (str "bad" (hash bad)) :source :test :show-id (:show-id show)
                                                             :epoch (:epoch show) :time-ms 0
                                                             :op :instance/steps-set :instance-id "0:1" :steps bad})
                                  [:ack :status]))
             (pr-str bad))))
+    (testing "a release or envelope that starts on a dark step fades from the envelope, not from zero"
+      (let [fading (-> (launched {:release-duration {:beats 2}})
+                       (apply! {:op :instance/steps-set :instance-id "0:1" :steps {:pattern [true false] :step {:beats 1}}})
+                       (apply! {:op :instance/envelope-set :instance-id "0:1" :envelope {:release {:beats 2}}}))
+            i (system/release-instance (get-in fading [:instances "0:1"]) {:time-ms 0 :beat 1.5})]
+        (is (= 1.0 (get-in i [:system :gate :from])) "Released mid dark step")
+        (is (= 0.0 (system/gain i {:time-ms 0 :beat 1.75})))
+        (is (= 0.75 (system/gain i {:time-ms 0 :beat 2.0})) "The next open step is mid fade")
+        (let [edited (system/apply-control (get-in fading [:instances "0:1"]) {:op :instance/envelope-set :envelope {:attack {:beats 1}}}
+                                           {:time-ms 0 :beat 1.5})]
+          (is (= 1.0 (get-in edited [:system :gate :from]))))))
+    (testing "groups take a step gate too"
+      (is (= [true] (get-in (apply! show {:op :group/apply :selector {} :action {:op :instance/steps-set :steps {:pattern [true] :step {:beats 1}}}})
+                            [:instances "0:1" :system :steps :pattern]))))
     (testing "a launch can carry its gate from the start"
       (is (= [true false] (get-in (launched {:system {:steps {:pattern [true false] :step {:beats 1}}}})
                                   [:instances "0:1" :system :steps :pattern]))))))
