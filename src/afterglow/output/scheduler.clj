@@ -227,12 +227,14 @@
   (if (= (:generation previous) (:generation gate))
     (let [state (:policy previous)
           history (:history state)
-          expired? (fn [{:keys [due-at-ms frame-id]}]
-                     (and due-at-ms deadline-ms (< due-at-ms deadline-ms)
-                          (not= frame-id (:last-source previous))))
-          expired (count (filter expired? history))]
-      (if (zero? expired) state
-          (-> state (assoc :history (filterv (complement expired?) history))
+          last-source (:last-source previous)
+          stale? (fn [{:keys [due-at-ms frame-id]}]
+                   (and due-at-ms deadline-ms (< due-at-ms deadline-ms) (not= frame-id last-source)))
+          ;; Only a sample newer than the last presented source expired unseen;
+          ;; older history was presented (or superseded) on an earlier slot.
+          expired (count (filter #(and (stale? %) (or (nil? last-source) (> (:frame-id %) last-source))) history))]
+      (if-not (some stale? history) state
+          (-> state (assoc :history (filterv (complement stale?) history))
               (update :expired-at-publication (fnil + 0) expired))))
     (policy/new-state (:plan gate) (assoc (:options gate) :epoch (:epoch gate)))))
 

@@ -324,6 +324,25 @@
         (is (= 45 (present 275)) "Fallback fades the last valid 75-byte source"))
       (finally (scheduler/close! owner)))))
 
+(deftest presented-direct-samples-are-not-counted-as-expired-when-they-retire
+  (let [physical (atom 0) sent (atom []) owner (capture physical sent)]
+    (try
+      (doseq [slot (range 1 11)
+              :let [due (* 25 slot)]]
+        (reset! physical (- due 10))
+        (let [token (scheduler/begin-frame! owner 0 @patch {} false
+                                            {:slot slot :started-at-ms (- due 10) :deadline-ms due})]
+          (reset! physical (- due 5))
+          (is (true? (scheduler/complete! owner token (frame slot 0 0)))))
+        (reset! physical due)
+        (scheduler/publish! owner due))
+      (is (= (range 1 11) (map #(first (get-in % [:bytes 0])) @sent)) "every slot presents its own sample")
+      (let [status (scheduler/status owner)]
+        (is (= 10 (:accepted status)))
+        (is (zero? (:expired-at-publication status 0)))
+        (is (zero? (:missed-render-deadlines status 0))))
+      (finally (scheduler/close! owner)))))
+
 (deftest scheduled-producer-and-sender-share-a-grid-without-catching-up-on-expired-slots
   (let [clock (atom 0.0) calls (atom (sorted-map)) serial (atom 0) sent (atom []) rendered (atom [])
         owner (scheduler/create {:now-ms #(deref clock)
