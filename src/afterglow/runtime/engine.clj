@@ -606,8 +606,8 @@
 ;; unchanged.
 
 (defn- pending-instances [model time-ms]
-  (not-empty (into {} (filter (fn [[_ instance]] (or (::control/held instance)
-                                                                (> (double (:started-at-ms instance)) (double time-ms)))))
+  (not-empty (into {} (filter (fn [[_ instance]] (or (::control/waiting instance)
+                                                     (> (double (:started-at-ms instance)) (double time-ms)))))
                    (:instances model))))
 
 (defn- rekey-overrides
@@ -630,15 +630,16 @@
     frame))
 
 (defn- activate-waiting
-  "A launch admitted ahead projected its start beat from the tempo at
-  admission. On the first frame at or after its start, re-anchor its beat
-  clocks to the beat this frame reports for that time, so it runs as a launch
-  admitted at its start would. A paused frame holds it until the transport
+  "Start each launch admitted ahead that this frame reaches (`control/starts-at?`).
+  One with a start time projected its start beat from the tempo at admission:
+  re-anchor its beat clocks to the beat this frame reports for that time. One
+  with a start beat starts at this frame, as a launch admitted now would. A
+  paused frame holds a launch whose start time it reached until the transport
   plays, as the grid queue holds a launch."
-  [model {:keys [time-ms] :as frame}]
+  [model frame]
   (let [clock (musical-time/frame-clock (merge {:transport (:transport model)} frame))
         due (keep (fn [[id instance]]
-                    (when (and (::control/waiting instance) (<= (double (:started-at-ms instance)) (double time-ms)))
+                    (when (and (::control/waiting instance) (control/starts-at? instance clock))
                       id))
                   (:instances model))]
     (reduce (fn [model id]

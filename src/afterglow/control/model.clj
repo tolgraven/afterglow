@@ -73,21 +73,29 @@
 
 (defn- waiting?
   "A launch admitted ahead that has not started at `time-ms`: before its
-  start, or held at it by a paused transport."
+  start time or beat, or held at its start by a paused transport. Only an
+  engine frame starts it."
   [instance time-ms]
   (and (::waiting instance)
-       (or (::held instance) (> (double (:started-at-ms instance)) (double time-ms)))))
+       (or (::held instance) (contains? instance ::start-beat)
+           (> (double (:started-at-ms instance)) (double time-ms)))))
 
-(defn- shift-timer [timer unit delta]
+(defn- shift-beat-timer [timer delta]
   (cond-> timer
-    (and timer (= unit (get-in timer [:duration :unit]))) (update :started-at + delta)))
+    (and timer (= :beats (get-in timer [:duration :unit]))) (update :started-at + delta)))
 
-(defn- shift-beat-timer [timer delta] (shift-timer timer :beats delta))
+(defn- restamp-timer [timer time-ms beat]
+  (cond-> timer
+    timer (assoc :started-at (case (get-in timer [:duration :unit]) :ms time-ms :beats beat))))
 
-(defn- shift-ms-timers [instance delta]
-  (cond-> (update instance :started-at-ms + delta)
-    (:duration-timer instance) (update :duration-timer shift-timer :ms delta)
-    (get-in instance [:system :gate :timer]) (update-in [:system :gate :timer] shift-timer :ms delta)))
+(defn starts-at?
+  "Whether a frame with `clock` starts a launch admitted ahead: one at or past
+  its start beat or time on a playing transport. A paused frame at or past
+  its start time holds it instead (`hold-waiting`)."
+  [instance {:keys [time-ms beat playing?]}]
+  (if-let [start-beat (::start-beat instance)]
+    (and playing? (params/finite-number? beat) (>= (double beat) (double start-beat)))
+    (<= (double (:started-at-ms instance)) (double time-ms))))
 
 (defn hold-waiting
   "A launch admitted ahead whose start a frame reached while the transport was
@@ -97,28 +105,30 @@
   (assoc instance ::held true))
 
 (defn anchor-waiting
-  "Re-anchor a launch admitted ahead to the beat `clock` (a playing frame at
-  or after its start) reports for its start time, and mark it started. A
-  launch held by a pause starts at this frame's time instead."
+  "Start a launch admitted ahead at `clock`, a playing frame at or after its
+  start. One with a start time keeps it and re-anchors its beat clocks to the
+  beat the frame reports for that time. One with a start beat, or held by a
+  pause, starts at this frame's time and beat, as a launch admitted at this
+  frame would."
   [instance clock]
-  (let [{:keys [beat bpm playing? time-ms]} clock
-        ;; Held by a pause, it starts at this frame, as a grid launch held in
-        ;; the queue would.
-        instance (cond-> instance
-                   (::held instance) (-> (shift-ms-timers (- time-ms (:started-at-ms instance)))
-                                         (dissoc ::held)))
-        start (:started-at-ms instance)
-        beat-at-start (when (params/finite-number? beat)
-                        (if (and playing? (params/finite-number? bpm))
-                          (- (double beat) (* (- (double time-ms) (double start)) (/ (double bpm) 60000.0)))
-                          (double beat)))
-        delta (when (and beat-at-start (params/finite-number? (:started-at-beat instance)))
-                (- beat-at-start (double (:started-at-beat instance))))]
-    (cond-> (dissoc instance ::waiting)
-      (and delta (not (zero? delta)))
-      (-> (update :started-at-beat + delta)
-          (cond-> (:duration-timer instance) (update :duration-timer shift-beat-timer delta)
-                  (get-in instance [:system :gate :timer]) (update-in [:system :gate :timer] shift-beat-timer delta))))))
+  (let [{:keys [beat bpm playing? time-ms]} clock]
+    (if (or (::held instance) (contains? instance ::start-beat))
+      (cond-> (-> instance (dissoc ::waiting ::held ::start-beat)
+                  (assoc :started-at-ms time-ms :started-at-beat beat))
+        (:duration-timer instance) (update :duration-timer restamp-timer time-ms beat)
+        (get-in instance [:system :gate :timer]) (update-in [:system :gate :timer] restamp-timer time-ms beat))
+      (let [start (:started-at-ms instance)
+            beat-at-start (when (params/finite-number? beat)
+                            (if (and playing? (params/finite-number? bpm))
+                              (- (double beat) (* (- (double time-ms) (double start)) (/ (double bpm) 60000.0)))
+                              (double beat)))
+            delta (when (and beat-at-start (params/finite-number? (:started-at-beat instance)))
+                    (- beat-at-start (double (:started-at-beat instance))))]
+        (cond-> (dissoc instance ::waiting)
+          (and delta (not (zero? delta)))
+          (-> (update :started-at-beat + delta)
+              (cond-> (:duration-timer instance) (update :duration-timer shift-beat-timer delta)
+                      (get-in instance [:system :gate :timer]) (update-in [:system :gate :timer] shift-beat-timer delta))))))))
 
 (defn new-show
   "Create an inert model. Optional :history-limit bounds accepted-command retry
@@ -403,19 +413,44 @@
   "How far after its command a launch's :start-at-ms may be."
   1000)
 
+(defn- projected-ms
+  "When the playing transport reaches `beat` at its current tempo."
+  [model admitted beat]
+  (let [{current :beat bpm :bpm} (:transport model)]
+    (+ (double admitted) (* (- (double beat) (double current)) (/ 60000.0 (double bpm))))))
+
+(defn- start-at-beat
+  "Check a launch's :start-at-beat: a finite beat after the playing
+  transport's, reached within `max-start-ahead-ms` at its current tempo."
+  [model admitted beat]
+  (let [{current :beat bpm :bpm playing? :playing?} (:transport model)]
+    (require! (and (params/finite-number? beat) (true? playing?)
+                   (params/finite-number? current) (params/finite-number? bpm) (pos? bpm)
+                   (> (double beat) (double current))
+                   (<= (projected-ms model admitted beat) (+ (double admitted) max-start-ahead-ms)))
+              :invalid-launch "Launch :start-at-beat must be a beat the playing transport reaches within 1 s")
+    (double beat)))
+
 (defn- launch-instance [model command cue effect]
   (let [admitted (time! model command)
         launch (get command :launch {})
         _ (require! (map? launch) :invalid-launch "Launch options must be a map")
         ;; :start-at-ms admits a launch ahead of its start: it waits outside the
         ;; engine until a frame reaches that time, and its clocks start there.
-        time (if (contains? launch :start-at-ms)
+        ;; :start-at-beat waits for the first playing frame at or past that
+        ;; beat instead, and starts at that frame, as a launch admitted then.
+        _ (require! (not (and (contains? launch :start-at-ms) (contains? launch :start-at-beat)))
+                    :invalid-launch "Launch takes :start-at-ms or :start-at-beat, not both")
+        start-beat (when (contains? launch :start-at-beat) (start-at-beat model admitted (:start-at-beat launch)))
+        time (cond
+               start-beat (projected-ms model admitted start-beat)
+               (contains? launch :start-at-ms)
                (let [start (:start-at-ms launch)]
                  (require! (and (params/finite-number? start) (>= start admitted)
                                 (<= start (+ admitted max-start-ahead-ms)))
                            :invalid-launch "Launch :start-at-ms must be a time from the command's to 1 s after it")
                  start)
-               admitted)
+               :else admitted)
         targets (:targets launch)
         _ (when (contains? launch :targets)
             (require! (and (vector? targets) (every? identifier? targets)
@@ -467,7 +502,8 @@
                    (contains? launch :targets) (assoc :targets targets)
                    musical-release (assoc :release-duration musical-release)
                    (:gesture-id command) (assoc :gesture-id (:gesture-id command))
-                   (> (double time) (double admitted)) (assoc ::waiting true))
+                   (> (double time) (double admitted)) (assoc ::waiting true)
+                   start-beat (assoc ::start-beat start-beat))
         _ (doseq [source [effect cue launch] :when (contains? source :system)]
             (system/validate-options (:system source)))
         instance (system/initialize instance
@@ -1002,7 +1038,11 @@
   A launch's optional :launch :start-at-ms, from the command's :time-ms to
   `max-start-ahead-ms` after it, admits the launch ahead: the receipt and
   instance exist now, its clocks start at that time and the engine leaves it
-  out of every frame before it.
+  out of every frame before it. :launch :start-at-beat instead waits for the
+  first playing frame at or past that beat, which the playing transport must
+  reach within `max-start-ahead-ms` at its tempo, and starts there exactly as
+  a launch admitted in that frame would, whatever the tempo, a nudge or a
+  pause does meanwhile.
 
   :instance/set-priority takes a running :instance-id and finite :priority. The
   instance or its active native layer appends to the requested tier. The
