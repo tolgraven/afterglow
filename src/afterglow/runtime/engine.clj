@@ -600,10 +600,10 @@
 
 (declare ^:private reject-output* ^:private advance*)
 
-;; Instances admitted ahead of their start (a launch :start-at-ms after the
-;; frame time) wait outside the frame: nothing reads, evaluates or renders
-;; them until a frame reaches their start, and they return to the model
-;; unchanged.
+;; Instances admitted ahead of their start (a launch :start-at-ms or
+;; :start-at-beat, marked ::control/waiting) wait outside the frame: nothing
+;; reads, evaluates or renders them until a frame starts them
+;; (`activate-waiting`), and they return to the model unchanged.
 
 (defn- pending-instances [model time-ms]
   (not-empty (into {} (filter (fn [[_ instance]] (or (::control/waiting instance)
@@ -737,8 +737,9 @@
   opacity and AR level at the contribution boundary, including native member
   opacity. Factors stay outside the effect context and committed instance.
   A removed registry definition leaves captured running instances valid.
-  An instance whose :started-at-ms is after the frame time (a launch admitted
-  ahead with :start-at-ms) waits outside the frame and returns unchanged.
+  An instance admitted ahead (:start-at-ms or :start-at-beat) waits outside
+  the frame and returns unchanged until a frame reaches its start time, or
+  on a playing transport its start beat.
 
   Solo and Mute filter contributions without interrupting private clocks, effect
   state or intents. An expired instance leaves the selection before the frame

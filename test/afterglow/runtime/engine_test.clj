@@ -733,6 +733,20 @@
             [on-time on-id] (on-time-at 1400 2.0)]
         (is (::control/waiting (get-in paused [:instances id])))
         (is (= (strip (get-in on-time [:instances on-id])) (strip (get-in started [:instances id]))))))
+    (testing "a command later than the model projects from the model's beat and time"
+      (let [late (fn [id beat] (control/apply-command show {:op :cue/launch :cue-id :music :command-id id
+                                                             :show-id (:show-id show) :epoch (:epoch show)
+                                                             :time-ms 1000 :source {:adapter :test}
+                                                             :launch {:start-at-beat beat}}))
+            ok (late "ok" 2.5)]
+        (is (= :invalid-launch (get-in (late "passed" 1.9) [:ack :code])) "beat 2.0 at 1000")
+        (is (= [1250.0 2.5] ((juxt :started-at-ms :started-at-beat)
+                             (get-in ok [:model :instances (get-in ok [:ack :instance-id])]))))))
+    (testing "paused before its start, its frozen clock moves to the frame that starts it"
+      (let [paused (control! (assoc ahead :time-ms 800) {:op :instance/pause :instance-id id})
+            started (at paused 1050 2.02 true)]
+        (is (= {:time-ms 1050 :beat 2.02}
+               (select-keys (get-in started [:instances id :system :paused-clock]) [:time-ms :beat])))))
     (testing "the beat must be ahead of the playing transport and reached within 1 s"
       (doseq [[label transport beat] [["behind" {:bpm 120 :playing? true :beat 1.5} 1.5]
                                       ["far" {:bpm 120 :playing? true :beat 1.5} 3.6]

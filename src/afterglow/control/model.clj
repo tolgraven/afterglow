@@ -113,10 +113,14 @@
   [instance clock]
   (let [{:keys [beat bpm playing? time-ms]} clock]
     (if (or (::held instance) (contains? instance ::start-beat))
-      (cond-> (-> instance (dissoc ::waiting ::held ::start-beat)
-                  (assoc :started-at-ms time-ms :started-at-beat beat))
-        (:duration-timer instance) (update :duration-timer restamp-timer time-ms beat)
-        (get-in instance [:system :gate :timer]) (update-in [:system :gate :timer] restamp-timer time-ms beat))
+      ;; Without a finite frame beat the beat clocks keep their projection.
+      (let [beat (if (params/finite-number? beat) beat (:started-at-beat instance))]
+        (cond-> (-> instance (dissoc ::waiting ::held ::start-beat)
+                    (assoc :started-at-ms time-ms :started-at-beat beat))
+          (:duration-timer instance) (update :duration-timer restamp-timer time-ms beat)
+          (get-in instance [:system :gate :timer]) (update-in [:system :gate :timer] restamp-timer time-ms beat)
+          ;; Paused before its start, its frozen clock is its start.
+          (get-in instance [:system :paused-clock]) (update-in [:system :paused-clock] assoc :time-ms time-ms :beat beat)))
       (let [start (:started-at-ms instance)
             beat-at-start (when (params/finite-number? beat)
                             (if (and playing? (params/finite-number? bpm))
@@ -128,7 +132,9 @@
           (and delta (not (zero? delta)))
           (-> (update :started-at-beat + delta)
               (cond-> (:duration-timer instance) (update :duration-timer shift-beat-timer delta)
-                      (get-in instance [:system :gate :timer]) (update-in [:system :gate :timer] shift-beat-timer delta))))))))
+                      (get-in instance [:system :gate :timer]) (update-in [:system :gate :timer] shift-beat-timer delta)
+                      (params/finite-number? (get-in instance [:system :paused-clock :beat]))
+                      (update-in [:system :paused-clock :beat] + delta))))))))
 
 (defn new-show
   "Create an inert model. Optional :history-limit bounds accepted-command retry
@@ -410,24 +416,27 @@
     time))
 
 (def max-start-ahead-ms
-  "How far after its command a launch's :start-at-ms may be."
+  "How far after its command a launch's :start-at-ms, or the projected time of
+  its :start-at-beat, may be."
   1000)
 
 (defn- projected-ms
-  "When the playing transport reaches `beat` at its current tempo."
-  [model admitted beat]
+  "When the playing transport, at the model's beat and time, reaches `beat`
+  at its current tempo."
+  [model beat]
   (let [{current :beat bpm :bpm} (:transport model)]
-    (+ (double admitted) (* (- (double beat) (double current)) (/ 60000.0 (double bpm))))))
+    (+ (double (:time-ms model)) (* (- (double beat) (double current)) (/ 60000.0 (double bpm))))))
 
 (defn- start-at-beat
-  "Check a launch's :start-at-beat: a finite beat after the playing
-  transport's, reached within `max-start-ahead-ms` at its current tempo."
+  "Check a launch's :start-at-beat: a finite beat that the playing transport
+  has not reached at the command's time `admitted`, and reaches within
+  `max-start-ahead-ms` after it at its current tempo."
   [model admitted beat]
   (let [{current :beat bpm :bpm playing? :playing?} (:transport model)]
     (require! (and (params/finite-number? beat) (true? playing?)
                    (params/finite-number? current) (params/finite-number? bpm) (pos? bpm)
-                   (> (double beat) (double current))
-                   (<= (projected-ms model admitted beat) (+ (double admitted) max-start-ahead-ms)))
+                   (let [start (projected-ms model beat)]
+                     (and (> start (double admitted)) (<= start (+ (double admitted) max-start-ahead-ms)))))
               :invalid-launch "Launch :start-at-beat must be a beat the playing transport reaches within 1 s")
     (double beat)))
 
@@ -443,7 +452,7 @@
                     :invalid-launch "Launch takes :start-at-ms or :start-at-beat, not both")
         start-beat (when (contains? launch :start-at-beat) (start-at-beat model admitted (:start-at-beat launch)))
         time (cond
-               start-beat (projected-ms model admitted start-beat)
+               start-beat (projected-ms model start-beat)
                (contains? launch :start-at-ms)
                (let [start (:start-at-ms launch)]
                  (require! (and (params/finite-number? start) (>= start admitted)
