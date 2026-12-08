@@ -339,10 +339,23 @@
               :invalid-time "An explicit nondecreasing time-ms is required")
     time))
 
+(def max-start-ahead-ms
+  "How far after its command a launch's :start-at-ms may be."
+  1000)
+
 (defn- launch-instance [model command cue effect]
-  (let [time (time! model command)
+  (let [admitted (time! model command)
         launch (get command :launch {})
         _ (require! (map? launch) :invalid-launch "Launch options must be a map")
+        ;; :start-at-ms admits a launch ahead of its start: it waits outside the
+        ;; engine until a frame reaches that time, and its clocks start there.
+        time (if (contains? launch :start-at-ms)
+               (let [start (:start-at-ms launch)]
+                 (require! (and (params/finite-number? start) (>= start admitted)
+                                (<= start (+ admitted max-start-ahead-ms)))
+                           :invalid-launch "Launch :start-at-ms must be a time from the command's to 1 s after it")
+                 start)
+               admitted)
         targets (:targets launch)
         _ (when (contains? launch :targets)
             (require! (and (vector? targets) (every? identifier? targets)
@@ -917,6 +930,11 @@
   payload is rejected. Retry history is bounded, so callers must expire sessions
   rather than replay commands after receipts have been evicted. Restart changes
   epoch and drops active instances and their edit history.
+
+  A launch's optional :launch :start-at-ms, from the command's :time-ms to
+  `max-start-ahead-ms` after it, admits the launch ahead: the receipt and
+  instance exist now, its clocks start at that time and the engine leaves it
+  out of every frame before it.
 
   :instance/set-priority takes a running :instance-id and finite :priority. The
   instance or its active native layer appends to the requested tier. The

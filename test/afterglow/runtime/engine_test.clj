@@ -604,3 +604,54 @@
       (let [code (try (engine/advance show {:time-ms 0 ::engine/opacity-factors invalid} compile-step)
                       (catch clojure.lang.ExceptionInfo error (:type (ex-data error))))]
         (is (= ::engine/invalid-opacity-factors code))))))
+
+(deftest a-launch-admitted-ahead-waits-for-its-start-and-then-matches-an-on-time-launch
+  (let [effect (assoc definition :envelope {:release-ms 50})
+        show (control/new-show {:show-id "ahead"})
+        cued (-> show
+                 (command :publish :registry/publish :kind :effects :definition effect) :model
+                 (command :cue :cue/put :cue {:id :pulse :effect-id :pulse}) :model)
+        ;; Admitted at 0 for 50, against admitted at 50: the same instance from 50 on.
+        ahead (command cued :ahead :cue/launch :cue-id :pulse :time-ms 0
+                       :launch {:mode :one-shot :duration-ms 100 :start-at-ms 50})
+        ;; Both shows render an empty frame at 25 first, as a running show does.
+        idle (:model (engine/advance cued {:time-ms 25 :epoch 0} compiler))
+        on-time (command idle :ahead :cue/launch :cue-id :pulse :time-ms 50
+                         :launch {:mode :one-shot :duration-ms 100})
+        id (get-in ahead [:ack :instance-id])
+        frames (fn [model times] (reductions (fn [result t] (engine/advance (:model result) {:time-ms t :epoch 0} compiler))
+                                              {:model model} times))
+        ahead-frames (rest (frames (:model ahead) [25 50 75 140 175 200]))
+        on-time-frames (rest (frames (:model on-time) [50 75 140 175 200]))]
+    (is (= :accepted (get-in ahead [:ack :status])))
+    (is (= 50 (get-in ahead [:model :instances id :started-at-ms])))
+    (testing "before its start it contributes nothing, evaluates nothing and stays in the model unchanged"
+      (is (= [] (:assignments (first ahead-frames))))
+      (is (= (get-in ahead [:model :instances id]) (get-in (first ahead-frames) [:model :instances id]))))
+    (testing "from its start on, every frame equals the launch admitted at that time"
+      (is (= (map :assignments (rest ahead-frames)) (map :assignments on-time-frames)))
+      (is (= (map #(get-in % [:model :instances]) (rest ahead-frames))
+             (map #(get-in % [:model :instances]) on-time-frames))))
+    (testing "release and expiry follow the start, not the admission"
+      (is (= :running (get-in (nth ahead-frames 3) [:model :instances id :phase])))
+      (is (= :releasing (get-in (nth ahead-frames 4) [:model :instances id :phase])))
+      (is (empty? (get-in (last ahead-frames) [:model :instances]))))))
+
+(deftest a-start-must-be-from-the-command-time-to-one-second-after-it
+  (let [show (-> (control/new-show {:show-id "bounds"})
+                 (command :publish :registry/publish :kind :effects :definition definition) :model
+                 (command :cue :cue/put :cue {:id :pulse :effect-id :pulse}) :model)
+        launch (fn [id start] (get-in (command show id :cue/launch :cue-id :pulse :time-ms 100
+                                               :launch {:start-at-ms start}) [:ack]))]
+    (is (= :accepted (:status (launch "now" 100))))
+    (is (= :accepted (:status (launch "max" 1100))))
+    (doseq [[id start] [["early" 99] ["late" 1101] ["nan" ##NaN] ["text" "100"]]]
+      (is (= [:rejected :invalid-launch] ((juxt :status :code) (launch id start))) id))))
+
+(deftest a-rejected-output-keeps-the-waiting-launch
+  (let [waiting (instance "waiting" :started-at-ms 500)
+        show (model (instance "live") waiting)
+        result (engine/advance show {:time-ms 10} compiler)
+        rejected (engine/reject-output result (ex-info "bad output" {:effect-source {:instance-id "live" :effect-version 1}}))]
+    (is (= waiting (get-in result [:model :instances "waiting"])))
+    (is (= waiting (get-in rejected [:model :instances "waiting"])))))
