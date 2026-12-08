@@ -43,9 +43,11 @@ an intentional, tested contract changes it.
   dependencies and acceptance checks on the issue.
   Coordinate shared schema changes with the Tolglow owner before editing
   consumers. Link the PR and its verification evidence from the issue.
-- Every pull request gets its own new branch (Joen, 2026-12-08). Name it by
-  topic, without timestamps or random suffixes. Never reuse or reset a branch
-  whose PR has merged, and never force-push.
+- A thread may keep one branch, and worktree, across its PRs (Joen, 2026-12-08).
+  Name it after the thread number, e.g. `claude/t16`, not after its first task,
+  and without timestamps or random suffixes. Rebase it onto master often so it
+  does not diverge; a force-push with lease to your own thread branch after a
+  rebase is fine. Never force-push master or another thread's branch.
 - Benchmark results and dated records (reviews, work logs, checkpoint counts)
   go in Tolglow issues labelled `benchmark` or `record` plus `project: afterglow`,
   not in `doc/`. Docs keep how things work and how to reproduce a measurement.
