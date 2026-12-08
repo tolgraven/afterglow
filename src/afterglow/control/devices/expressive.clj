@@ -148,14 +148,46 @@
          (or (nil? input-range)
              (every? #(<= (first input) % (second input)) input-range)))))
 
+(def fallback-axes
+  "Axes a cue's otherwise unmapped numeric parameters take, in this order."
+  [:pressure :glide :slide])
+
+(defn- fallback-mappings
+  "Every cue gets some expression (tolglow#1431): each available, enabled
+  fallback axis that no mapping uses takes the next unmapped, undisabled,
+  bounded number or integer parameter, in :param-order and then by name."
+  [schemas available options mappings disabled]
+  (let [used-axes (set (map :axis mappings))
+        taken (into (set (map :param mappings)) disabled)
+        axes (filter #(and (contains? available %) (not (contains? used-axes %))
+                           (not (contains? (:disabled-axes options) %)))
+                     fallback-axes)
+        order (distinct (concat (filter #(contains? schemas %) (:param-order options))
+                                (sort-by str (keys schemas))))
+        candidates (filter (fn [param]
+                             (let [schema (get schemas param)]
+                               (and (not (contains? taken param))
+                                    (not (contains? schema :control/axis))
+                                    (not (contains? (:params options) param))
+                                    (#{:number :integer} (:type schema))
+                                    (supported? schema {})
+                                    (valid-range? schema {}))))
+                           order)]
+    (mapv (fn [axis param] {:axis axis :param param :schema (get schemas param) :origin :fallback})
+          axes candidates)))
+
 (defn plan
   "Produce a reviewable plan. Manual bindings override annotations and semantic
-  auto mapping; nil disables a parameter. :auto? false retains explicit bindings.
-  Compound parameters need component mappings. Invalid targets yield diagnostics."
+  auto mapping; nil disables a parameter. :auto? false retains explicit bindings
+  and turns off both semantic and fallback mapping. A fallback axis left unused
+  takes the next plain numeric parameter (:origin :fallback), in the options'
+  :param-order and then by name. Compound parameters need component mappings.
+  Invalid targets yield diagnostics."
   ([schemas available] (plan schemas available {} {}))
   ([schemas available overrides] (plan schemas available overrides {}))
   ([schemas available overrides options]
-   (let [options (assoc (normalize-policy (dissoc options :params)) :params
+   (let [param-order (:param-order options)
+         options (assoc (normalize-policy (dissoc options :params :param-order)) :params
                         (into {} (map (fn [[id binding]] [id (normalize-binding binding [:params id])])) overrides))
          available (set available)
          entries
@@ -183,13 +215,18 @@
                   (not (valid-range? schema binding)) {:diagnostic {:param parameter :axis axis :code :invalid-range}}
                   :else {:mapping (assoc binding :param parameter :schema schema :origin (if explicit? :explicit :automatic))}))))
           (sort-by str (set (concat (keys schemas) (keys overrides)))))
+         disabled (vec (distinct (keep :disabled entries)))
          mappings (vec (keep :mapping entries))
+         mappings (cond-> mappings
+                    (and (get options :auto? true) (not (false? (:enabled? options))))
+                    (into (fallback-mappings schemas available (assoc options :param-order param-order)
+                                             mappings disabled)))
          admitted (set (take max-mapped-parameters (distinct (map :param mappings))))]
      {:mappings (filterv #(admitted (:param %)) mappings)
       :diagnostics (cond-> (vec (keep :diagnostic entries))
                      (> (count (distinct (map :param mappings))) max-mapped-parameters)
                      (conj {:code :mapping-limit :limit max-mapped-parameters}))
-      :suggestions [] :disabled (vec (distinct (keep :disabled entries)))
+      :suggestions [] :disabled disabled
       :disabled-reasons (vec (distinct (keep :reason entries)))})))
 
 (defn mapped-value

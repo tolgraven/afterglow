@@ -32,10 +32,11 @@
   (mapv (fn [[parameter value]] {:op :param/set :instance-id instance-id :param parameter :value value})
         (sort-by (comp str key) values)))
 
-(defn- mapping-plan [options model device-id cue-id schemas]
+(defn- mapping-plan [options model device-id cue-id schemas param-order]
   (let [defaults (expressive/profile-defaults options cue-id)
         policy (expressive/policy model device-id cue-id defaults)]
-    (expressive/plan schemas (:axes options) (:params policy) (dissoc policy :params))))
+    (expressive/plan schemas (:axes options) (:params policy)
+                     (cond-> (dissoc policy :params) (seq param-order) (assoc :param-order param-order)))))
 
 (defn- note-on [options state event model envelope]
   (let [id (cue-id options state model (:note event)) cue (get-in model [:registry :cues id])
@@ -46,7 +47,7 @@
     (if-not (and cue definition)
       {:state (diagnose state [{:code :unmapped-note :note (:note event) :channel (:channel event)}])}
       (let [device-id (or (:mapping-id options) (:session-id options) (get-in envelope [:source :session-id]))
-            plan (mapping-plan options model device-id id (:params definition {}))
+            plan (mapping-plan options model device-id id (:params definition {}) (:param-order definition))
             current (merge (into {} (map (fn [[k schema]] [k (:default schema)]) (:params definition)))
                            (:params cue) (:saved-params cue))
             values (expressive/values plan (:axes event) current)
@@ -57,6 +58,7 @@
         {:state (-> state (assoc :holds (:state hold) :selected-voice voice-id)
                     (assoc-in [:voices voice-id] {:gesture-id gesture-id :plan plan :pending-values {}
                                                  :cue-id id :device-id device-id :schemas (:params definition)
+                                                 :param-order (:param-order definition)
                                                  :params (merge current values)})
                     (diagnose (:diagnostics plan)))
          :commands (mapv #(-> % (assoc :control/voice-id voice-id)
@@ -67,7 +69,8 @@
   (if-let [voice (get-in state [:voices voice-id])]
     (let [instance (get-in model [:instances (:instance-id voice)])
           schemas (if instance (get-in instance [:definition :params]) (:schemas voice))
-          plan (mapping-plan options model (:device-id voice) (:cue-id voice) schemas)
+          param-order (if instance (get-in instance [:definition :param-order]) (:param-order voice))
+          plan (mapping-plan options model (:device-id voice) (:cue-id voice) schemas param-order)
           values (expressive/values plan axis-values (or (:params instance) (:params voice)))
           state (-> state (assoc-in [:voices voice-id :plan] plan)
                     (update-in [:voices voice-id :params] merge values))]

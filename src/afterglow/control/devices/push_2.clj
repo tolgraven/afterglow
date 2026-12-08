@@ -311,7 +311,7 @@
                    (get-in model [:registry :effects (:effect-id cue)]))
           launch-params (if-let [expression (::expression options)]
                           (cue-gesture/launch-values expression model (:device-id expression) (:id cue)
-                                                     (:params effect) {:strike (:value event)} {})
+                                                     (:params effect) {:strike (:value event)} {} (:param-order effect))
                           (parameter-edit/velocity-values effect (:value event)))
           note (:note event)
           launch-data {:mode mode :velocity (:value event) :params launch-params}
@@ -361,7 +361,7 @@
                        (if expression
                          (cue-gesture/launch-values expression model (:device-id expression) (:cue-id instance)
                                                     (get-in instance [:definition :params]) {:pressure (:value event)}
-                                                    (:params instance))
+                                                    (:params instance) (get-in instance [:definition :param-order]))
                          (parameter-edit/velocity-values (:definition instance) (:value event)))) [])}))
 
 (defn- edit-encoder-gesture [parameter-editor state model {:keys [instance-id param component temporary?] :as gesture} value mode]

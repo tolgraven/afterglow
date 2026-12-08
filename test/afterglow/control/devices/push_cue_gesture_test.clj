@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [afterglow.control.codecs.mpe :as mpe]
             [afterglow.control.codecs.push-3 :as push-3]
+            [afterglow.control.devices.expressive :as expressive]
             [afterglow.control.devices.push-cue-gesture :as gesture]
             [afterglow.control.model :as model]
             [afterglow.control.quantization :as queue]))
@@ -15,13 +16,18 @@
                                           :color {:type :color :default [0.2 0.3 0.4]}
                                           :xyz {:type :vector :size 3 :bounds [-2 2] :default [0 0 0]}
                                           :speed {:type :number :bounds [0 10] :default 5 :velocity true
-                                                  :velocity-min 8 :velocity-max 2}}}}
+                                                  :velocity-min 8 :velocity-max 2}}}
+                          :drift {:id :drift :version 1 :param-order [:spread :rate :hue]
+                                  :params {:rate {:type :number :bounds [0 4] :default 1}
+                                           :spread {:type :integer :bounds [0 8] :default 2}
+                                           :hue {:type :color :default [1 0 0]}}}}
                 :cues {:plain {:id :plain :version 1 :effect-id :plain}
+                       :drift {:id :drift :version 1 :effect-id :drift}
                        :wash {:id :wash :version 1 :effect-id :wash}
                        :wash-2 {:id :wash-2 :version 1 :effect-id :wash}
                        :other {:id :other :version 1 :effect-id :plain}
                        :shot {:id :shot :version 1 :effect-id :plain :launch-mode :one-shot :duration-ms 120}}}
-     :pages {:main {:id :main :cells {[0 0] :plain [1 0] :wash [2 0] :shot [3 0] :other [4 0] :wash-2}}
+     :pages {:main {:id :main :cells {[0 0] :plain [1 0] :wash [2 0] :shot [3 0] :other [4 0] :wash-2 [5 0] :drift}}
              :second {:id :second :cells {[0 0] :other [1 0] :plain}}}}))
 
 (defn- envelope [show id ms]
@@ -271,3 +277,42 @@
     (is (empty? (:commands released-a)))
     (is (empty? (:commands (deliver released-a 115 [0xd1 80]))))
     (is (= (get-in b [:ack :instance-id]) (-> (deliver released-a 116 [0xd2 80]) :commands first :instance-id)))))
+
+(deftest every-cue-gets-fallback-expression-without-losing-tap-and-hold
+  (let [schemas (get-in (show) [:registry :effects :drift :params])
+        all #{:strike :pressure :glide :slide}
+        axes (fn [plan] (into {} (map (juxt :axis (juxt :param :origin))) (:mappings plan)))]
+    (testing "unused axes take plain numeric parameters in authored order"
+      (is (= {:pressure [:spread :fallback] :glide [:rate :fallback]}
+             (axes (expressive/plan schemas all {} {:param-order [:spread :rate :hue]}))))
+      (is (= {:pressure [:rate :fallback] :glide [:spread :fallback]} (axes (expressive/plan schemas all)))
+          "by name without an order")
+      (is (= {:glide [:spread :fallback] :slide [:rate :fallback]}
+             (axes (expressive/plan schemas all {} {:param-order [:spread :rate] :disabled-axes #{:pressure}}))))
+      (is (= {:pressure [:rate :fallback]}
+             (axes (expressive/plan schemas #{:strike :pressure} {:spread nil} {:param-order [:spread :rate]})))
+          "a disabled parameter is skipped; Push 2 has no glide or slide")
+      (is (= {:pressure [:level :automatic] :glide [:speed :fallback]}
+             (axes (expressive/plan (get-in (show) [:registry :effects :wash :params]) #{:pressure :glide})))
+          "semantic names keep their axis and fallback fills the rest")
+      (is (empty? (:mappings (expressive/plan schemas all {} {:auto? false}))) "auto off turns fallback off")
+      (is (empty? (:mappings (expressive/plan schemas all {} {:enabled? false})))))
+    (testing "a fallback-only toggle cue keeps tap/hold, then answers pressure while held"
+      (let [options (gesture/configure {:hold-ms 100})
+            show (show) key [3 41]
+            press (run-event options (gesture/initial-state) show "tap" 10 (pad key [5 0] true))
+            tap (run-event options (:state press) show "tap-off" 50 (pad key [5 0] false))
+            [command] (:commands tap)
+            {launched :model ack :ack} (model/apply-command show command)
+            id (:instance-id ack)
+            again (run-event options (:state tap) launched "hold" 200 (pad key [5 0] true))
+            held (run-event options (:state again) launched "tick" 300 {:type :tick})
+            pressure (run-event options (:state held) launched "pressure" 310 (axis key :pressure 0.5))
+            release (run-event options (:state pressure) launched "off" 400 (pad key [5 0] false))]
+        (is (empty? (:commands press)) "no launch on press: the tap/hold window still decides")
+        (is (= 110 (gesture/next-deadline-ms (:state press))))
+        (is (= [:cue/launch :persistent] [(:op command) (get-in command [:launch :mode])]))
+        (is (empty? (:commands held)))
+        (is (= [{:op :param/set :instance-id id :param :spread :value 4}]
+               (mapv #(select-keys % [:op :instance-id :param :value]) (:commands pressure))))
+        (is (empty? (:commands release)) "the toggle keeps running after release")))))
