@@ -609,15 +609,51 @@
   (not-empty (into {} (filter (fn [[_ instance]] (> (double (:started-at-ms instance)) (double time-ms))))
                    (:instances model))))
 
+(defn- rekey-overrides
+  "A frame priority override may name a waiting member of a native layer for
+  the whole layer: name a live member instead, or drop it when none is live."
+  [frame model pending]
+  (if-let [overrides (not-empty (::priority-overrides frame))]
+    (assoc frame ::priority-overrides
+           (reduce-kv (fn [result id priority]
+                        (if-let [waiting (get pending id)]
+                          (let [layer (instance-order/layer-id waiting)
+                                live (when layer (some (fn [[other instance]]
+                                                         (when (and (not (contains? pending other))
+                                                                    (= layer (instance-order/layer-id instance)))
+                                                           other))
+                                                       (:instances model)))]
+                            (cond-> (dissoc result id) live (assoc live priority)))
+                          result))
+                      overrides overrides))
+    frame))
+
+(defn- activate-waiting
+  "A launch admitted ahead projected its start beat from the tempo at
+  admission. On the first frame at or after its start, re-anchor its beat
+  clocks to the beat this frame reports for that time, so it runs as a launch
+  admitted at its start would."
+  [model {:keys [time-ms] :as frame}]
+  (let [clock (musical-time/frame-clock (merge {:transport (:transport model)} frame))
+        due (keep (fn [[id instance]]
+                    (when (and (::control/waiting instance) (<= (double (:started-at-ms instance)) (double time-ms)))
+                      id))
+                  (:instances model))]
+    (reduce (fn [model id]
+              (update-in model [:instances id] control/anchor-waiting clock))
+            model due)))
+
 (defn- with-pending
   "Return `pending` to a frame result's model, and keep it with the result's
   evaluation record so a later `reject-output` returns it too."
   [result pending]
   (if (and pending (map? result) (:model result))
     (cond-> (update-in result [:model :instances] merge pending)
-      (::evaluation result) (update ::evaluation
-                                    #(cond-> (assoc % ::pending pending)
-                                       (:fallback %) (update :fallback (fn [f] (fn [rejected] (with-pending (f rejected) pending)))))))
+      ;; A fallback already carrying this pending set is wrapped once.
+      (and (::evaluation result) (not (identical? pending (get-in result [::evaluation ::pending]))))
+      (update ::evaluation
+              #(cond-> (assoc % ::pending pending)
+                 (:fallback %) (update :fallback (fn [f] (fn [rejected] (with-pending (f rejected) pending)))))))
     result))
 
 (defn reject-output
@@ -754,10 +790,12 @@
    (advance model frame compile-effect mapv))
   ([model frame compile-effect map-work]
    (validate-input! model frame compile-effect)
-   (if-let [pending (pending-instances model (:time-ms frame))]
-     (with-pending (advance* (update model :instances #(apply dissoc % (keys pending))) frame compile-effect map-work)
-                   pending)
-     (advance* model frame compile-effect map-work))))
+   (let [model (activate-waiting model frame)]
+     (if-let [pending (pending-instances model (:time-ms frame))]
+       (with-pending (advance* (update model :instances #(apply dissoc % (keys pending)))
+                               (rekey-overrides frame model pending) compile-effect map-work)
+                     pending)
+       (advance* model frame compile-effect map-work)))))
 
 (defn- advance* [model frame compile-effect map-work]
    (let [time-ms (:time-ms frame)

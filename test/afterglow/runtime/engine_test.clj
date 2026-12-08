@@ -655,3 +655,52 @@
         rejected (engine/reject-output result (ex-info "bad output" {:effect-source {:instance-id "live" :effect-version 1}}))]
     (is (= waiting (get-in result [:model :instances "waiting"])))
     (is (= waiting (get-in rejected [:model :instances "waiting"])))))
+
+(deftest a-launch-admitted-ahead-runs-its-beat-clocks-from-the-beat-at-its-start
+  (let [show (-> (musical-show) (assoc :transport {:bpm 120 :playing? true :beat 0.0}))
+        ;; 120 bpm: 1000 ms is beat 2. Admitted at 0 for 1000, against admitted at 1000.
+        ahead (control! show {:op :cue/launch :cue-id :music :launch {:mode :one-shot :start-at-ms 1000}})
+        id (first (keys (:instances ahead)))
+        on-time (control! (-> show (assoc :time-ms 1000) (assoc-in [:transport :beat] 2.0))
+                          {:op :cue/launch :cue-id :music :launch {:mode :one-shot}})
+        at (fn [model ms beat] (:model (engine/advance (assoc-in model [:transport :beat] beat) {:time-ms ms}
+                                                       (fn [_] identity))))
+        started (at ahead 1000 2.0)
+        on-time-started (at on-time 1000 2.0)
+        ;; The frame delta differs only because the shows' previous frames do.
+        strip #(-> % (dissoc :id :order) (update :system dissoc :last-delta-ms))]
+    (is (= 2.0 (get-in ahead [:instances id :started-at-beat])) "projected at admission")
+    (is (= (strip (get-in on-time-started [:instances (first (keys (:instances on-time)))]))
+           (strip (get-in started [:instances id]))))
+    (testing "a tempo that differs from the projection re-anchors to the frame's beat"
+      (let [drifted (at ahead 1000 2.25)]
+        (is (= 2.25 (get-in drifted [:instances id :started-at-beat])))
+        (is (= 2.25 (get-in drifted [:instances id :duration-timer :started-at])))))))
+
+(deftest controls-before-a-start-act-at-the-start
+  (let [show (-> (control/new-show {:show-id "early"})
+                 (command :publish :registry/publish :kind :effects :definition definition) :model
+                 (command :cue :cue/put :cue {:id :pulse :effect-id :pulse}) :model)
+        launched (command show :held :cue/launch :cue-id :pulse :time-ms 0
+                          :launch {:mode :held :start-at-ms 800})
+        id (get-in launched [:ack :instance-id])]
+    (testing "ending a launch before its start removes it: it never starts"
+      (let [ended (command (:model launched) :end :instance/end :instance-id id :time-ms 100)]
+        (is (= :accepted (get-in ended [:ack :status])))
+        (is (nil? (get-in ended [:model :instances id])))
+        (is (= :instance/removed (-> ended :events first :type)))))
+    (testing "a pause before the start pauses it at the start"
+      (let [paused (command (:model launched) :pause :instance/pause :instance-id id :time-ms 100)]
+        (is (= 800 (get-in paused [:model :instances id :system :paused-clock :time-ms])))))))
+
+(deftest a-layer-override-named-by-a-waiting-member-reaches-the-live-members
+  (let [layer {:native-layer {:id "L"}}
+        live (instance "live" :source layer)
+        waiting (instance "waiting" :source layer :order 1 :started-at-ms 500)
+        alone (instance "alone" :priority 5 :order 2)
+        show (model live waiting alone)
+        rekey #(#'engine/rekey-overrides {:time-ms 10 ::engine/priority-overrides %} show {"waiting" waiting})]
+    (is (= {"live" 10 "alone" 1} (::engine/priority-overrides (rekey {"waiting" 10 "alone" 1}))))
+    (is (= {} (::engine/priority-overrides
+               (#'engine/rekey-overrides {::engine/priority-overrides {"waiting" 10}} (model waiting) {"waiting" waiting})))
+        "with no live member the override waits with its layer")))

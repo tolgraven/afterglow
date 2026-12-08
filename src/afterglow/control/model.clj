@@ -60,6 +60,44 @@
 (defn- clock [model time-ms]
   (musical-time/frame-clock {:time-ms time-ms :transport (:transport model)}))
 
+(defn- start-clock
+  "The clock at a time after the model's, its beat projected at the current
+  tempo while the transport plays. The engine re-anchors it to the frame's
+  own beat when a frame reaches that time (`anchor-waiting`)."
+  [model time-ms]
+  (let [{:keys [beat bpm playing?]} (:transport model)
+        ahead (- (double time-ms) (double (:time-ms model)))]
+    (cond-> (clock model time-ms)
+      (and playing? (params/finite-number? beat) (params/finite-number? bpm) (pos? ahead))
+      (assoc :beat (+ (double beat) (* ahead (/ (double bpm) 60000.0)))))))
+
+(defn- waiting?
+  "A launch admitted ahead that has not reached its start at `time-ms`."
+  [instance time-ms]
+  (and (::waiting instance) (> (double (:started-at-ms instance)) (double time-ms))))
+
+(defn- shift-beat-timer [timer delta]
+  (cond-> timer
+    (and timer (= :beats (get-in timer [:duration :unit]))) (update :started-at + delta)))
+
+(defn anchor-waiting
+  "Re-anchor a launch admitted ahead to the beat `clock` (a frame at or after
+  its start) reports for its start time, and mark it started."
+  [instance clock]
+  (let [{:keys [beat bpm playing? time-ms]} clock
+        start (:started-at-ms instance)
+        beat-at-start (when (params/finite-number? beat)
+                        (if (and playing? (params/finite-number? bpm))
+                          (- (double beat) (* (- (double time-ms) (double start)) (/ (double bpm) 60000.0)))
+                          (double beat)))
+        delta (when (and beat-at-start (params/finite-number? (:started-at-beat instance)))
+                (- beat-at-start (double (:started-at-beat instance))))]
+    (cond-> (dissoc instance ::waiting)
+      (and delta (not (zero? delta)))
+      (-> (update :started-at-beat + delta)
+          (cond-> (:duration-timer instance) (update :duration-timer shift-beat-timer delta)
+                  (get-in instance [:system :gate :timer]) (update-in [:system :gate :timer] shift-beat-timer delta))))))
+
 (defn new-show
   "Create an inert model. Optional :history-limit bounds accepted-command retry
   receipts (default 1024). Initial registry/maps may be supplied by trusted code."
@@ -385,7 +423,7 @@
         release (if (contains? release-option :duration) 0 (get release-option :legacy 0))
         _ (when (contains? release-option :duration) (check-duration! musical-release false))
         _ (require! (nonnegative? release) :invalid-duration "Release duration must be nonnegative")
-        clock (clock model time)
+        clock (if (> (double time) (double admitted)) (start-clock model time) (clock model time))
         reload-policy (or (:reload-policy launch) (:reload-policy cue) :pinned)
         _ (require! (reload-policies reload-policy) :invalid-launch "Unknown reload policy")
         next-id (loop [candidate (inc (get-in model [:control :next-instance]))]
@@ -406,7 +444,8 @@
                    (assoc :duration musical-duration :duration-timer (musical-time/start musical-duration clock))
                    (contains? launch :targets) (assoc :targets targets)
                    musical-release (assoc :release-duration musical-release)
-                   (:gesture-id command) (assoc :gesture-id (:gesture-id command)))
+                   (:gesture-id command) (assoc :gesture-id (:gesture-id command))
+                   (> (double time) (double admitted)) (assoc ::waiting true))
         _ (doseq [source [effect cue launch] :when (contains? source :system)]
             (system/validate-options (:system source)))
         instance (system/initialize instance
@@ -489,8 +528,10 @@
           instance (instance! model id)
           time (time! model command)
           force? (get command :force? false)
-          global-clock (clock model time)]
-      (require! (instance? Boolean force?) :invalid-value "Force must be boolean")
+          global-clock (clock model time)
+          ;; A launch ended before its start never starts: nothing to release.
+          force? (or force? (waiting? instance time))]
+      (require! (instance? Boolean (get command :force? false)) :invalid-value "Force must be boolean")
       {:model (if force? (update model :instances dissoc id)
                   (let [resumed (system/apply-control instance {:op :instance/resume} global-clock)]
                     (assoc-in model [:instances id]
@@ -512,7 +553,12 @@
          :result {:instance-id (:instance-id command)}})
     (:instance/pause :instance/resume :instance/opacity-set :instance/gain-set :instance/opacity-toggle :instance/envelope-set)
     (let [id (:instance-id command), instance (instance! model id)
-          changed (system/apply-control instance command (clock model (time! model command)))]
+          time (time! model command)
+          ;; Before its start a launch takes controls at its start time.
+          changed (system/apply-control instance command
+                                        (if (waiting? instance time)
+                                          (start-clock model (:started-at-ms instance))
+                                          (clock model time)))]
       {:model (assoc-in model [:instances id] changed)
        :events [{:type :instance/system-changed :instance-id id :system (:system changed)}]
        :result {:instance-id id}})
