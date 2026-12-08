@@ -68,7 +68,7 @@
             :groups (categories/group-view model)
             :effect-selection (effect-selection/projection model instances)
             :instances (mapv #(assoc (select-keys % [:id :cue-id :effect-id :effect-version :params
-                                                     :started-at-ms :release-at-ms :duration-ms
+                                                     :started-at-ms :release-at-ms :duration :duration-ms
                                                      :priority :order :render-priority :render-order :phase :launch-mode])
                                     :categories (categories/definition-categories (:definition %))
                                     :system (merge {:opacity 1.0 :paused? false}

@@ -10,7 +10,8 @@
                      :blue {:id :blue :effect-id :wash :version 1 :color [0 0 1]}}}
    :pages {:main {:id :main :cells {[0 0] :red [1 1] :blue}}}
    :instances {"a" {:id "a" :cue-id :red :effect-id :wash :priority 1 :order 0
-                      :phase :running :params {:color [0.5 0 0]} :definition {:secret "not-published"}}
+                      :phase :running :params {:color [0.5 0 0]} :definition {:secret "not-published"}
+                      :duration {:bars 8} :duration-timer {:private "timer"}}
                "b" {:id "b" :cue-id :red :effect-id :wash :priority 0 :order 1
                       :phase :releasing :params {}}}})
 
@@ -43,6 +44,8 @@
     (is (= 5 (:revision snapshot)))
     (is (not (contains? snapshot :private-key)))
     (is (every? #(not (contains? % :definition)) (:instances snapshot)))
+    (is (every? #(not (contains? % :duration-timer)) (:instances snapshot)))
+    (is (= {:bars 8} (:duration (some #(when (= "a" (:id %)) %) (:instances snapshot)))))
     (is (= [:blue :red] (mapv :id (:cues snapshot))))))
 
 (deftest diffs-distinguish-missing-nil-and-removal
