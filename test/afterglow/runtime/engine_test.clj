@@ -677,6 +677,34 @@
         (is (= 2.25 (get-in drifted [:instances id :started-at-beat])))
         (is (= 2.25 (get-in drifted [:instances id :duration-timer :started-at])))))))
 
+(deftest a-paused-transport-holds-a-launch-admitted-ahead-until-it-plays
+  (let [show (-> (musical-show) (assoc :transport {:bpm 120 :playing? true :beat 0.0}))
+        ahead (control! show {:op :cue/launch :cue-id :music :launch {:mode :one-shot :start-at-ms 1000}})
+        id (first (keys (:instances ahead)))
+        at (fn [model ms beat playing?]
+             (:model (engine/advance (update model :transport assoc :beat beat :playing? playing?) {:time-ms ms}
+                                     (fn [_] identity))))
+        ;; Paused at beat 1.5 before the start, the frame at 1000 holds it.
+        held (at ahead 1000 1.5 false)
+        ;; Resumed at 1400: it starts there, as a queued grid launch firing on
+        ;; the first playing tick would.
+        started (at held 1400 1.5 true)
+        on-time (control! (-> show (assoc :time-ms 1400) (assoc-in [:transport :beat] 1.5))
+                          {:op :cue/launch :cue-id :music :launch {:mode :one-shot}})
+        on-time-started (at on-time 1400 1.5 true)
+        ;; The held show rendered one frame more.
+        strip #(-> % (dissoc :id :order) (update :system dissoc :last-delta-ms :last-frame-number))]
+    (testing "a paused frame at its start keeps it waiting"
+      (is (::control/waiting (get-in held [:instances id])))
+      (is (= 1000 (get-in held [:instances id :started-at-ms]))))
+    (testing "ending it while held removes it: it never starts"
+      (is (nil? (get-in (control! (assoc held :time-ms 1200) {:op :instance/end :instance-id id})
+                        [:instances id]))))
+    (testing "the first playing frame starts it at that frame"
+      (is (= 1400 (get-in started [:instances id :started-at-ms])))
+      (is (= (strip (get-in on-time-started [:instances (first (keys (:instances on-time)))]))
+             (strip (get-in started [:instances id])))))))
+
 (deftest controls-before-a-start-act-at-the-start
   (let [show (-> (control/new-show {:show-id "early"})
                  (command :publish :registry/publish :kind :effects :definition definition) :model

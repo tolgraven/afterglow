@@ -72,19 +72,41 @@
       (assoc :beat (+ (double beat) (* ahead (/ (double bpm) 60000.0)))))))
 
 (defn- waiting?
-  "A launch admitted ahead that has not reached its start at `time-ms`."
+  "A launch admitted ahead that has not started at `time-ms`: before its
+  start, or held at it by a paused transport."
   [instance time-ms]
-  (and (::waiting instance) (> (double (:started-at-ms instance)) (double time-ms))))
+  (and (::waiting instance)
+       (or (::held instance) (> (double (:started-at-ms instance)) (double time-ms)))))
 
-(defn- shift-beat-timer [timer delta]
+(defn- shift-timer [timer unit delta]
   (cond-> timer
-    (and timer (= :beats (get-in timer [:duration :unit]))) (update :started-at + delta)))
+    (and timer (= unit (get-in timer [:duration :unit]))) (update :started-at + delta)))
+
+(defn- shift-beat-timer [timer delta] (shift-timer timer :beats delta))
+
+(defn- shift-ms-timers [instance delta]
+  (cond-> (update instance :started-at-ms + delta)
+    (:duration-timer instance) (update :duration-timer shift-timer :ms delta)
+    (get-in instance [:system :gate :timer]) (update-in [:system :gate :timer] shift-timer :ms delta)))
+
+(defn hold-waiting
+  "A launch admitted ahead whose start a frame reached while the transport was
+  paused waits for the transport, as a queued grid launch does. It starts on
+  the first playing frame (`anchor-waiting`)."
+  [instance]
+  (assoc instance ::held true))
 
 (defn anchor-waiting
-  "Re-anchor a launch admitted ahead to the beat `clock` (a frame at or after
-  its start) reports for its start time, and mark it started."
+  "Re-anchor a launch admitted ahead to the beat `clock` (a playing frame at
+  or after its start) reports for its start time, and mark it started. A
+  launch held by a pause starts at this frame's time instead."
   [instance clock]
   (let [{:keys [beat bpm playing? time-ms]} clock
+        ;; Held by a pause, it starts at this frame, as a grid launch held in
+        ;; the queue would.
+        instance (cond-> instance
+                   (::held instance) (-> (shift-ms-timers (- time-ms (:started-at-ms instance)))
+                                         (dissoc ::held)))
         start (:started-at-ms instance)
         beat-at-start (when (params/finite-number? beat)
                         (if (and playing? (params/finite-number? bpm))
