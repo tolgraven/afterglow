@@ -705,6 +705,72 @@
       (is (= (strip (get-in on-time-started [:instances (first (keys (:instances on-time)))]))
              (strip (get-in started [:instances id])))))))
 
+(deftest a-launch-admitted-for-a-beat-starts-on-the-first-frame-at-it-whatever-the-tempo-does
+  (let [show (-> (musical-show) (assoc :transport {:bpm 120 :playing? true :beat 1.5}) (assoc :time-ms 750))
+        ahead (control! show {:op :cue/launch :cue-id :music :launch {:mode :one-shot :start-at-beat 2.0}})
+        id (first (keys (:instances ahead)))
+        at (fn [model ms beat playing?]
+             (:model (engine/advance (update model :transport assoc :beat beat :playing? playing?) {:time-ms ms}
+                                     (fn [_] identity))))
+        on-time-at (fn [ms beat]
+                     (let [launched (control! (-> show (assoc :time-ms ms) (update :transport assoc :beat beat))
+                                              {:op :cue/launch :cue-id :music :launch {:mode :one-shot}})]
+                       [(at launched ms beat true) (first (keys (:instances launched)))]))
+        strip #(-> % (dissoc :id :order) (update :system dissoc :last-delta-ms :last-frame-number))]
+    (is (= 1000.0 (get-in ahead [:instances id :started-at-ms])) "projected at 120 bpm")
+    (testing "a slower tempo: the frame at the projected time is short of the beat, so it waits"
+      (let [slow (at ahead 1000 1.9 true)
+            started (at slow 1050 2.02 true)
+            [on-time on-id] (on-time-at 1050 2.02)]
+        (is (::control/waiting (get-in slow [:instances id])))
+        (is (empty? (get-in (engine/advance (update ahead :transport assoc :beat 1.9) {:time-ms 1000} compiler)
+                            [:assignments])))
+        (is (= (strip (get-in on-time [:instances on-id])) (strip (get-in started [:instances id]))))
+        (is (= [1050 2.02] ((juxt :started-at-ms :started-at-beat) (get-in started [:instances id]))))))
+    (testing "paused at the beat it waits; it starts on the first playing frame at it"
+      (let [paused (at ahead 1000 2.0 false)
+            started (at paused 1400 2.0 true)
+            [on-time on-id] (on-time-at 1400 2.0)]
+        (is (::control/waiting (get-in paused [:instances id])))
+        (is (= (strip (get-in on-time [:instances on-id])) (strip (get-in started [:instances id]))))))
+    (testing "a command later than the model projects from the model's beat and time"
+      (let [late (fn [id beat] (control/apply-command show {:op :cue/launch :cue-id :music :command-id id
+                                                             :show-id (:show-id show) :epoch (:epoch show)
+                                                             :time-ms 1000 :source {:adapter :test}
+                                                             :launch {:start-at-beat beat}}))
+            ok (late "ok" 2.5)]
+        (is (= :invalid-launch (get-in (late "passed" 1.9) [:ack :code])) "beat 2.0 at 1000")
+        (is (= [1250.0 2.5] ((juxt :started-at-ms :started-at-beat)
+                             (get-in ok [:model :instances (get-in ok [:ack :instance-id])]))))
+        (testing "or from the transport's own time, where the host advanced it before commands"
+          (let [hosted (control/apply-command (-> show (assoc :time-ms 0) (assoc-in [:transport :time-ms] 750))
+                                              {:op :cue/launch :cue-id :music :command-id "hosted" :show-id (:show-id show)
+                                               :epoch (:epoch show) :time-ms 750 :source {:adapter :test}
+                                               :launch {:start-at-beat 2.0}})]
+            (is (= 1000.0 (get-in hosted [:model :instances (get-in hosted [:ack :instance-id]) :started-at-ms])))))))
+    (testing "paused before its start, its frozen clock moves to the frame that starts it"
+      (let [paused (control! (assoc ahead :time-ms 800) {:op :instance/pause :instance-id id})
+            started (at paused 1050 2.02 true)]
+        (is (= {:time-ms 1050 :beat 2.02}
+               (select-keys (get-in started [:instances id :system :paused-clock]) [:time-ms :beat])))))
+    (testing "the beat must be ahead of the playing transport and reached within 1 s"
+      (doseq [[label transport beat] [["behind" {:bpm 120 :playing? true :beat 1.5} 1.5]
+                                      ["far" {:bpm 120 :playing? true :beat 1.5} 3.6]
+                                      ["paused" {:bpm 120 :playing? false :beat 1.5} 2.0]
+                                      ["text" {:bpm 120 :playing? true :beat 1.5} "2"]]]
+        (is (= [:rejected :invalid-launch]
+               ((juxt :status :code)
+                (:ack (control/apply-command (assoc show :transport transport)
+                                             {:op :cue/launch :cue-id :music :command-id label :show-id (:show-id show)
+                                              :epoch (:epoch show) :time-ms 750 :source {:adapter :test}
+                                              :launch {:start-at-beat beat}}))))
+            label))
+      (is (= :invalid-launch
+             (get-in (control/apply-command show {:op :cue/launch :cue-id :music :command-id "both" :show-id (:show-id show)
+                                                  :epoch (:epoch show) :time-ms 750 :source {:adapter :test}
+                                                  :launch {:start-at-beat 2.0 :start-at-ms 900}})
+                     [:ack :code]))))))
+
 (deftest controls-before-a-start-act-at-the-start
   (let [show (-> (control/new-show {:show-id "early"})
                  (command :publish :registry/publish :kind :effects :definition definition) :model

@@ -600,14 +600,14 @@
 
 (declare ^:private reject-output* ^:private advance*)
 
-;; Instances admitted ahead of their start (a launch :start-at-ms after the
-;; frame time) wait outside the frame: nothing reads, evaluates or renders
-;; them until a frame reaches their start, and they return to the model
-;; unchanged.
+;; Instances admitted ahead of their start (a launch :start-at-ms or
+;; :start-at-beat, marked ::control/waiting) wait outside the frame: nothing
+;; reads, evaluates or renders them until a frame starts them
+;; (`activate-waiting`), and they return to the model unchanged.
 
 (defn- pending-instances [model time-ms]
-  (not-empty (into {} (filter (fn [[_ instance]] (or (::control/held instance)
-                                                                (> (double (:started-at-ms instance)) (double time-ms)))))
+  (not-empty (into {} (filter (fn [[_ instance]] (or (::control/waiting instance)
+                                                     (> (double (:started-at-ms instance)) (double time-ms)))))
                    (:instances model))))
 
 (defn- rekey-overrides
@@ -630,15 +630,16 @@
     frame))
 
 (defn- activate-waiting
-  "A launch admitted ahead projected its start beat from the tempo at
-  admission. On the first frame at or after its start, re-anchor its beat
-  clocks to the beat this frame reports for that time, so it runs as a launch
-  admitted at its start would. A paused frame holds it until the transport
+  "Start each launch admitted ahead that this frame reaches (`control/starts-at?`).
+  One with a start time projected its start beat from the tempo at admission:
+  re-anchor its beat clocks to the beat this frame reports for that time. One
+  with a start beat starts at this frame, as a launch admitted now would. A
+  paused frame holds a launch whose start time it reached until the transport
   plays, as the grid queue holds a launch."
-  [model {:keys [time-ms] :as frame}]
+  [model frame]
   (let [clock (musical-time/frame-clock (merge {:transport (:transport model)} frame))
         due (keep (fn [[id instance]]
-                    (when (and (::control/waiting instance) (<= (double (:started-at-ms instance)) (double time-ms)))
+                    (when (and (::control/waiting instance) (control/starts-at? instance clock))
                       id))
                   (:instances model))]
     (reduce (fn [model id]
@@ -736,8 +737,9 @@
   opacity and AR level at the contribution boundary, including native member
   opacity. Factors stay outside the effect context and committed instance.
   A removed registry definition leaves captured running instances valid.
-  An instance whose :started-at-ms is after the frame time (a launch admitted
-  ahead with :start-at-ms) waits outside the frame and returns unchanged.
+  An instance admitted ahead (:start-at-ms or :start-at-beat) waits outside
+  the frame and returns unchanged until a frame reaches its start time, or
+  on a playing transport its start beat.
 
   Solo and Mute filter contributions without interrupting private clocks, effect
   state or intents. An expired instance leaves the selection before the frame
