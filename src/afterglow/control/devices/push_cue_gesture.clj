@@ -68,7 +68,10 @@
                                                     (not (contains? overrides param))) param)))
                               schemas))]
     (assoc (expressive/plan (apply dissoc schemas legacy-params) (:axes options) overrides
-                            (cond-> (dissoc policy :params) (seq param-order) (assoc :param-order param-order)))
+                            (cond-> (dissoc policy :params)
+                              (seq param-order) (assoc :param-order param-order)
+                              ;; Legacy velocity flags already drive pressure on Push 2.
+                              (and (seq legacy-params) (seq legacy-axes)) (assoc :fallback-skip-axes legacy-axes)))
            :legacy-axes legacy-axes :legacy-params (select-keys schemas legacy-params))))
 
 (defn- expression-values [plan axes current]
@@ -145,7 +148,9 @@
           launch-data (when (#{:launch :idle-wait} kind)
                         (let [current (merge (update-vals (:params cue-definition {}) :default)
                                              (:params cue) (:saved-params cue))]
-                          (cond-> {:velocity (:strike strike) :params (expression-values plan strike current)}
+                          (cond-> {:velocity (:strike strike)
+                                   ;; Resting MPE axes at note-on must not move fallback params.
+                                   :params (expression-values (expressive/without-fallback plan) strike current)}
                             target (assoc :selector target))))
           token (:command-id envelope)
           pad {:kind kind :token token :cue-id cue-id :cue-version (:version cue)

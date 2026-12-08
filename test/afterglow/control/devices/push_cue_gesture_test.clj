@@ -295,6 +295,11 @@
       (is (= {:pressure [:level :automatic] :glide [:speed :fallback]}
              (axes (expressive/plan (get-in (show) [:registry :effects :wash :params]) #{:pressure :glide})))
           "semantic names keep their axis and fallback fills the rest")
+      (is (empty? (:mappings (expressive/plan {:pan {:type :number :bounds [0 1] :default 0}} #{:pressure})))
+          "a named parameter whose axis is missing is not moved to another axis")
+      (is (= {:glide [:spread :fallback]}
+             (axes (expressive/plan schemas all {} {:param-order [:spread] :fallback-skip-axes #{:pressure}
+                                                    :disabled-axes #{:slide}}))))
       (is (empty? (:mappings (expressive/plan schemas all {} {:auto? false}))) "auto off turns fallback off")
       (is (empty? (:mappings (expressive/plan schemas all {} {:enabled? false})))))
     (testing "a fallback-only toggle cue keeps tap/hold, then answers pressure while held"
@@ -315,4 +320,18 @@
         (is (empty? (:commands held)))
         (is (= [{:op :param/set :instance-id id :param :spread :value 4}]
                (mapv #(select-keys % [:op :instance-id :param :value]) (:commands pressure))))
-        (is (empty? (:commands release)) "the toggle keeps running after release")))))
+        (is (empty? (:commands release)) "the toggle keeps running after release")))
+    (testing "resting MPE axes at note-on leave fallback params at their values"
+      (let [options (gesture/configure {:hold-ms 100 :axes #{:strike :pressure :glide :slide}})
+            show (show) key [3 41 2]
+            press (run-event options (gesture/initial-state) show "mpe" 10
+                             (assoc (pad key [5 0] true) :axes {:pressure 0 :glide 0 :slide 0.5}))
+            tap (run-event options (:state press) show "mpe-off" 50 (pad key [5 0] false))]
+        (is (= :cue/launch (:op (first (:commands tap)))))
+        (is (empty? (select-keys (get-in (first (:commands tap)) [:launch :params]) [:rate :spread]))
+            "the launch keeps the authored values")))
+    (testing "Push 2 legacy velocity flags keep pressure to themselves"
+      (let [options (gesture/configure {:hold-ms 100 :legacy-velocity? true})
+            flagged (assoc-in schemas [:rate :velocity] true)
+            values (gesture/launch-values options (show) :p2 :drift flagged {:pressure 1.0} {} [:spread :rate])]
+        (is (= #{:rate} (set (keys values))) "the flagged rate follows pressure; spread gets no fallback")))))

@@ -157,7 +157,7 @@
   fallback axis that no mapping uses takes the next unmapped, undisabled,
   bounded number or integer parameter, in :param-order and then by name."
   [schemas available options mappings disabled]
-  (let [used-axes (set (map :axis mappings))
+  (let [used-axes (into (set (map :axis mappings)) (:fallback-skip-axes options))
         taken (into (set (map :param mappings)) disabled)
         axes (filter #(and (contains? available %) (not (contains? used-axes %))
                            (not (contains? (:disabled-axes options) %)))
@@ -168,6 +168,8 @@
                              (let [schema (get schemas param)]
                                (and (not (contains? taken param))
                                     (not (contains? schema :control/axis))
+                                    ;; A named parameter whose own axis is missing stays unmapped.
+                                    (nil? (semantic-axis param schema))
                                     (not (contains? (:params options) param))
                                     (#{:number :integer} (:type schema))
                                     (supported? schema {})
@@ -186,8 +188,8 @@
   ([schemas available] (plan schemas available {} {}))
   ([schemas available overrides] (plan schemas available overrides {}))
   ([schemas available overrides options]
-   (let [param-order (:param-order options)
-         options (assoc (normalize-policy (dissoc options :params :param-order)) :params
+   (let [{:keys [param-order fallback-skip-axes]} options
+         options (assoc (normalize-policy (dissoc options :params :param-order :fallback-skip-axes)) :params
                         (into {} (map (fn [[id binding]] [id (normalize-binding binding [:params id])])) overrides))
          available (set available)
          entries
@@ -217,10 +219,13 @@
           (sort-by str (set (concat (keys schemas) (keys overrides)))))
          disabled (vec (distinct (keep :disabled entries)))
          mappings (vec (keep :mapping entries))
+         room (- max-mapped-parameters (count (distinct (map :param mappings))))
          mappings (cond-> mappings
-                    (and (get options :auto? true) (not (false? (:enabled? options))))
-                    (into (fallback-mappings schemas available (assoc options :param-order param-order)
-                                             mappings disabled)))
+                    (and (get options :auto? true) (not (false? (:enabled? options))) (pos? room))
+                    (into (take room) (fallback-mappings schemas available
+                                                         (assoc options :param-order param-order
+                                                                :fallback-skip-axes (set fallback-skip-axes))
+                                                         mappings disabled)))
          admitted (set (take max-mapped-parameters (distinct (map :param mappings))))]
      {:mappings (filterv #(admitted (:param %)) mappings)
       :diagnostics (cond-> (vec (keep :diagnostic entries))
@@ -228,6 +233,12 @@
                      (conj {:code :mapping-limit :limit max-mapped-parameters}))
       :suggestions [] :disabled disabled
       :disabled-reasons (vec (distinct (keep :reason entries)))})))
+
+(defn without-fallback
+  "The plan without :fallback mappings. Launch values use it, so a cue's
+  authored values hold until its pad is played; fallbacks act on edits."
+  [plan]
+  (update plan :mappings #(filterv (fn [mapping] (not= :fallback (:origin mapping))) %)))
 
 (defn mapped-value
   "Map an axis through a bounded range/curve, preserving other components."

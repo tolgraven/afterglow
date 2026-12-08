@@ -50,7 +50,8 @@
             plan (mapping-plan options model device-id id (:params definition {}) (:param-order definition))
             current (merge (into {} (map (fn [[k schema]] [k (:default schema)]) (:params definition)))
                            (:params cue) (:saved-params cue))
-            values (expressive/values plan (:axes event) current)
+            ;; Resting axes at note-on leave fallback params at their values.
+            values (expressive/values (expressive/without-fallback plan) (:axes event) current)
             voice-id (:voice-id event)
             gesture-id (str (:command-id envelope) ":mpe:" (pr-str voice-id))
             hold (bindings/begin-hold (:holds state) id (assoc envelope :gesture-id gesture-id)
