@@ -1236,21 +1236,22 @@
   small Object[] aliases that array, so a vector's identity does not prove its
   contents; equality with the mapped target-order ID does, because :by-id is
   an ordinary hash map over the same IDs. A vector longer than one tail owns
-  its arrays, so the plan built from it still holds."
+  its arrays (`vec` copies them), so the plan built from it still holds.
+  Target vectors must not be built by adopting a caller's array directly."
   [^TargetPlan plan ^clojure.lang.PersistentVector ids]
-  (let [^ints indices (.-indices plan)
-        ^clojure.lang.PersistentVector order (.-target-order plan)
-        n (.count ids)
-        rows (.iterator ids)
-        ;; A prefix plan walks the patch order alongside the rows.
-        prefix (when-not indices (.iterator order))]
-    (loop [row 0]
-      (or (= row n)
-          (> n (long aliasable-rows))
-          (let [id (.next rows)
-                expected (if prefix (.next ^java.util.Iterator prefix) (.nth order (aget indices row)))]
-            (and (or (identical? id expected) (= id expected))
-                 (recur (inc row))))))))
+  (or (> (.count ids) (long aliasable-rows))
+      (let [^ints indices (.-indices plan)
+            ^clojure.lang.PersistentVector order (.-target-order plan)
+            n (.count ids)
+            rows (.iterator ids)
+            ;; A prefix plan walks the patch order alongside the rows.
+            prefix (when-not indices (.iterator order))]
+        (loop [row 0]
+          (or (= row n)
+              (let [id (.next rows)
+                    expected (if prefix (.next ^java.util.Iterator prefix) (.nth order (aget indices row)))]
+                (and (or (identical? id expected) (= id expected))
+                     (recur (inc row)))))))))
 
 (defn- plan-key [^TargetPlan plan] (.get ^java.lang.ref.WeakReference (.-key plan)))
 
@@ -1466,7 +1467,8 @@
         skip (long (::coverage/validate-prefix column 0))
         high? (and (::hdr? patch) (hdr/light-attributes attribute))
         ;; Per-row HDR permission reads a fixture only for a dimmer column.
-        fixtures (when (and high? (= :dimmer attribute)) (:fixtures patch))
+        dimmer? (= :dimmer attribute)
+        fixtures (:fixtures patch)
         ;; Resolved once: a keyword `case` hashes its key on every value.
         blend-code (long (case blend :replace 0 :add 1 :max 2 3))]
     (when (pos? skip)
@@ -1476,7 +1478,7 @@
             index (if target-indices (long (aget ^ints target-indices row)) row)
             base (* index stride)
             opacity (if opacities (aget ^doubles opacities row) opacity)
-            permitted? (boolean (and high? (or (nil? fixtures) (::emission-channels (nth fixtures index)))))]
+            permitted? (boolean (and high? (or (not dimmer?) (::emission-channels (nth fixtures index)))))]
         (when-not (or (and opacities (zero? opacity)) (and excluded (aget excluded (int index))))
           (dotimes [component components]
             (let [value (aget source (+ (* row source-stride) component))]

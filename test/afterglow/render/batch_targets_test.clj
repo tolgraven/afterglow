@@ -248,7 +248,8 @@
         (is (= {:message "Unknown batch target" :data {:target-id :gone :type ::frame/invalid-frame}}
                (cold batch) (warm batch)))))))
 
-;; rows-match? skips its row walk for vectors longer than one tail on this.
+;; rows-match? skips its row walk for vectors longer than one tail, relying on
+;; vec copying (not adopting) a longer array. This guards that assumption.
 (deftest a-vector-longer-than-one-tail-owns-its-rows
   (let [patch (frame/compile-patch (mixed-rig))
         array (object-array (take 40 (cycle (ids "p" 12))))
