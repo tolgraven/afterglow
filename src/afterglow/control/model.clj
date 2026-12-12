@@ -136,6 +136,11 @@
                       (params/finite-number? (get-in instance [:system :paused-clock :beat]))
                       (update-in [:system :paused-clock :beat] + delta))))))))
 
+(defn- typed-index [entries]
+  ;; A sorted map can reject a lookup of a string against a keyword, or
+  ;; equate the two through its comparator. Commands require exact ID equality.
+  (if (sorted? entries) (into {} entries) entries))
+
 (defn new-show
   "Create an inert model. Optional :history-limit bounds accepted-command retry
   receipts (default 1024). Initial registry/maps may be supplied by trusted code."
@@ -166,7 +171,9 @@
                         (:pages model))
                :invalid-model "The generated recent page ID cannot be authored")
      (assoc model
-            :registry (merge {:effects {} :cues {} :fixtures {} :versions {}} (:registry model))
+            :pages (typed-index (:pages model))
+            :registry (-> (merge {:effects {} :cues {} :fixtures {} :versions {}} (:registry model))
+                          (update :cues typed-index))
             :transport (merge {:bpm 120 :playing? true :beat 0.0
                                :meter {:beats-per-bar 4 :bars-per-phrase 4}} (:transport model))
             :control {:next-instance 0

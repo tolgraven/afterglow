@@ -872,6 +872,20 @@
     (is (= (assoc renamed :cells {[1 0] :blue [2 3] :red})
            (get-in cleared [:model :pages :main])))))
 
+(deftest sorted-initial-pages-and-cues-support-mixed-identities
+  (let [registry (:registry (configured))
+        show (model/new-show {:pages (sorted-map :main {:id :main :cells {}})
+                              :registry (update registry :cues #(into (sorted-map) %))})
+        edit (command show {:op :page/set-cell :page-id :main :x 0 :y 0
+                            :expected-cue-id nil :cue-id :red})
+        created (apply! show {:op :page/create :page {:id "main" :cells {[0 0] :red}}})]
+    (doseq [[change code] [[{:page-id "main"} :unknown-page] [{:cue-id "red"} :unknown-cue]]]
+      (let [result (model/apply-command show (merge edit change))]
+        (is (= code (get-in result [:ack :code])))
+        (is (identical? show (:model result)))))
+    (is (= :red (pages/cue-id-at created "main" [0 0])))
+    (is (nil? (pages/cue-id-at created :main [0 0])))))
+
 (deftest checked-page-cell-validates-its-payload-before-writing
   (let [show (apply! (configured) {:op :page/create :page {:id :main}})
         edit (command show {:op :page/set-cell :page-id :main :x 0 :y 0
