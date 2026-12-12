@@ -276,8 +276,8 @@
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Push launch grid" (profile {:launch-grid grid})))))
 
 (deftest a-push-2-answering-with-its-own-device-id-becomes-ready
-  ;; Requests go out with the configured ID 0; the hardware answers as 1.
-  (let [h (harness) device (:session h)
+  ;; Requests go out with a configured ID 0; the hardware answers as 1.
+  (let [h (harness {:profile (push/profile {:device-id 0})}) device (:session h)
         reply! (fn [message] ((last @(:callbacks h)) message))]
     (session/open! device)
     (doseq [index (range 128)]
