@@ -103,13 +103,54 @@
         white (doto (BufferedImage. 960 160 BufferedImage/TYPE_INT_RGB)
                 (.setRGB 0 0 960 160 (int-array (* 960 160) 0xffffff) 0 960))]
     (try
+      (is (= [black] @payloads) "the first black frame goes out during open")
       (@refresh)
       (@refresh)
-      (is (= [black black] @payloads))
+      (is (= [black black black] @payloads))
       ((:render! sink) handle white)
-      (is (= 3 (count @payloads)))
+      (is (= 4 (count @payloads)))
       (is (not= black (peek @payloads)) "the first image goes out at once")
       (finally ((:close! sink) handle)))))
+
+(defn- recording-backend [calls fail?]
+  {:open! (fn [_] (swap! calls conj :open) :wire)
+   :write! (fn [_ ^bytes bs]
+             (swap! calls conj (alength bs))
+             (when (fail? (alength bs)) (throw (ex-info "USB transfer failed" {}))))
+   :close! (fn [_] (swap! calls conj :close))})
+
+(deftest a-failed-first-blank-fails-the-open-and-releases-once
+  ;; Studio marks the transport active when open returns, so a dead display
+  ;; has to fail the open rather than the first render.
+  (let [calls (atom []) scheduled (atom 0)
+        sink (display/sink {:backend (recording-backend calls #(= screen/payload-length %))
+                            :schedule! (fn [_] (swap! scheduled inc) #(swap! calls conj :cancel))})]
+    (is (thrown-with-msg? Exception #"USB transfer failed" ((:open! sink))))
+    (is (= [:open 16 screen/payload-length :close] @calls))
+    (is (zero? @scheduled) "no refresh starts for a display that never opened")))
+
+(deftest a-refresh-failing-before-the-schedule-returns-cancels-once
+  ;; An injected scheduler can run its first tick before returning the
+  ;; cancellation; a failure there must still cancel exactly once and fail open.
+  (let [calls (atom []) writes (atom 0)
+        sink (display/sink {:backend (recording-backend calls (fn [n] (and (= screen/payload-length n)
+                                                                           (> (swap! writes inc) 1))))
+                            :schedule! (fn [tick]
+                                         (try (tick) (catch Exception _))
+                                         #(swap! calls conj :cancel))})]
+    (is (thrown-with-msg? Exception #"USB transfer failed" ((:open! sink))))
+    (is (= 1 (count (filter #{:cancel} @calls))))
+    (is (= 1 (count (filter #{:close} @calls))))
+    (is (= :cancel (peek @calls)) "the schedule is cancelled after the sink closed")))
+
+(deftest closing-after-open-cancels-the-installed-schedule-once
+  (let [calls (atom [])
+        sink (display/sink {:backend (recording-backend calls (constantly false))
+                            :schedule! (fn [_] #(swap! calls conj :cancel))})
+        handle ((:open! sink))]
+    ((:close! sink) handle)
+    ((:close! sink) handle)
+    (is (= [:open 16 screen/payload-length :cancel :close] @calls))))
 
 (deftest receipts-are-only-for-frames-completing-both-writes
   (let [refresh (atom nil) receipts (atom []) fail? (atom false)
@@ -129,14 +170,15 @@
       (render! :first)
       (render! :dropped)
       (render! :latest)
-      (is (= [[:first 2]] @receipts))
+      ;; Open already sent one blank frame (two writes).
+      (is (= [[:first 4]] @receipts))
       (@refresh)
       (@refresh)
-      (is (= [[:first 2] [:latest 4]] @receipts))
+      (is (= [[:first 4] [:latest 6]] @receipts))
       (render! :failed)
       (reset! fail? true)
       (is (thrown? Exception (@refresh)))
-      (is (= [[:first 2] [:latest 4]] @receipts))
+      (is (= [[:first 4] [:latest 6]] @receipts))
       (finally ((:close! sink) handle)))))
 
 (deftest refresh-receipt-counts-frames-bytes-and-transfer-times
@@ -148,19 +190,19 @@
                             :schedule! #(do (reset! refresh %) (fn []))})
         handle ((:open! sink))
         image (BufferedImage. 960 160 BufferedImage/TYPE_INT_RGB)]
-    (is (= 0 (:frames (display/refresh-receipt handle))))
+    (is (= 1 (:frames (display/refresh-receipt handle))) "open sends one blank frame")
     ((:render! sink) handle image)
     (dotimes [_ 3] (@refresh))
     ((:close! sink) handle)
     (@refresh)
     (let [receipt (display/refresh-receipt handle)]
-      (is (= 4 (:frames receipt)))
-      (is (= (* 4 (+ 16 screen/payload-length)) (:bytes receipt)))
+      (is (= 5 (:frames receipt)))
+      (is (= (* 5 (+ 16 screen/payload-length)) (:bytes receipt)))
       (is (nil? (:target-hz receipt)) "an injected schedule owns its cadence")
       (is (= {:context :reused :open-ms 3.0} (:usb receipt)))
-      (is (= 4 (get-in receipt [:payload-transfer :samples])))
+      (is (= 5 (get-in receipt [:payload-transfer :samples])))
       (is (<= 2.0 (get-in receipt [:payload-transfer :min-ms])))
-      (is (= 3 (get-in receipt [:interval :samples])))
+      (is (= 4 (get-in receipt [:interval :samples])))
       (is (pos? (:frames-per-second receipt)))
       (is (number? (:open-ms receipt)))
       (is (false? (:failed? receipt))))))

@@ -115,14 +115,24 @@
                     handle {:pixels pixels :header header :lock lock :backend backend :state state :wire wire
                             :blank? (boolean blank?)
                             :target-hz target-hz :open-ms (/ (- (System/nanoTime) start) 1e6)}]
-                (try (let [cancel (schedule! #(when-let [completed (locking lock (present! handle))]
-                                                (completed)))]
-                       (swap! state assoc :cancel cancel)
-                       ;; A first blank write can fail and stop the sink before
-                       ;; :cancel is stored; stop its schedule too.
-                       (when-not (:open? @state) (cancel))
-                       handle)
-                     (catch Throwable e (stop! handle) (throw e)))))
+                (try
+                  ;; The first blank goes out before open returns, so a dead
+                  ;; display fails the open instead of the first render.
+                  (when blank? (locking lock (present! handle)))
+                  ;; Schedule outside the lock (a scheduler thread may already
+                  ;; be waiting for it), then install the cancellation and check
+                  ;; for a stop under it. stop! only cancels an installed
+                  ;; handle, so the schedule is cancelled exactly once.
+                  (let [cancel (schedule! #(when-let [completed (locking lock (present! handle))]
+                                             (completed)))]
+                    (when-not (ifn? cancel)
+                      (throw (ex-info "schedule! must return a cancellation function" {})))
+                    (when-not (locking lock
+                                (when (:open? @state) (swap! state assoc :cancel cancel) true))
+                      (cancel)
+                      (throw (or (:failure @state) (ex-info "Push display closed while opening" {}))))
+                    handle)
+                  (catch Throwable e (locking lock (stop! handle)) (throw e)))))
      :render! (fn [handle image] (render! handle image nil))
      :render-with-receipt! render!
      :close! (fn [{:keys [lock] :as handle}] (locking lock (stop! handle)))}))
