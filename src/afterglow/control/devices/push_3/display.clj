@@ -115,6 +115,9 @@
                 (try (let [cancel (schedule! #(when-let [completed (locking lock (present! handle))]
                                                 (completed)))]
                        (swap! state assoc :cancel cancel)
+                       ;; A first blank write can fail and stop the sink before
+                       ;; :cancel is stored; stop its schedule too.
+                       (when-not (:open? @state) (cancel))
                        handle)
                      (catch Throwable e (stop! handle) (throw e)))))
      :render! (fn [handle image] (render! handle image nil))
