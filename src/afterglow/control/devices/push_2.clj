@@ -821,6 +821,8 @@
 
 (defn profile
   "Build a Push 2 profile with an explicitly known MIDI device-id and page-id.
+  :device-id defaults to 1, the ID in Ableton's Push 2 MIDI interface manual
+  (F0 00 21 1D 01 01 ...); the hardware ignores requests addressed to 0.
   Sequential palette acquisition precedes writes; LEDs use acknowledged batches.
   Missing responses are reported on refresh!, never guessed. :launch-grid
   optionally routes pad launches to a musical grid owned by the host. Set
@@ -865,7 +867,7 @@
   [{:keys [device-id page-id timeout-ms led-batch-size target-search display launch-receipt
            operator-gestures? temporary-encoder-modifier active-cue-grid? pad-overlay parameter-editor
            encoder-overlay effect-selection? effect-selection-buttons]
-    :or {device-id 0 page-id :main timeout-ms 1500 led-batch-size 8} :as options}]
+    :or {device-id 1 page-id :main timeout-ms 1500 led-batch-size 8} :as options}]
   (codec/palette-request device-id 0)
   (when (and pad-overlay (not (every? ifn? ((juxt :input :project) pad-overlay))))
     (throw (ex-info "Pad overlay requires input and projection functions" {})))

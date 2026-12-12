@@ -276,8 +276,8 @@
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Push launch grid" (profile {:launch-grid grid})))))
 
 (deftest a-push-2-answering-with-its-own-device-id-becomes-ready
-  ;; Requests go out with the configured ID 0; the hardware answers as 1.
-  (let [h (harness) device (:session h)
+  ;; Requests go out with a configured ID 0; the hardware answers as 1.
+  (let [h (harness {:profile (push/profile {:device-id 0})}) device (:session h)
         reply! (fn [message] ((last @(:callbacks h)) message))]
     (session/open! device)
     (doseq [index (range 128)]
@@ -293,14 +293,14 @@
     (is (= [] @(:log h)))
     (session/open! device)
     (is (= :active (:status (session/snapshot device))))
-    (is (= (codec/palette-request 0 0) (second (first (filter #(= :midi/send (first %)) @(:log h))))))
+    (is (= (codec/palette-request 1 0) (second (first (filter #(= :midi/send (first %)) @(:log h))))))
     (palette! h 5)
     (is (= {} (get-in (session/snapshot device) [:local :palettes])))
     (doseq [index (range 128)] (palette! h index))
     (is (true? (get-in (session/snapshot device) [:local :ready?])))
     (is (= 128 (count (get-in (session/snapshot device) [:local :palettes]))))
-    (is (some #(= [:midi/send (codec/sysex 0 [10 1])] %) @(:log h)))
-    (is (some #(= [:midi/send (codec/sysex 0 [30 1])] %) @(:log h)))
+    (is (some #(= [:midi/send (codec/sysex 1 [10 1])] %) @(:log h)))
+    (is (some #(= [:midi/send (codec/sysex 1 [30 1])] %) @(:log h)))
     (is (= 8 (count (get-in (session/snapshot device) [:local :last-leds]))))
     (dotimes [_ 8] (led-ack! h))
     (is (= 64 (count (get-in (session/snapshot device) [:local :last-leds]))))
@@ -336,7 +336,7 @@
     (is (= :suspended (:status (session/snapshot device))))
     (is (= 1 (count (filter #(= [:display/close] %) @(:log h)))))
     (is (every? #(= :releasing (:phase %)) (vals (:instances @(:show h)))))
-    (is (some #(= [:midi/send (codec/palette-write 0 36 [36 0 0 31])] %) @(:log h)))
+    (is (some #(= [:midi/send (codec/palette-write 1 36 [36 0 0 31])] %) @(:log h)))
     (let [before (:revision @(:show h))]
       (receive [0x90 37 127])
       (is (= before (:revision @(:show h)))))
@@ -490,7 +490,7 @@
     (dotimes [_ 2] (led-ack! h))
     (reset! (:now h) 51)
     (session/refresh! device)
-    (is (= [:midi/send (codec/sysex 0 [9])] (last (filter #(= :midi/send (first %)) @(:log h)))))
+    (is (= [:midi/send (codec/sysex 1 [9])] (last (filter #(= :midi/send (first %)) @(:log h)))))
     (doseq [time [152 253 354]] (reset! (:now h) time) (session/refresh! device))
     (is (= :failed (:status (session/snapshot device))))
     (is (every? #(= :releasing (:phase %)) (vals (:instances @(:show h)))))
