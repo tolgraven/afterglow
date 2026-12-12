@@ -577,11 +577,18 @@
   {:model (assoc-in model [:pages page-id] page)
    :events [{:type :page/changed :page-id page-id}]})
 
+(defn- page-indexes [model]
+  ;; Hosts can restore an existing model without constructing a new show.
+  ;; A custom comparator must never authorize edits to a different typed ID.
+  (cond-> model
+    (sorted? (:pages model)) (update :pages typed-index)
+    (sorted? (get-in model [:registry :cues])) (update-in [:registry :cues] typed-index)))
+
 (defn- put-page
   "Validate a whole authored page and require a free ID for creation."
   [model {:keys [op page]}]
   (let [page-id (:id page)
-        cells (get page :cells {})]
+        cells (typed-index (get page :cells {}))]
     (require! (and (map? page) (identifier? page-id) (map? cells))
               :invalid-page "Page needs an ID and cells map")
     (when (= op :page/create)
@@ -603,7 +610,7 @@
       (let [id (get command field)]
         (require! (and (contains? command field) (or (nil? id) (identifier? id)))
                   :invalid-command "Cell edit requires a cue ID or nil" {:field field})))
-    (let [cells (or (:cells page) {})
+    (let [cells (typed-index (or (:cells page) {}))
           actual-cue-id (get cells coordinate)]
       (require! (= expected-cue-id actual-cue-id) :stale-page-cell "Page cell changed"
                 {:page-id page-id :x x :y y :expected-cue-id expected-cue-id :actual-cue-id actual-cue-id})
@@ -758,8 +765,8 @@
         (require! (instance? Boolean (:playing? changes)) :invalid-value "Playing must be boolean"))
       (when (contains? changes :meter) (musical-time/normalize-meter (:meter changes)))
       {:model (update model :transport merge changes) :events [{:type :transport/changed :transport changes}]})
-    (:page/put :page/create) (put-page model command)
-    :page/set-cell (set-page-cell model command)
+    (:page/put :page/create) (put-page (page-indexes model) command)
+    :page/set-cell (set-page-cell (page-indexes model) command)
     :page/delete
     (let [id (:page-id command)]
       (require! (and (not= id pages/recent-page-id) (get-in model [:pages id]))

@@ -886,6 +886,21 @@
     (is (= :red (pages/cue-id-at created "main" [0 0])))
     (is (nil? (pages/cue-id-at created :main [0 0])))))
 
+(deftest checked-edits-also-honor-typed-ids-in-already-built-models
+  (doseq [index [(sorted-map) (sorted-map-by #(compare (name %1) (name %2)))]]
+    (let [show (-> (configured)
+                   (assoc :pages (assoc index :main {:id :main :cells {}}))
+                   (update-in [:registry :cues] #(into index %)))
+          edit (command show {:op :page/set-cell :page-id :main :x 0 :y 0
+                              :expected-cue-id nil :cue-id :red})]
+      (doseq [[change code] [[{:page-id "main"} :unknown-page] [{:cue-id "red"} :unknown-cue]]]
+        (let [result (model/apply-command show (merge edit change))]
+          (is (= code (get-in result [:ack :code])))
+          (is (identical? show (:model result)))))
+      (let [created (apply! show {:op :page/create :page {:id "main" :cells {[0 0] :red}}})]
+        (is (= :red (pages/cue-id-at created "main" [0 0])))
+        (is (nil? (pages/cue-id-at created :main [0 0])))))))
+
 (deftest checked-page-cell-validates-its-payload-before-writing
   (let [show (apply! (configured) {:op :page/create :page {:id :main}})
         edit (command show {:op :page/set-cell :page-id :main :x 0 :y 0
