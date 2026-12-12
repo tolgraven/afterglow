@@ -85,13 +85,26 @@
                          [(bit-and value 0x7f) (bit-shift-right value 7)]))
                rgbw)))
 
+(defn reply?
+  "True when `message` is a Push 2 reply carrying `command`. The device-id byte
+  is not compared: a physical Push 2 answers with its own ID (0x01, as Ableton's
+  MIDI interface documents) whatever ID the request carried, and a session
+  owns its User Port, so manufacturer and model identify the sender."
+  [message command]
+  (let [message (vec (take 7 message))]
+    (and (= 7 (count message))
+         (= [0xf0 0x00 0x21 0x1d] (subvec message 0 4))
+         (<= 0 (nth message 4) 127)
+         (= [0x01 command] (subvec message 5 7)))))
+
 (defn palette-reply
-  "Decode a complete palette response for the supplied device. Foreign devices,
-  model IDs and unrelated commands return nil; malformed matching replies throw."
+  "Decode a complete palette response. Other models and unrelated commands
+  return nil; malformed matching replies throw. `device-id` is the session's
+  configured ID, validated but not required of the reply (see reply?)."
   [device-id message]
   (bounded! device-id 0 127 :device-id)
   (let [message (vec (take 18 message))]
-    (when (= [0xf0 0x00 0x21 0x1d device-id 0x01 0x04] (subvec message 0 (min 7 (count message))))
+    (when (reply? message 0x04)
       (when-not (and (= 17 (count message)) (= 0xf7 (last message)))
         (throw (ex-info "Malformed Push 2 palette response" {:type ::invalid-message})))
       (let [index (bounded! (nth message 7) 0 127 :index)

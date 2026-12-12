@@ -39,7 +39,7 @@
     (= 0xf0 (first raw))
     (if-let [palette (codec/palette-reply device-id raw)]
       (assoc palette :type :palette)
-      (when (= [0xf0 0 0x21 0x1d device-id 1 9] (vec (take 7 raw)))
+      (when (codec/reply? raw 9)
         {:type :led-ack}))
     (and (integer? (first raw)) (<= 0x80 (first raw) 0xef)) (midi/decode raw)
     :else nil))
