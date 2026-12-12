@@ -50,7 +50,7 @@
 (defn- render! [{:keys [lock state pixels] :as handle} image receipt]
   (when-let [completed (locking lock
                          (when-let [error (:failure @state)] (throw error))
-                         (when-not (:open? @state) (throw (ex-info "Push 3 display is closed" {})))
+                         (when-not (:open? @state) (throw (ex-info "Push display is closed" {})))
                          (screen/encode! pixels image)
                          (swap! state assoc :receipt receipt)
                          (when-not (:ready? @state)
@@ -97,13 +97,16 @@
   frame replaces any packed frame waiting for transfer and its receipt.
   refresh-receipt reports the measured rate and transfer times. Until the
   first image arrives the sink sends black frames, so the firmware screen is
-  replaced as soon as the display opens; :blank? false sends nothing until then."
-  [{:keys [backend schedule! refresh-hz blank?] :or {refresh-hz 30 blank? true} :as options}]
+  replaced as soon as the display opens; :blank? false sends nothing until then.
+  :model :push-2 drives a Push 2's display instead: same frame format and
+  interface, so no Wayang or usb4java (which has no Apple Silicon build)."
+  [{:keys [backend schedule! refresh-hz blank? model] :or {refresh-hz 30 blank? true model :push-3} :as options}]
   (let [backend (or backend {:open! usb/open! :write! usb/write! :close! usb/close!})
         ;; An injected schedule owns its own cadence unless a rate is also given.
         target-hz (when (or (nil? schedule!) (contains? options :refresh-hz)) refresh-hz)
         schedule! (or schedule! (transports/deadline-scheduler refresh-hz))]
-    {:device :push-3 :input :image
+    (screen/model model)
+    {:device model :input :image
      :open! (fn []
               (let [pixels (screen/buffers) header (screen/header) lock (Object.)
                     state (atom {:open? true})
