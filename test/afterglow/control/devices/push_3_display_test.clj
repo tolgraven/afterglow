@@ -45,6 +45,25 @@
     (doseq [bytes [[] [9 2 9] [9 2 10 0 0 1 0 0 0 0] [9 2 11 0 0 1 0 0 0 0 4]]]
       (is (thrown? Exception (screen/configuration (byte-array bytes)))))))
 
+(deftest a-push-2-display-descriptor-is-a-push-2-candidate-only
+  ;; Read from a physical Push 2 (product 0x1967) on naut, 2026-12-12.
+  (let [hex (str "09027e0003010080fa0904000002ffffff03070501020002000705810200020009040100000101000009"
+                 "240100010900010209040200020103000007240100012500062402010104062402010205092403010301"
+                 "010104092403010401020105090502020002000000062501020102090582020002000000062501020304")
+        bytes (byte-array (map #(unchecked-byte (Integer/parseInt (apply str %) 16)) (partition 2 hex)))
+        layout (screen/configuration bytes)
+        info {:vendor-id screen/vendor :product-id 0x1967}]
+    (is (= [[255 255 255] [1 1 0] [1 3 0]] (mapv :class (:interfaces layout))))
+    (is (= {:interface 0 :alternate 0 :class [255 255 255] :name-index 3 :endpoints-count 2
+            :endpoints [[1 2 512] [129 2 512]]}
+           (screen/candidate :push-2 info 1 layout)))
+    (is (nil? (screen/candidate :push-3 info 1 layout)) "a Push 2 is never taken for a Push 3")
+    (is (nil? (screen/candidate info 1 layout)))
+    (is (= "Push 2 Display" (:display-name (screen/model :push-2))))
+    (is (thrown? Exception (screen/model :push-1)))
+    (is (= :push-2 (:device (display/sink {:model :push-2 :backend {:open! (constantly nil)}}))))
+    (is (thrown? Exception (display/sink {:model :push-4})))))
+
 (deftest cached-frame-refresh-and-release
   (let [calls (atom []) callback (atom nil) broken? (atom false)
         backend {:open! (fn [_] (swap! calls conj :open) :wire)
@@ -53,7 +72,8 @@
                            (when (and @broken? (= screen/payload-length (alength bs)))
                              (throw (ex-info "USB unplugged" {}))))
                  :close! (fn [_] (swap! calls conj :close))}
-        sink (display/sink {:backend backend :schedule! (fn [f] (reset! callback f) #(swap! calls conj :cancel))})
+        sink (display/sink {:backend backend :schedule! (fn [f] (reset! callback f) #(swap! calls conj :cancel))
+                            :blank? false})
         handle ((:open! sink))
         image (BufferedImage. 960 160 BufferedImage/TYPE_INT_RGB)]
     (@callback)
@@ -68,6 +88,28 @@
     ((:close! sink) handle)
     (@callback)
     (is (= [:open 16 327680 16 327680 16 327680 :cancel :close] @calls))))
+
+(deftest an-opened-display-sends-black-until-its-first-image
+  ;; Otherwise the firmware's "Start Live to connect" screen stays up while the
+  ;; browser capture starts.
+  (let [payloads (atom []) refresh (atom nil)
+        sink (display/sink {:backend {:open! (constantly :wire) :close! (fn [_])
+                                      :write! (fn [_ ^bytes bs]
+                                                (when (= screen/payload-length (alength bs))
+                                                  (swap! payloads conj (vec bs))))}
+                            :schedule! #(do (reset! refresh %) (fn []))})
+        handle ((:open! sink))
+        black (vec (:wire (screen/buffers)))
+        white (doto (BufferedImage. 960 160 BufferedImage/TYPE_INT_RGB)
+                (.setRGB 0 0 960 160 (int-array (* 960 160) 0xffffff) 0 960))]
+    (try
+      (@refresh)
+      (@refresh)
+      (is (= [black black] @payloads))
+      ((:render! sink) handle white)
+      (is (= 3 (count @payloads)))
+      (is (not= black (peek @payloads)) "the first image goes out at once")
+      (finally ((:close! sink) handle)))))
 
 (deftest receipts-are-only-for-frames-completing-both-writes
   (let [refresh (atom nil) receipts (atom []) fail? (atom false)

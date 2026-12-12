@@ -72,7 +72,7 @@
                                                      :priority :order :render-priority :render-order :phase :launch-mode])
                                     :categories (categories/definition-categories (:definition %))
                                     :system (merge {:opacity 1.0 :paused? false}
-                                                   (select-keys (:system %) [:opacity :paused? :attack :release])))
+                                                   (select-keys (:system %) [:opacity :paused? :attack :release :steps])))
                              instances)})))
 
 (defn diff-view

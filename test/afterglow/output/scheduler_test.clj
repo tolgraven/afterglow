@@ -1,5 +1,5 @@
 (ns afterglow.output.scheduler-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
             [afterglow.render.frame :as render]
             [afterglow.render.presentation :as presentation]
             [afterglow.output.retirement :as retirement]
@@ -322,6 +322,48 @@
         (is (= 75 (present 225)) "The first slot after the 210 ms delayed target can use the sample")
         (is (false? (finish (begin 10 250 240 fractional) 261 155)))
         (is (= 45 (present 275)) "Fallback fades the last valid 75-byte source"))
+      (finally (scheduler/close! owner)))))
+
+(deftest a-late-direct-sample-makes-its-deadline-while-the-publisher-has-not-sent-it
+  (let [physical (atom 0) sent (atom []) owner (capture physical sent)
+        begin (fn [slot due start]
+                (reset! physical start)
+                (scheduler/begin-frame! owner 0 @patch {} false {:slot slot :started-at-ms start :deadline-ms due}))
+        finish (fn [token at red] (reset! physical at) (scheduler/complete! owner token (frame red 0 0)))
+        present (fn [due at]
+                  (reset! physical at)
+                  (scheduler/publish! owner due)
+                  (first (get-in (last @sent) [:bytes 0])))]
+    (try
+      (is (true? (finish (begin 1 25 15) 20 11)))
+      (is (= 11 (present 25 25.5)))
+      (testing "ready 0.8 ms late, before the 50 ms send wakes"
+        (is (true? (finish (begin 2 50 45) 50.8 22)))
+        (is (= 22 (present 50 51.6))))
+      (testing "ready after the 75 ms send already went out"
+        (let [late (begin 3 75 70)]
+          (is (= 22 (present 75 75.4)))
+          (is (false? (finish late 76 33)))))
+      (testing "the publisher reads its queue between the check and the enqueue"
+        (let [token (begin 4 100 95)
+              enqueue @#'scheduler/enqueue!]
+          (with-redefs [scheduler/enqueue! (fn [o entry] (scheduler/publish! o 100) (enqueue o entry))]
+            (is (true? (finish token 100.5 44))))
+          (is (= 22 (present 125 125.3)) "the lost sample expires instead of presenting")))
+      (let [status (scheduler/status owner)]
+        (is (= 1 (:rescued-late-renders status)) "only the presented rescue counts")
+        (is (= 1 (:missed-render-deadlines status)))
+        (is (= 1 (:expired-at-publication status 0))))
+      (finally (scheduler/close! owner)))))
+
+(deftest late-direct-samples-are-dropped-until-a-scheduled-deadline-was-published
+  (let [physical (atom 0) sent (atom []) owner (capture physical sent)]
+    (try
+      (reset! physical 15)
+      (let [token (scheduler/begin-frame! owner 0 @patch {} false {:slot 1 :started-at-ms 15 :deadline-ms 25})]
+        (reset! physical 400)
+        (is (false? (scheduler/complete! owner token (frame 9 0 0)))))
+      (is (= 1 (:missed-render-deadlines (scheduler/status owner))))
       (finally (scheduler/close! owner)))))
 
 (deftest presented-direct-samples-are-not-counted-as-expired-when-they-retire

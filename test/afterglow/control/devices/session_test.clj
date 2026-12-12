@@ -275,6 +275,19 @@
   (doseq [[_ {:keys [profile]}] grid-captures, grid [nil {} {:ms 500} {:beats 0} {:bars 1 :beats 1}]]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Push launch grid" (profile {:launch-grid grid})))))
 
+(deftest a-push-2-answering-with-its-own-device-id-becomes-ready
+  ;; Requests go out with the configured ID 0; the hardware answers as 1.
+  (let [h (harness) device (:session h)
+        reply! (fn [message] ((last @(:callbacks h)) message))]
+    (session/open! device)
+    (doseq [index (range 128)]
+      (reply! (assoc (codec/palette-write 1 index [index 0 0 31]) 6 4)))
+    (is (true? (get-in (session/snapshot device) [:local :ready?])))
+    (is (= 8 (count (get-in (session/snapshot device) [:local :last-leds]))))
+    (dotimes [_ 8] (reply! [0xf0 0 0x21 0x1d 1 1 9 100 0xf7]))
+    (is (= 64 (count (get-in (session/snapshot device) [:local :last-leds]))) "LED acks from ID 1 count")
+    (session/close! device)))
+
 (deftest opens-explicitly-queries-palettes-in-order-and-diffs-output
   (let [h (harness) device (:session h)]
     (is (= [] @(:log h)))

@@ -27,9 +27,11 @@
       (try (when cancel (cancel))
            (finally ((:close! backend) wire))))))
 
-(defn- present! [{:keys [state backend wire header pixels] :as handle}]
+(defn- present! [{:keys [state backend wire header pixels blank?] :as handle}]
   (let [{:keys [open? ready? receipt]} @state]
-    (when (and open? ready?)
+    ;; Before the first image, a blank sink sends its initial black payload so
+    ;; the firmware's own screen ("Start Live to connect") goes at once.
+    (when (and open? (or ready? blank?))
       (try (let [start (System/nanoTime)
                  _ ((:write! backend) wire header)
                  written (System/nanoTime)
@@ -48,7 +50,7 @@
 (defn- render! [{:keys [lock state pixels] :as handle} image receipt]
   (when-let [completed (locking lock
                          (when-let [error (:failure @state)] (throw error))
-                         (when-not (:open? @state) (throw (ex-info "Push 3 display is closed" {})))
+                         (when-not (:open? @state) (throw (ex-info "Push display is closed" {})))
                          (screen/encode! pixels image)
                          (swap! state assoc :receipt receipt)
                          (when-not (:ready? @state)
@@ -93,23 +95,32 @@
   closes the native handle. Optional :render-with-receipt! takes a completion
   callback invoked only after both writes for that frame succeed. A newer
   frame replaces any packed frame waiting for transfer and its receipt.
-  refresh-receipt reports the measured rate and transfer times."
-  [{:keys [backend schedule! refresh-hz] :or {refresh-hz 30} :as options}]
+  refresh-receipt reports the measured rate and transfer times. Until the
+  first image arrives the sink sends black frames, so the firmware screen is
+  replaced as soon as the display opens; :blank? false sends nothing until then.
+  :model :push-2 drives a Push 2's display instead: same frame format and
+  interface, so no Wayang or usb4java (which has no Apple Silicon build)."
+  [{:keys [backend schedule! refresh-hz blank? model] :or {refresh-hz 30 blank? true model :push-3} :as options}]
   (let [backend (or backend {:open! usb/open! :write! usb/write! :close! usb/close!})
         ;; An injected schedule owns its own cadence unless a rate is also given.
         target-hz (when (or (nil? schedule!) (contains? options :refresh-hz)) refresh-hz)
         schedule! (or schedule! (transports/deadline-scheduler refresh-hz))]
-    {:device :push-3 :input :image
+    (screen/model model)
+    {:device model :input :image
      :open! (fn []
               (let [pixels (screen/buffers) header (screen/header) lock (Object.)
                     state (atom {:open? true})
                     start (System/nanoTime)
-                    wire ((:open! backend) (dissoc options :backend :schedule! :refresh-hz))
+                    wire ((:open! backend) (dissoc options :backend :schedule! :refresh-hz :blank?))
                     handle {:pixels pixels :header header :lock lock :backend backend :state state :wire wire
+                            :blank? (boolean blank?)
                             :target-hz target-hz :open-ms (/ (- (System/nanoTime) start) 1e6)}]
                 (try (let [cancel (schedule! #(when-let [completed (locking lock (present! handle))]
                                                 (completed)))]
                        (swap! state assoc :cancel cancel)
+                       ;; A first blank write can fail and stop the sink before
+                       ;; :cancel is stored; stop its schedule too.
+                       (when-not (:open? @state) (cancel))
                        handle)
                      (catch Throwable e (stop! handle) (throw e)))))
      :render! (fn [handle image] (render! handle image nil))
