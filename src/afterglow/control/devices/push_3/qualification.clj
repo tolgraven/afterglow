@@ -32,7 +32,8 @@
   [options seconds]
   (when-not (and (integer? seconds) (<= 1 seconds 30))
     (throw (ex-info "Use a whole duration from 1 to 30 seconds" {})))
-  (let [sink (display/sink options)
+  ;; The chart is drawn at once, so black frames before it would only skew the count.
+  (let [sink (display/sink (merge {:blank? false} options))
         handle ((:open! sink))]
     (try
       ((:render! sink) handle (chart))

@@ -53,7 +53,8 @@
                            (when (and @broken? (= screen/payload-length (alength bs)))
                              (throw (ex-info "USB unplugged" {}))))
                  :close! (fn [_] (swap! calls conj :close))}
-        sink (display/sink {:backend backend :schedule! (fn [f] (reset! callback f) #(swap! calls conj :cancel))})
+        sink (display/sink {:backend backend :schedule! (fn [f] (reset! callback f) #(swap! calls conj :cancel))
+                            :blank? false})
         handle ((:open! sink))
         image (BufferedImage. 960 160 BufferedImage/TYPE_INT_RGB)]
     (@callback)
@@ -68,6 +69,28 @@
     ((:close! sink) handle)
     (@callback)
     (is (= [:open 16 327680 16 327680 16 327680 :cancel :close] @calls))))
+
+(deftest an-opened-display-sends-black-until-its-first-image
+  ;; Otherwise the firmware's "Start Live to connect" screen stays up while the
+  ;; browser capture starts.
+  (let [payloads (atom []) refresh (atom nil)
+        sink (display/sink {:backend {:open! (constantly :wire) :close! (fn [_])
+                                      :write! (fn [_ ^bytes bs]
+                                                (when (= screen/payload-length (alength bs))
+                                                  (swap! payloads conj (vec bs))))}
+                            :schedule! #(do (reset! refresh %) (fn []))})
+        handle ((:open! sink))
+        black (vec (:wire (screen/buffers)))
+        white (doto (BufferedImage. 960 160 BufferedImage/TYPE_INT_RGB)
+                (.setRGB 0 0 960 160 (int-array (* 960 160) 0xffffff) 0 960))]
+    (try
+      (@refresh)
+      (@refresh)
+      (is (= [black black] @payloads))
+      ((:render! sink) handle white)
+      (is (= 3 (count @payloads)))
+      (is (not= black (peek @payloads)) "the first image goes out at once")
+      (finally ((:close! sink) handle)))))
 
 (deftest receipts-are-only-for-frames-completing-both-writes
   (let [refresh (atom nil) receipts (atom []) fail? (atom false)
