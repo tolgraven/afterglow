@@ -566,3 +566,261 @@
       (dotimes [_ 7] (led-ack! h))
       (is (= (set coords) (set (keys (get-in (session/snapshot (:session h)) [:local :last-leds])))))
       (finally (session/close! (:session h))))))
+
+(deftest closing-midi-waits-for-an-in-flight-input-without-deadlock
+  ;; CoreMIDI's disconnect blocks until a running input callback returns, and
+  ;; that callback takes the session lock in receive!. Closing the port while
+  ;; holding the lock froze a Push 3 disconnect on hardware.
+  (let [finished (promise)
+        h (harness)
+        callback (fn [] (last @(:callbacks h)))
+        midi (assoc (get-in h [:options :midi])
+                    :close! (fn [_]
+                              (let [input (Thread. #((callback) [0x90 36 127]))]
+                                (.start input)
+                                (.join input 2000)
+                                (deliver finished (not (.isAlive input))))))
+        h (assoc h :session (session/create (assoc (:options h) :midi midi)))]
+    (ready! h)
+    (session/close! (:session h))
+    (is (true? (deref finished 3000 :timeout)))
+    (is (= :closed (:status (session/snapshot (:session h)))))))
+
+;; Interleavings from the review of afterglow#251: simulated transports only.
+
+(defn- await! [p]
+  (let [result (deref p 5000 ::timeout)]
+    (is (not= ::timeout result))
+    result))
+
+(defn- in-background [operation]
+  (let [result (promise)]
+    (doto (Thread. ^Runnable #(deliver result (try (operation) (catch Throwable error error))))
+      (.setDaemon true)
+      (.start))
+    result))
+
+(defn- bare-session [options]
+  (session/create (merge {:session-id :interleaving
+                          :model! (constantly {:show-id "show" :epoch 0})
+                          :dispatch! (constantly {:status :accepted})
+                          :now-ms! (constantly 0)
+                          :profile {:id :interleaving}}
+                         options)))
+
+(deftest midi-closes-only-after-every-enclosing-lock-acquisition-unwinds
+  ;; A profile disconnect from receive!, a failed MIDI send during input or a
+  ;; refresh, and a failed startup refresh all close from inside an outer
+  ;; locked call. The close still has to run with the monitor free.
+  (doseq [mode [:direct :disconnect :input-error :refresh-error :startup-refresh-error]]
+    (testing mode
+      (let [held-during-close (promise)
+            device (promise)
+            callback (atom nil)
+            fail? (atom (= mode :startup-refresh-error))
+            profile (case mode
+                      :disconnect {:input (fn [& _] {:lifecycle :disconnect})}
+                      :input-error {:input (fn [& _] {:midi [[144 36 127]]})}
+                      (:refresh-error :startup-refresh-error) {:feedback (fn [& _] {:midi [[144 36 127]]})}
+                      {})
+            midi {:open! (fn [receive] (reset! callback receive) :handle)
+                  :send! (fn [& _] (when @fail? (throw (Exception. "send failed"))))
+                  :close! (fn [_] (deliver held-during-close (Thread/holdsLock (:lock @device))))}]
+        (deliver device (bare-session {:profile profile :midi midi}))
+        (try
+          (session/open! @device)
+          (reset! fail? true)
+          (case mode
+            :direct (session/close! @device)
+            (:disconnect :input-error) (@callback :event)
+            :refresh-error (session/refresh! @device))
+          (catch Exception _))
+        (is (false? (await! held-during-close)))
+        (is (#{:closed :failed} (:status (session/snapshot @device))))))))
+
+(deftest a-reopen-waits-for-the-previous-midi-teardown
+  ;; Java Sound can hand the same provider device to the next open. If the old
+  ;; close finished after the reopen, the new session would hold a closed port.
+  (doseq [mode [:close :startup-failure]]
+    (testing mode
+      (let [close-started (promise)
+            allow-close (promise)
+            endpoint-open (atom false)
+            first-display? (atom true)
+            closes (atom 0)
+            opens (atom 0)
+            midi {:open! (fn [_] (swap! opens inc) {:owned? (compare-and-set! endpoint-open false true)})
+                  :close! (fn [{:keys [owned?]}]
+                            (when (= 1 (swap! closes inc))
+                              (deliver close-started true)
+                              (await! allow-close))
+                            (when owned? (reset! endpoint-open false)))}
+            display (when (= mode :startup-failure)
+                      {:open! (fn [] (if (compare-and-set! first-display? true false)
+                                       (throw (Exception. "first display fails"))
+                                       :display))
+                       :render! (fn [& _])
+                       :close! (fn [_])})
+            device (bare-session (cond-> {:midi midi} display (assoc :display display)))]
+        (when (= mode :close) (session/open! device))
+        (let [first-result (in-background #(if (= mode :close) (session/close! device) (session/open! device)))]
+          (await! close-started)
+          (let [reopen (in-background #(session/open! device))]
+            (Thread/sleep 50)
+            (is (not (realized? reopen)) "the reopen waits for the old close")
+            (is (= 1 @opens) "no second open while the old port is closing")
+            (deliver allow-close true)
+            (await! first-result)
+            (is (map? (await! reopen)))
+            (is (= :active (:status (session/snapshot device))))
+            (is (true? @endpoint-open))
+            (is (true? (:owned? (:midi @(:resources device)))))))))))
+
+(deftest a-late-close-error-keeps-the-new-generation
+  (let [message-read (promise)
+        allow-message (promise)
+        opens (atom 0)
+        midi {:open! (fn [_] (swap! opens inc))
+              :close! (fn [_]
+                        (throw (proxy [IllegalStateException] []
+                                 (getMessage []
+                                   (deliver message-read true)
+                                   (await! allow-message)
+                                   "old MIDI close failed"))))}
+        device (session/open! (bare-session {:midi midi}))
+        closing (in-background #(session/close! device))]
+    (await! message-read)
+    (let [reopen (in-background #(session/open! device))]
+      (Thread/sleep 50)
+      (deliver allow-message true)
+      (await! closing)
+      (is (map? (await! reopen)))
+      (let [state (session/snapshot device)]
+        (is (= :active (:status state)))
+        (is (= 3 (:generation state)))
+        (is (some #{"old MIDI close failed"} (:errors state))))
+      (is (= 2 (:midi @(:resources device)))))))
+
+(deftest an-explicit-close-waits-for-a-callback-disconnect-teardown
+  ;; An input-triggered disconnect closes the port on another thread, so the
+  ;; callback can return. A later explicit close must still wait for that
+  ;; close before a fresh session takes the same endpoint.
+  (let [close-started (promise)
+        allow-close (promise)
+        endpoint (atom nil)
+        callback (atom nil)
+        midi {:open! (fn [receive] (reset! callback receive) (let [h (Object.)] (reset! endpoint h) h))
+              :close! (fn [h]
+                        (deliver close-started true)
+                        (await! allow-close)
+                        (compare-and-set! endpoint h nil))}
+        options {:profile {:id :interleaving :input (fn [& _] {:lifecycle :disconnect})} :midi midi}
+        old (session/open! (bare-session options))]
+    (@callback :event)
+    (is (true? (await! close-started)) "the callback returned while its port closes elsewhere")
+    (let [closing (in-background #(session/close! old))]
+      (Thread/sleep 50)
+      (is (not (realized? closing)) "the explicit close waits outside the lock")
+      (is (map? (session/snapshot old)) "the monitor is free meanwhile")
+      (deliver allow-close true)
+      (is (map? (await! closing))))
+    (let [fresh (session/open! (bare-session options))]
+      (is (= :active (:status (session/snapshot fresh))))
+      (is (some? @endpoint) "the old close did not take the fresh session's endpoint"))))
+
+(defn- shared-endpoint
+  "A simulated Java Sound endpoint: the first open owns it, closing the owner
+  frees it. :owned? on a session's handle says whether it really holds it."
+  []
+  (let [open (atom nil)]
+    {:open open
+     :acquire! (fn [] (let [h (Object.)] {:handle h :owned? (compare-and-set! open nil h)}))
+     :release! (fn [{:keys [handle]}] (compare-and-set! open handle nil))}))
+
+(defn- owns-endpoint? [{:keys [open]} device]
+  (let [{:keys [handle owned?]} (:midi @(:resources device))]
+    (boolean (and owned? (identical? handle @open)))))
+
+(deftest a-teardown-that-reenters-its-own-session-never-takes-the-endpoint-early
+  ;; A transport whose close re-enters the session must not wait on itself,
+  ;; and a reopen from there would borrow the port it is about to close.
+  (let [{:keys [acquire! release!] :as endpoint} (shared-endpoint)
+        device (promise)
+        reentry (promise)
+        midi {:open! (fn [_] (acquire!))
+              :close! (fn [h]
+                        (session/close! @device)
+                        (deliver reentry (try (session/open! @device) :reopened
+                                              (catch clojure.lang.ExceptionInfo e (ex-message e))))
+                        (release! h))}]
+    (deliver device (session/open! (bare-session {:midi midi})))
+    (is (map? (await! (in-background #(session/close! @device)))))
+    (is (= "A session cannot reopen from its own MIDI teardown" (await! reentry)))
+    (is (nil? @(:open endpoint)) "the port is closed, not lent to a replacement")
+    (session/open! @device)
+    (is (owns-endpoint? endpoint @device) "a later reopen owns the port")))
+
+(deftest a-teardown-of-one-session-waits-for-another-sessions-teardown
+  ;; From A's port close, close B (whose callback teardown is blocked) and open
+  ;; B's replacement on the shared port: the replacement must wait for B's
+  ;; old close and then own the port.
+  (let [{:keys [acquire! release!] :as endpoint} (shared-endpoint)
+        b-close-started (promise)
+        allow-b-close (promise)
+        b-callback (atom nil)
+        replacement (promise)
+        b-midi {:open! (fn [receive] (reset! b-callback receive) (acquire!))
+                :close! (fn [h] (deliver b-close-started true) (await! allow-b-close) (release! h))}
+        b-options {:profile {:id :b :input (fn [& _] {:lifecycle :disconnect})} :midi b-midi}
+        b (session/open! (bare-session b-options))
+        a (session/open! (bare-session {:midi {:open! (fn [_] :a)
+                                                :close! (fn [_]
+                                                          (session/close! b)
+                                                          (deliver replacement
+                                                                   (session/open! (bare-session b-options))))}}))]
+    (@b-callback :event)
+    (await! b-close-started)
+    (let [closing-a (in-background #(session/close! a))]
+      (Thread/sleep 50)
+      (is (not (realized? replacement)) "the replacement waits for B's old close")
+      (deliver allow-b-close true)
+      (is (map? (await! closing-a)))
+      (let [fresh (await! replacement)]
+        (is (= :active (:status (session/snapshot fresh))))
+        (is (owns-endpoint? endpoint fresh))))))
+
+(deftest a-future-started-inside-a-teardown-waits-like-any-other-caller
+  ;; A binding would follow the future; the teardown marker must not.
+  (let [{:keys [acquire! release!] :as endpoint} (shared-endpoint)
+        allow-close (promise)
+        device (promise)
+        replacement (promise)
+        options (fn options [] {:midi {:open! (fn [_] (acquire!))
+                               :close! (fn [h]
+                                         (future (session/close! @device)
+                                                 (deliver replacement (session/open! (bare-session (options)))))
+                                         (await! allow-close)
+                                         (release! h))}})]
+    (deliver device (session/open! (bare-session (options))))
+    (let [closing (in-background #(session/close! @device))]
+      (Thread/sleep 50)
+      (is (not (realized? replacement)) "the future's close waits for the old port close")
+      (deliver allow-close true)
+      (is (map? (await! closing)))
+      (let [fresh (await! replacement)]
+        (is (= :active (:status (session/snapshot fresh))))
+        (is (owns-endpoint? endpoint fresh))
+        (session/close! fresh)))))
+
+(deftest nested-teardowns-of-two-sessions-on-one-thread-never-wait-on-themselves
+  ;; A's port close closes B; B's port close closes A again. Both are this
+  ;; thread's own enclosing teardowns.
+  (let [a (promise) b (promise)
+        closes (atom [])
+        midi (fn [id other] {:open! (fn [_] id)
+                             :close! (fn [_] (swap! closes conj id) (session/close! @other))})]
+    (deliver a (session/open! (bare-session {:midi (midi :a b)})))
+    (deliver b (session/open! (bare-session {:midi (midi :b a)})))
+    (is (map? (await! (in-background #(session/close! @a)))))
+    (is (= [:a :b] @closes))
+    (is (= :closed (:status (session/snapshot @a)) (:status (session/snapshot @b))))))
