@@ -66,23 +66,31 @@
 ;; previous teardown has finished so a shared endpoint is never closed under a
 ;; new session.
 
-(def ^:private ^:dynamic *tearing-down*
-  "The :teardown atom of the session whose MIDI teardown this thread is
-  running, which must never wait for that teardown."
-  nil)
+(def ^:private ^ThreadLocal tearing-down
+  "The :teardown atoms of every session whose MIDI teardown this thread is
+  running, outermost included; none of them may be waited for here. A
+  ThreadLocal, not a binding: a future started inside a teardown is another
+  thread and must wait like any other caller."
+  (ThreadLocal.))
 
 (defn- own-teardown? [session]
-  (identical? *tearing-down* (:teardown session)))
-
-(defn- teardown-busy? [session]
-  (let [{:keys [pending running]} @(:teardown session)]
-    (or (seq pending) (pos? running))))
+  (contains? (.get tearing-down) (:teardown session)))
 
 (defn- run-teardown! [session thunk]
   (when-let [error (try (thunk) nil (catch Throwable error error))]
     ;; The message is user code and may block: read it before taking the lock.
     (let [message (try (.getMessage ^Throwable error) (catch Throwable _ (str (class error))))]
       (locking (:lock session) (record-message! session message)))))
+
+(defn- run-own-teardown! [session thunk]
+  (let [enclosing (.get tearing-down)]
+    (.set tearing-down (conj (or enclosing #{}) (:teardown session)))
+    (try (run-teardown! session thunk)
+         (finally (.set tearing-down enclosing)))))
+
+(defn- teardown-busy? [session]
+  (let [{:keys [pending running]} @(:teardown session)]
+    (or (seq pending) (pos? running))))
 
 (defn- drain-teardown! [session]
   (when-not (Thread/holdsLock (:lock session))
@@ -91,7 +99,7 @@
                                             #(-> % (update :running + (count (:pending %))) (assoc :pending [])))]
         (when (seq pending)
           (doseq [thunk pending]
-            (try (binding [*tearing-down* (:teardown session)] (run-teardown! session thunk))
+            (try (run-own-teardown! session thunk)
                  (finally (swap! (:teardown session) update :running dec))))
           (recur))))
     (let [gate (:teardown-gate session)] (locking gate (.notifyAll gate)))))

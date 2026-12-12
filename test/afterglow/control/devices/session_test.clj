@@ -788,3 +788,39 @@
       (let [fresh (await! replacement)]
         (is (= :active (:status (session/snapshot fresh))))
         (is (owns-endpoint? endpoint fresh))))))
+
+(deftest a-future-started-inside-a-teardown-waits-like-any-other-caller
+  ;; A binding would follow the future; the teardown marker must not.
+  (let [{:keys [acquire! release!] :as endpoint} (shared-endpoint)
+        allow-close (promise)
+        device (promise)
+        replacement (promise)
+        options (fn options [] {:midi {:open! (fn [_] (acquire!))
+                               :close! (fn [h]
+                                         (future (session/close! @device)
+                                                 (deliver replacement (session/open! (bare-session (options)))))
+                                         (await! allow-close)
+                                         (release! h))}})]
+    (deliver device (session/open! (bare-session (options))))
+    (let [closing (in-background #(session/close! @device))]
+      (Thread/sleep 50)
+      (is (not (realized? replacement)) "the future's close waits for the old port close")
+      (deliver allow-close true)
+      (is (map? (await! closing)))
+      (let [fresh (await! replacement)]
+        (is (= :active (:status (session/snapshot fresh))))
+        (is (owns-endpoint? endpoint fresh))
+        (session/close! fresh)))))
+
+(deftest nested-teardowns-of-two-sessions-on-one-thread-never-wait-on-themselves
+  ;; A's port close closes B; B's port close closes A again. Both are this
+  ;; thread's own enclosing teardowns.
+  (let [a (promise) b (promise)
+        closes (atom [])
+        midi (fn [id other] {:open! (fn [_] id)
+                             :close! (fn [_] (swap! closes conj id) (session/close! @other))})]
+    (deliver a (session/open! (bare-session {:midi (midi :a b)})))
+    (deliver b (session/open! (bare-session {:midi (midi :b a)})))
+    (is (map? (await! (in-background #(session/close! @a)))))
+    (is (= [:a :b] @closes))
+    (is (= :closed (:status (session/snapshot @a)) (:status (session/snapshot @b))))))
