@@ -700,3 +700,40 @@
         (is (= 3 (:generation state)))
         (is (some #{"old MIDI close failed"} (:errors state))))
       (is (= 2 (:midi @(:resources device)))))))
+
+(deftest an-explicit-close-waits-for-a-callback-disconnect-teardown
+  ;; An input-triggered disconnect closes the port on another thread, so the
+  ;; callback can return. A later explicit close must still wait for that
+  ;; close before a fresh session takes the same endpoint.
+  (let [close-started (promise)
+        allow-close (promise)
+        endpoint (atom nil)
+        callback (atom nil)
+        midi {:open! (fn [receive] (reset! callback receive) (let [h (Object.)] (reset! endpoint h) h))
+              :close! (fn [h]
+                        (deliver close-started true)
+                        (await! allow-close)
+                        (compare-and-set! endpoint h nil))}
+        options {:profile {:id :interleaving :input (fn [& _] {:lifecycle :disconnect})} :midi midi}
+        old (session/open! (bare-session options))]
+    (@callback :event)
+    (is (true? (await! close-started)) "the callback returned while its port closes elsewhere")
+    (let [closing (in-background #(session/close! old))]
+      (Thread/sleep 50)
+      (is (not (realized? closing)) "the explicit close waits outside the lock")
+      (is (map? (session/snapshot old)) "the monitor is free meanwhile")
+      (deliver allow-close true)
+      (is (map? (await! closing))))
+    (let [fresh (session/open! (bare-session options))]
+      (is (= :active (:status (session/snapshot fresh))))
+      (is (some? @endpoint) "the old close did not take the fresh session's endpoint"))))
+
+(deftest a-teardown-that-reenters-the-session-does-not-wait-on-itself
+  (let [device (promise)
+        done (promise)
+        midi {:open! (fn [_] :handle)
+              :close! (fn [_] (session/close! @device) (session/open! @device) (deliver done true))}]
+    (deliver device (session/open! (bare-session {:midi midi})))
+    (let [closing (in-background #(session/close! @device))]
+      (is (true? (await! done)))
+      (is (map? (await! closing))))))

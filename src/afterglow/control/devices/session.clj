@@ -4,7 +4,7 @@
   namespace load. Profiles are pure transitions; transports are injected maps."
   (:require [afterglow.control.display :as presentation]))
 
-(declare receive! refresh! refresh-session! close! suspend! resume!)
+(declare receive! refresh! refresh-session! close! close-locked! suspend! resume!)
 
 (defn create
   "Create an inert session. Required options: :session-id, :profile, :model!
@@ -66,6 +66,11 @@
 ;; previous teardown has finished so a shared endpoint is never closed under a
 ;; new session.
 
+(def ^:private ^:dynamic *tearing-down*
+  "True on a thread while it runs MIDI teardown, which must never wait for
+  teardown itself."
+  false)
+
 (defn- teardown-busy? [session]
   (let [{:keys [pending running]} @(:teardown session)]
     (or (seq pending) (pos? running))))
@@ -83,15 +88,15 @@
                                             #(-> % (update :running + (count (:pending %))) (assoc :pending [])))]
         (when (seq pending)
           (doseq [thunk pending]
-            (try (run-teardown! session thunk)
+            (try (binding [*tearing-down* true] (run-teardown! session thunk))
                  (finally (swap! (:teardown session) update :running dec))))
           (recur))))
     (let [gate (:teardown-gate session)] (locking gate (.notifyAll gate)))))
 
 (defn- await-teardown! [session]
-  ;; A caller that already holds the lock would wait on itself; it cannot have
-  ;; another thread's teardown in flight that the lock does not already order.
-  (when-not (Thread/holdsLock (:lock session))
+  ;; A caller that already holds the lock, or is itself running teardown (a
+  ;; transport close that re-enters the session), would wait on itself.
+  (when-not (or *tearing-down* (Thread/holdsLock (:lock session)))
     (let [gate (:teardown-gate session)]
       (locking gate
         (while (teardown-busy? session) (.wait gate 50))))))
@@ -336,7 +341,8 @@
   MIDI closes after the lock is released (see with-session-lock). A reopen first
   waits, outside the lock, for the previous MIDI teardown to finish."
   [session]
-  (let [nested? (Thread/holdsLock (:lock session))]
+  ;; Nested in a locked call or in a teardown, waiting would be on itself.
+  (let [nested? (or *tearing-down* (Thread/holdsLock (:lock session)))]
     (loop []
       (await-teardown! session)
       (when (= ::retry
@@ -493,27 +499,36 @@
 (defn close!
   "Release only this session's gestures/resources. disconnected? skips protocol
   restoration while still releasing held show instances and closing handles.
-  MIDI closes after the lock is released (see with-session-lock)."
+  MIDI closes after the lock is released (see with-session-lock). A top-level
+  close returns only once every MIDI teardown of this session has finished,
+  including one an input callback handed to another thread, so a fresh session
+  can safely take the same endpoint. A close nested in a locked call (a profile
+  disconnect from receive!) does not wait."
   ([session] (close! session false))
   ([session disconnected?]
-   (with-session-lock session
-     (let [{:keys [profile model!]} (:options session)
-           status (:status @(:state session))]
-       (when-not (= :closed status)
-         (update-state! session assoc :status :closing)
-         (update-state! session update :generation inc)
-         (close-resource! session :schedule)
-         (try
-           (adopt-epoch! session (model!))
-           (when (and (= status :active) (:stop profile))
-             (enact! session ((:stop profile) (:local @(:state session)) (model!) (envelope! session) disconnected?)))
-           (catch Exception error (record-error! session error))
-           (finally
-             (close-resource! session :feedback-source)
-             (close-resource! session :display)
-             (detach-midi! session)
-             (update-state! session assoc :status :closed :local (:initial-state profile {})))))))
+   (let [top-level? (not (Thread/holdsLock (:lock session)))]
+     (close-locked! session disconnected?)
+     (when top-level? (await-teardown! session)))
    (snapshot session)))
+
+(defn- close-locked! [session disconnected?]
+  (with-session-lock session
+    (let [{:keys [profile model!]} (:options session)
+          status (:status @(:state session))]
+      (when-not (= :closed status)
+        (update-state! session assoc :status :closing)
+        (update-state! session update :generation inc)
+        (close-resource! session :schedule)
+        (try
+          (adopt-epoch! session (model!))
+          (when (and (= status :active) (:stop profile))
+            (enact! session ((:stop profile) (:local @(:state session)) (model!) (envelope! session) disconnected?)))
+          (catch Exception error (record-error! session error))
+          (finally
+            (close-resource! session :feedback-source)
+            (close-resource! session :display)
+            (detach-midi! session)
+            (update-state! session assoc :status :closed :local (:initial-state profile {}))))))))
 
 (defn reconnect! [session]
   (close! session true)
