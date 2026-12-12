@@ -924,6 +924,14 @@
         (is (identical? show model))
         (is (empty? events))))))
 
+(deftest sorted-cell-sets-are-not-page-maps
+  (let [show (configured)]
+    (doseq [op [:page/put :page/create]
+            cells [(sorted-set :red) (sorted-set [[0 0] :red])]]
+      (let [result (model/apply-command show (command show {:op op :page {:id :new :cells cells}}))]
+        (is (= :invalid-page (get-in result [:ack :code])))
+        (is (identical? show (:model result)))))))
+
 (deftest page-create-rejects-a-duplicate-id-and-page-put-can-replace-it
   (let [show (configured)
         page {:id :main :name "First" :cells {[0 0] :red}}

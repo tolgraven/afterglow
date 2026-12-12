@@ -139,7 +139,7 @@
 (defn- typed-index [entries]
   ;; A sorted map can reject a lookup of a string against a keyword, or
   ;; equate the two through its comparator. Commands require exact ID equality.
-  (if (sorted? entries) (into {} entries) entries))
+  (if (and (map? entries) (sorted? entries)) (into {} entries) entries))
 
 (defn new-show
   "Create an inert model. Optional :history-limit bounds accepted-command retry
