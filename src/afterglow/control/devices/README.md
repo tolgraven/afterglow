@@ -19,7 +19,7 @@ Requiring `afterglow.control.devices.repl` performs no I/O.
      :input-index 2 :output-index 3
      :expected-input-name "Ableton Push 2 User Port"
      :expected-output-name "Ableton Push 2 User Port"
-     :device-id 0 :page-id :main
+     :device-id 1 :page-id :main
      :native-display? true
      :refresh-ms 40}))
 
