@@ -584,12 +584,21 @@
     (sorted? (:pages model)) (update :pages typed-index)
     (sorted? (get-in model [:registry :cues])) (update-in [:registry :cues] typed-index)))
 
+(defn- page-command [command]
+  ;; Equality against a sorted map can use its comparator. Keep the same
+  ;; ordinary coordinates in retry receipts that the page itself will use.
+  (let [page (typed-index (:page command))]
+    (if (map? page)
+      (assoc command :page (cond-> page (contains? page :cells) (update :cells typed-index)))
+      command)))
+
 (defn- put-page
   "Validate a whole authored page and require a free ID for creation."
   [model {:keys [op page]}]
+  (require! (map? page) :invalid-page "Page needs an ID and cells map")
   (let [page-id (:id page)
-        cells (typed-index (get page :cells {}))]
-    (require! (and (map? page) (identifier? page-id) (map? cells))
+        cells (get page :cells {})]
+    (require! (and (identifier? page-id) (map? cells))
               :invalid-page "Page needs an ID and cells map")
     (when (= op :page/create)
       (require! (not (contains? (:pages model) page-id))
@@ -1085,7 +1094,10 @@
     (require! (= (:show-id model) (:show-id command)) :wrong-show "Command targets a different show")
     (require! (= (:epoch model) (:epoch command)) :stale-epoch "Show epoch changed")
     (require! (some? (:source command)) :invalid-command "Command needs a source")
-    (let [operator-id (when (edit-history-operation? (:op command))
+    (let [command (case (:op command)
+                    (:page/create :page/put) (page-command command)
+                    command)
+          operator-id (when (edit-history-operation? (:op command))
                         (let [id (:operator-id authority)]
                           (require! (identifier? id) :operator-required "Edit history requires a trusted operator")
                           id))]

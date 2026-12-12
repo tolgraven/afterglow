@@ -927,10 +927,21 @@
 (deftest sorted-cell-sets-are-not-page-maps
   (let [show (configured)]
     (doseq [op [:page/put :page/create]
-            cells [(sorted-set :red) (sorted-set [[0 0] :red])]]
-      (let [result (model/apply-command show (command show {:op op :page {:id :new :cells cells}}))]
+            page [(sorted-set "main") {:id :new :cells (sorted-set :red)}
+                  {:id :new :cells (sorted-set [[0 0] :red])}]]
+      (let [result (model/apply-command show (command show {:op op :page page}))]
         (is (= :invalid-page (get-in result [:ack :code])))
         (is (identical? show (:model result)))))))
+
+(deftest page-retry-compares-both-coordinate-axes
+  (let [show (configured)
+        cells (sorted-map-by #(compare (first %1) (first %2)) [0 0] :red)
+        create (command show {:op :page/create :page {:id :main :cells cells}})
+        accepted (model/apply-command show create)
+        retry (model/apply-command (:model accepted) (assoc-in create [:page :cells] {[0 1] :red}))]
+    (is (= :accepted (get-in accepted [:ack :status])))
+    (is (= :command-id-conflict (get-in retry [:ack :code])))
+    (is (identical? (:model accepted) (:model retry)))))
 
 (deftest page-create-rejects-a-duplicate-id-and-page-put-can-replace-it
   (let [show (configured)
