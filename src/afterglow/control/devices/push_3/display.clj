@@ -50,7 +50,7 @@
 (defn- render! [{:keys [lock state pixels] :as handle} image receipt]
   (when-let [completed (locking lock
                          (when-let [error (:failure @state)] (throw error))
-                         (when-not (:open? @state) (throw (ex-info "Push 3 display is closed" {})))
+                         (when-not (:open? @state) (throw (ex-info "Push display is closed" {})))
                          (screen/encode! pixels image)
                          (swap! state assoc :receipt receipt)
                          (when-not (:ready? @state)

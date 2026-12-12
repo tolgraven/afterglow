@@ -31,7 +31,7 @@
 
 (defn- check [op result]
   (when (neg? result)
-    (throw (ex-info (str "Push 3 USB " (name op) " failed (" result ")") {:operation op :libusb-code result})))
+    (throw (ex-info (str "Push USB " (name op) " failed (" result ")") {:operation op :libusb-code result})))
   result)
 
 (defn- elapsed-ms [start-ns] (/ (- (System/nanoTime) start-ns) 1e6))
@@ -105,11 +105,11 @@
        :address (bit-and 255 (int-call usb :get_device_address device))})))
 
 (defn- with-devices [usb ctx model-id f]
-  (let [out (PointerByReference.) fn-list ^Function (:get_device_list usb)
+  (let [wanted (:product (screen/model model-id))
+        out (PointerByReference.) fn-list ^Function (:get_device_list usb)
         args (object-array [ctx out])
         n (check :enumeration (if (= 8 Native/POINTER_SIZE) (.invokeLong fn-list args) (.invokeInt fn-list args)))
-        ^Pointer devices (.getValue out)
-        wanted (:product (screen/model model-id))]
+        ^Pointer devices (.getValue out)]
     (try
       (with-open [descriptor (Memory. 18)]
         (f (into [] (keep (fn [i]
@@ -138,7 +138,7 @@
                   b))
         ^bytes header (read! 9)
         size (+ (bit-and 255 (aget header 2)) (* 256 (bit-and 255 (aget header 3))))]
-    (when-not (<= 9 size 4096) (throw (ex-info "Unexpected Push 3 configuration length" {:bytes size})))
+    (when-not (<= 9 size 4096) (throw (ex-info "Unexpected Push configuration length" {:bytes size})))
     (read! size)))
 
 (defn- interface-name [usb handle index]
@@ -211,4 +211,4 @@
     (check :bulk-out (int-call usb :bulk_transfer device (byte screen/endpoint) data
                                (int expected) actual (int 400)))
     (when-not (= expected (.getValue actual))
-      (throw (ex-info "Incomplete Push 3 display transfer" {:expected expected :transferred (.getValue actual)})))))
+      (throw (ex-info "Incomplete Push display transfer" {:expected expected :transferred (.getValue actual)})))))
