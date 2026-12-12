@@ -728,12 +728,63 @@
       (is (= :active (:status (session/snapshot fresh))))
       (is (some? @endpoint) "the old close did not take the fresh session's endpoint"))))
 
-(deftest a-teardown-that-reenters-the-session-does-not-wait-on-itself
-  (let [device (promise)
-        done (promise)
-        midi {:open! (fn [_] :handle)
-              :close! (fn [_] (session/close! @device) (session/open! @device) (deliver done true))}]
+(defn- shared-endpoint
+  "A simulated Java Sound endpoint: the first open owns it, closing the owner
+  frees it. :owned? on a session's handle says whether it really holds it."
+  []
+  (let [open (atom nil)]
+    {:open open
+     :acquire! (fn [] (let [h (Object.)] {:handle h :owned? (compare-and-set! open nil h)}))
+     :release! (fn [{:keys [handle]}] (compare-and-set! open handle nil))}))
+
+(defn- owns-endpoint? [{:keys [open]} device]
+  (let [{:keys [handle owned?]} (:midi @(:resources device))]
+    (boolean (and owned? (identical? handle @open)))))
+
+(deftest a-teardown-that-reenters-its-own-session-never-takes-the-endpoint-early
+  ;; A transport whose close re-enters the session must not wait on itself,
+  ;; and a reopen from there would borrow the port it is about to close.
+  (let [{:keys [acquire! release!] :as endpoint} (shared-endpoint)
+        device (promise)
+        reentry (promise)
+        midi {:open! (fn [_] (acquire!))
+              :close! (fn [h]
+                        (session/close! @device)
+                        (deliver reentry (try (session/open! @device) :reopened
+                                              (catch clojure.lang.ExceptionInfo e (ex-message e))))
+                        (release! h))}]
     (deliver device (session/open! (bare-session {:midi midi})))
-    (let [closing (in-background #(session/close! @device))]
-      (is (true? (await! done)))
-      (is (map? (await! closing))))))
+    (is (map? (await! (in-background #(session/close! @device)))))
+    (is (= "A session cannot reopen from its own MIDI teardown" (await! reentry)))
+    (is (nil? @(:open endpoint)) "the port is closed, not lent to a replacement")
+    (session/open! @device)
+    (is (owns-endpoint? endpoint @device) "a later reopen owns the port")))
+
+(deftest a-teardown-of-one-session-waits-for-another-sessions-teardown
+  ;; From A's port close, close B (whose callback teardown is blocked) and open
+  ;; B's replacement on the shared port: the replacement must wait for B's
+  ;; old close and then own the port.
+  (let [{:keys [acquire! release!] :as endpoint} (shared-endpoint)
+        b-close-started (promise)
+        allow-b-close (promise)
+        b-callback (atom nil)
+        replacement (promise)
+        b-midi {:open! (fn [receive] (reset! b-callback receive) (acquire!))
+                :close! (fn [h] (deliver b-close-started true) (await! allow-b-close) (release! h))}
+        b-options {:profile {:id :b :input (fn [& _] {:lifecycle :disconnect})} :midi b-midi}
+        b (session/open! (bare-session b-options))
+        a (session/open! (bare-session {:midi {:open! (fn [_] :a)
+                                                :close! (fn [_]
+                                                          (session/close! b)
+                                                          (deliver replacement
+                                                                   (session/open! (bare-session b-options))))}}))]
+    (@b-callback :event)
+    (await! b-close-started)
+    (let [closing-a (in-background #(session/close! a))]
+      (Thread/sleep 50)
+      (is (not (realized? replacement)) "the replacement waits for B's old close")
+      (deliver allow-b-close true)
+      (is (map? (await! closing-a)))
+      (let [fresh (await! replacement)]
+        (is (= :active (:status (session/snapshot fresh))))
+        (is (owns-endpoint? endpoint fresh))))))

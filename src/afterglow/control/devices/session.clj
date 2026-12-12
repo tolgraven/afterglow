@@ -67,9 +67,12 @@
 ;; new session.
 
 (def ^:private ^:dynamic *tearing-down*
-  "True on a thread while it runs MIDI teardown, which must never wait for
-  teardown itself."
-  false)
+  "The :teardown atom of the session whose MIDI teardown this thread is
+  running, which must never wait for that teardown."
+  nil)
+
+(defn- own-teardown? [session]
+  (identical? *tearing-down* (:teardown session)))
 
 (defn- teardown-busy? [session]
   (let [{:keys [pending running]} @(:teardown session)]
@@ -88,7 +91,7 @@
                                             #(-> % (update :running + (count (:pending %))) (assoc :pending [])))]
         (when (seq pending)
           (doseq [thunk pending]
-            (try (binding [*tearing-down* true] (run-teardown! session thunk))
+            (try (binding [*tearing-down* (:teardown session)] (run-teardown! session thunk))
                  (finally (swap! (:teardown session) update :running dec))))
           (recur))))
     (let [gate (:teardown-gate session)] (locking gate (.notifyAll gate)))))
@@ -96,7 +99,7 @@
 (defn- await-teardown! [session]
   ;; A caller that already holds the lock, or is itself running teardown (a
   ;; transport close that re-enters the session), would wait on itself.
-  (when-not (or *tearing-down* (Thread/holdsLock (:lock session)))
+  (when-not (or (own-teardown? session) (Thread/holdsLock (:lock session)))
     (let [gate (:teardown-gate session)]
       (locking gate
         (while (teardown-busy? session) (.wait gate 50))))))
@@ -341,8 +344,11 @@
   MIDI closes after the lock is released (see with-session-lock). A reopen first
   waits, outside the lock, for the previous MIDI teardown to finish."
   [session]
-  ;; Nested in a locked call or in a teardown, waiting would be on itself.
-  (let [nested? (or *tearing-down* (Thread/holdsLock (:lock session)))]
+  ;; Reopening from this session's own port close would take the endpoint
+  ;; before the old handle lets go of it.
+  (when (own-teardown? session)
+    (throw (ex-info "A session cannot reopen from its own MIDI teardown" {})))
+  (let [nested? (Thread/holdsLock (:lock session))]
     (loop []
       (await-teardown! session)
       (when (= ::retry
@@ -350,6 +356,10 @@
                  (cond
                    ;; Another thread detached a port between the wait and the lock.
                    (and (not nested?) (teardown-busy? session)) ::retry
+                   ;; Nested, the pending close may be this thread's own: it
+                   ;; can't wait, and must not take the endpoint first.
+                   (and nested? (teardown-busy? session) (#{:closed :failed} (:status @(:state session))))
+                   (throw (ex-info "A session cannot reopen while its MIDI teardown is pending" {}))
                    (#{:closed :failed} (:status @(:state session)))
                    (let [{:keys [profile midi model!]} (:options session)
                          generation (inc (:generation @(:state session)))]
