@@ -96,33 +96,35 @@
       (doseq [{:keys [usb ctx]} (vals old)] (void-call usb :exit ctx))
       (count old))))
 
-(defn- device-info [usb device ^Memory descriptor]
+(defn- device-info [usb device ^Memory descriptor wanted]
   (check :descriptor (int-call usb :get_device_descriptor device descriptor))
   (let [vendor (bit-and 0xffff (.getShort descriptor 8)) product (bit-and 0xffff (.getShort descriptor 10))]
-    (when (and (= vendor screen/vendor) (= product screen/product))
+    (when (and (= vendor screen/vendor) (= product wanted))
       {:vendor-id vendor :product-id product :configurations (bit-and 255 (.getByte descriptor 17))
        :bus (bit-and 255 (int-call usb :get_bus_number device))
        :address (bit-and 255 (int-call usb :get_device_address device))})))
 
-(defn- with-devices [usb ctx f]
+(defn- with-devices [usb ctx model-id f]
   (let [out (PointerByReference.) fn-list ^Function (:get_device_list usb)
         args (object-array [ctx out])
         n (check :enumeration (if (= 8 Native/POINTER_SIZE) (.invokeLong fn-list args) (.invokeInt fn-list args)))
-        ^Pointer devices (.getValue out)]
+        ^Pointer devices (.getValue out)
+        wanted (:product (screen/model model-id))]
     (try
       (with-open [descriptor (Memory. 18)]
         (f (into [] (keep (fn [i]
                             (let [d (.getPointer devices (* i Native/POINTER_SIZE))]
-                              (when-let [info (device-info usb d descriptor)] [info d]))))
+                              (when-let [info (device-info usb d descriptor wanted)] [info d]))))
                  (range n))))
       (finally (void-call usb :free_device_list devices (int 1))))))
 
 (defn locations
-  "Read locations of tethered Push 3 devices. No device or USB interface is claimed."
+  "Read locations of tethered Push 3 devices, or Push 2 with :model :push-2. No
+  device or USB interface is claimed."
   ([] (locations {}))
-  ([{:keys [library]}]
+  ([{:keys [library model] :or {model :push-3}}]
    (let [{:keys [usb ctx]} (shared-context library)]
-     (with-devices usb ctx #(mapv first %)))))
+     (with-devices usb ctx model #(mapv first %)))))
 
 (defn- config-bytes [usb handle]
   ;; Standard GET_DESCRIPTOR(CONFIGURATION, index 0). The known device has
@@ -144,23 +146,24 @@
         n (check :read-name (int-call usb :get_string_descriptor_ascii handle (unchecked-byte index) b (int 256)))]
     (String. b 0 n StandardCharsets/US_ASCII)))
 
-(defn- verify! [usb handle info]
-  (let [active (IntByReference.)]
+(defn- verify! [usb handle info model-id]
+  (let [active (IntByReference.) display-name (:display-name (screen/model model-id))]
     (check :active-configuration (int-call usb :get_configuration handle active))
     (let [layout (screen/configuration (config-bytes usb handle))
-          display (screen/candidate info (.getValue active) layout)]
-      (when-not (and display (= screen/display-name (interface-name usb handle (:name-index display))))
-        (throw (ex-info "Selected device does not match the tethered Push 3 display descriptor" info)))
+          display (screen/candidate model-id info (.getValue active) layout)]
+      (when-not (and display (= display-name (interface-name usb handle (:name-index display))))
+        (throw (ex-info "Selected device does not match the tethered Push display descriptor"
+                        (assoc info :model model-id))))
       {:device info :configuration (:configuration layout) :interfaces (:interfaces layout)
-       :display (assoc display :name screen/display-name)})))
+       :display (assoc display :name display-name)})))
 
-(defn- open-device [usb ctx bus address]
-  (with-devices usb ctx
+(defn- open-device [usb ctx model-id bus address]
+  (with-devices usb ctx model-id
     (fn [entries]
       (let [[info device] (first (filter (fn [[d _]] (= [bus address] [(:bus d) (:address d)])) entries))
             out (PointerByReference.)]
         (when-not (and device (= 1 (:configurations info)))
-          (throw (ex-info "Selected tethered Push 3 is unavailable" {:bus bus :address address})))
+          (throw (ex-info "Selected tethered Push is unavailable" {:model model-id :bus bus :address address})))
         (check :open (int-call usb :open device out))
         [info (.getValue out)]))))
 
@@ -168,15 +171,16 @@
   "The handle's :timing records the context (:created or :reused) and its
   libusb_init time, the open, verify and claim time and their total."
   [options claim?]
-  (let [{:keys [bus address library]} options
+  (let [{:keys [bus address library model] :or {model :push-3}} options
         start (System/nanoTime)]
+    (screen/model model)
     (when-not (and (integer? bus) (<= 0 bus 255) (integer? address) (<= 1 address 127))
-      (throw (ex-info "Choose a Push 3 bus and address from locations" {})))
+      (throw (ex-info "Choose a Push bus and address from locations" {:model model})))
     (let [{:keys [usb ctx library init-ms reused?]} (shared-context library true)
           opening (System/nanoTime)]
       (try
-        (let [[info handle] (open-device usb ctx bus address)]
-          (try (let [descriptor (verify! usb handle info)]
+        (let [[info handle] (open-device usb ctx model bus address)]
+          (try (let [descriptor (verify! usb handle info model)]
                  (when claim? (check :claim (int-call usb :claim_interface handle (int screen/interface-number))))
                  {:usb usb :ctx ctx :library library :lease (atom true) :device handle :descriptor descriptor
                   :claimed? claim?

@@ -22,6 +22,18 @@
 
 (def display-name "Ableton Push 3 Display")
 
+(def models
+  "Tethered displays sharing this frame format and interface layout. The Push 2
+  values are from a physical unit (2026-12-12): interface 0 \"Push 2 Display\",
+  bulk OUT 0x01, as Ableton's Push 2 display interface documents."
+  {:push-3 {:product product :display-name display-name}
+   :push-2 {:product 0x1967 :display-name "Push 2 Display"}})
+
+(defn model
+  "The :push-3 or :push-2 entry of models; anything else throws."
+  [id]
+  (or (get models id) (throw (ex-info "Unknown tethered Push display model" {:model id}))))
+
 (defn header []
   (byte-array (map unchecked-byte [0xff 0xcc 0xaa 0x88 0 0 0 0 0 0 0 0 0 0 0 0])))
 
@@ -91,12 +103,15 @@
 
 (defn candidate
   "Return only the independently observed display descriptor. Audio, MIDI, xPort,
-  ambiguous alternates and other devices are never candidates."
-  [{:keys [vendor-id product-id]} active configuration]
-  (let [matches (filter #(zero? (:interface %)) (:interfaces configuration))
+  ambiguous alternates and other devices are never candidates. Without a model
+  id this is a Push 3."
+  ([info active configuration] (candidate :push-3 info active configuration))
+  ([model-id {:keys [vendor-id product-id]} active configuration]
+  (let [product (:product (model model-id))
+        matches (filter #(zero? (:interface %)) (:interfaces configuration))
         {:keys [class endpoints endpoints-count alternate name-index] :as display} (first matches)]
     (when (and (= vendor vendor-id) (= product product-id)
                (= 1 active (:configuration configuration)) (= 1 (count matches))
                (= 0 alternate) (= [255 255 255] class) (pos? name-index)
                (= 2 endpoints-count (count endpoints)) (= #{[1 2 512] [129 2 512]} (set endpoints)))
-      display)))
+      display))))
