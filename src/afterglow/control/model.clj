@@ -560,6 +560,52 @@
            (sort-by :order)
            (mapv :id)))))
 
+(defn- page-coordinate?
+  "Check a bottom-origin coordinate in an authored page's sparse grid."
+  [coordinate]
+  (and (vector? coordinate) (= 2 (count coordinate))
+       (every? #(and (integer? %) (<= 0 %)) coordinate)))
+
+(defn- write-page [model page-id page]
+  {:model (assoc-in model [:pages page-id] page)
+   :events [{:type :page/changed :page-id page-id}]})
+
+(defn- put-page
+  "Validate a whole authored page and require a free ID for creation."
+  [model {:keys [op page]}]
+  (let [page-id (:id page)
+        cells (get page :cells {})]
+    (require! (and (map? page) (identifier? page-id) (map? cells))
+              :invalid-page "Page needs an ID and cells map")
+    (when (= op :page/create)
+      (require! (not (contains? (:pages model) page-id))
+                :page-exists "Page already exists" {:page-id page-id}))
+    (doseq [[coordinate cue-id] cells]
+      (require! (page-coordinate? coordinate) :invalid-page "Cell coordinates must be two nonnegative integers")
+      (require! (get-in model [:registry :cues cue-id]) :unknown-cue "Page references unknown cue"))
+    (write-page model page-id (assoc page :cells cells))))
+
+(defn- set-page-cell
+  "Compare the typed cue ID and edit only its cell in the current page."
+  [model {:keys [page-id x y expected-cue-id cue-id] :as command}]
+  (let [page (when (identifier? page-id) (get-in model [:pages page-id]))
+        coordinate [x y]]
+    (require! (map? page) :unknown-page "Authored page does not exist" {:page-id page-id})
+    (require! (page-coordinate? coordinate) :invalid-page "Cell coordinates must be two nonnegative integers")
+    (doseq [field [:expected-cue-id :cue-id]]
+      (let [id (get command field)]
+        (require! (and (contains? command field) (or (nil? id) (identifier? id)))
+                  :invalid-command "Cell edit requires a cue ID or nil" {:field field})))
+    (let [cells (or (:cells page) {})
+          actual-cue-id (get cells coordinate)]
+      (require! (= expected-cue-id actual-cue-id) :stale-page-cell "Page cell changed"
+                {:page-id page-id :x x :y y :expected-cue-id expected-cue-id :actual-cue-id actual-cue-id})
+      (require! (or (nil? cue-id) (get-in model [:registry :cues cue-id]))
+                :unknown-cue "Page references unknown cue" {:cue-id cue-id})
+      (write-page model page-id (assoc page :cells (if (nil? cue-id)
+                                                     (dissoc cells coordinate)
+                                                     (assoc cells coordinate cue-id)))))))
+
 (defn- apply-operation [model {:keys [op] :as command}]
   (case op
     (:effect-selection/configure :effect-selection/toggle) (effect-selection/apply-operation model command)
@@ -705,17 +751,8 @@
         (require! (instance? Boolean (:playing? changes)) :invalid-value "Playing must be boolean"))
       (when (contains? changes :meter) (musical-time/normalize-meter (:meter changes)))
       {:model (update model :transport merge changes) :events [{:type :transport/changed :transport changes}]})
-    :page/put
-    (let [page (:page command)]
-      (require! (and (map? page) (identifier? (:id page)) (map? (get page :cells {})))
-                :invalid-page "Page needs an ID and cells map")
-      (doseq [[coordinate cue-id] (:cells page)]
-        (require! (and (vector? coordinate) (= 2 (count coordinate))
-                       (every? #(and (integer? %) (<= 0 %)) coordinate))
-                  :invalid-page "Cell coordinates must be two nonnegative integers")
-        (require! (get-in model [:registry :cues cue-id]) :unknown-cue "Page references unknown cue"))
-      {:model (assoc-in model [:pages (:id page)] (assoc page :cells (get page :cells {})))
-       :events [{:type :page/changed :page-id (:id page)}]})
+    (:page/put :page/create) (put-page model command)
+    :page/set-cell (set-page-cell model command)
     :page/delete
     (let [id (:page-id command)]
       (require! (and (not= id pages/recent-page-id) (get-in model [:pages id]))
@@ -1110,6 +1147,12 @@
   :additive? true with :mode :exclusive is rejected; :additive? false means no
   modifier and agrees with either mode. :effect-selection/configure takes :modes
   with either control set to :exclusive or :additive.
+
+  :page/set-cell takes a :page-id, :x and :y, and requires both :expected-cue-id
+  and :cue-id. IDs are compared as authored keywords or strings. Use nil to
+  expect a vacant cell or to clear it. A changed cell rejects as :stale-page-cell.
+  :page/create takes a :page map and rejects an existing ID as :page-exists.
+  :page/put replaces a whole page. All three emit :page/changed when accepted.
 
   Gesture and history operations require an :operator-id from a trusted caller
   in the separate authority argument. This is a public actor identifier for

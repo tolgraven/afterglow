@@ -827,6 +827,94 @@
       (is (= 2 (get-in restored [:registry :cues :red :version])))
       (is (= 0.6 (get-in restored [:registry :versions [:cues :red 1] :params :level]))))))
 
+(deftest checked-page-cell-rejects-overlapping-edits-from-one-projection
+  (let [show (-> (configured)
+                 (apply! {:op :cue/put :cue {:id "red" :effect-id :wash}})
+                 (apply! {:op :page/create :page {:id :main :cells {[0 0] :red}}})
+                 (apply! {:op :page/create :page {:id "main" :cells {[0 0] :red}}}))
+        edit {:op :page/set-cell :page-id :main :x 0 :y 0 :expected-cue-id :red}
+        assign (command show (assoc edit :command-id :assign :source :studio :cue-id "red"))
+        clear (command show (assoc edit :command-id :clear :source :push :cue-id nil))
+        assigned (model/apply-command show assign)
+        latest (:model assigned)
+        rejected (model/apply-command latest clear)]
+    (is (= :accepted (get-in assigned [:ack :status])))
+    (is (= [{:type :page/changed :page-id :main}] (:events assigned)))
+    (is (= "red" (pages/cue-id-at latest :main [0 0])))
+    (is (= :red (pages/cue-id-at latest "main" [0 0])))
+    (is (= :rejected (get-in rejected [:ack :status])))
+    (is (= :stale-page-cell (get-in rejected [:ack :code])))
+    (is (= {:page-id :main :x 0 :y 0 :expected-cue-id :red :actual-cue-id "red"}
+           (get-in rejected [:ack :details])))
+    (is (identical? latest (:model rejected)))
+    (is (empty? (:events rejected)))
+    (is (= {:model latest :ack (:ack assigned) :events []}
+           (model/apply-command latest assign)))))
+
+(deftest checked-page-cell-keeps-disjoint-edits-and-current-page-metadata
+  (let [page {:id :main :name "Original" :configuration {:offset [0 1]}
+              :cells {[0 0] :red [2 3] :red}}
+        show (-> (configured)
+                 (apply! {:op :cue/put :cue {:id :blue :effect-id :wash}})
+                 (apply! {:op :page/create :page page}))
+        edit {:op :page/set-cell :page-id :main}
+        assign (command show (assoc edit :command-id :assign :source :studio
+                                    :x 1 :y 0 :expected-cue-id nil :cue-id :blue))
+        clear (command show (assoc edit :command-id :clear :source :push
+                                   :x 0 :y 0 :expected-cue-id :red :cue-id nil))
+        renamed (assoc page :name "Updated" :configuration {:offset [0 2]})
+        latest (apply! show {:op :page/put :page renamed})
+        assigned (model/apply-command latest assign)
+        cleared (model/apply-command (:model assigned) clear)]
+    (is (= :accepted (get-in assigned [:ack :status]) (get-in cleared [:ack :status])))
+    (is (= [{:type :page/changed :page-id :main}] (:events assigned) (:events cleared)))
+    (is (= (+ 2 (:revision latest)) (get-in cleared [:model :revision])))
+    (is (= (assoc renamed :cells {[1 0] :blue [2 3] :red})
+           (get-in cleared [:model :pages :main])))))
+
+(deftest checked-page-cell-validates-its-payload-before-writing
+  (let [show (apply! (configured) {:op :page/create :page {:id :main}})
+        edit (command show {:op :page/set-cell :page-id :main :x 0 :y 0
+                            :expected-cue-id nil :cue-id :red})]
+    (doseq [[payload code] [[(dissoc edit :expected-cue-id) :invalid-command]
+                            [(dissoc edit :cue-id) :invalid-command]
+                            [(assoc edit :expected-cue-id false) :invalid-command]
+                            [(assoc edit :cue-id "") :invalid-command]
+                            [(assoc edit :cue-id 7) :invalid-command]
+                            [(assoc edit :cue-id :missing) :unknown-cue]
+                            [(dissoc edit :page-id) :unknown-page]
+                            [(assoc edit :page-id :missing) :unknown-page]
+                            [(assoc edit :page-id pages/recent-page-id) :unknown-page]
+                            [(dissoc edit :x) :invalid-page]
+                            [(assoc edit :x "0") :invalid-page]
+                            [(assoc edit :x -1) :invalid-page]
+                            [(assoc edit :y 0.5) :invalid-page]]]
+      (let [{:keys [model ack events]} (model/apply-command show payload)]
+        (is (= :rejected (:status ack)) (pr-str payload))
+        (is (= code (:code ack)) (pr-str payload))
+        (is (identical? show model))
+        (is (empty? events))))))
+
+(deftest page-create-rejects-a-duplicate-id-and-page-put-can-replace-it
+  (let [show (configured)
+        page {:id :main :name "First" :cells {[0 0] :red}}
+        replacement {:id :main :name "Second"}
+        first-create (command show {:op :page/create :command-id :first :page page})
+        second-create (command show {:op :page/create :command-id :second :page replacement})
+        created (model/apply-command show first-create)
+        latest (:model created)
+        rejected (model/apply-command latest second-create)
+        replaced (model/apply-command latest (command latest {:op :page/put :page replacement}))]
+    (is (= :accepted (get-in created [:ack :status]) (get-in replaced [:ack :status])))
+    (is (= [{:type :page/changed :page-id :main}] (:events created) (:events replaced)))
+    (is (= :rejected (get-in rejected [:ack :status])))
+    (is (= :page-exists (get-in rejected [:ack :code])))
+    (is (= {:page-id :main} (get-in rejected [:ack :details])))
+    (is (identical? latest (:model rejected)))
+    (is (empty? (:events rejected)))
+    (is (= page (get-in latest [:pages :main])))
+    (is (= (assoc replacement :cells {}) (get-in replaced [:model :pages :main])))))
+
 (defn- recent-cue-ids [show]
   (mapv (comp :id :cue) (:cells (views/page-view show pages/recent-page-id))))
 
@@ -910,6 +998,7 @@
     (is (= [keyword-id string-id pages/recent-page-id] (pages/page-ids show)))
     (doseq [[operation expected-error]
             [[{:op :page/put :page {:id pages/recent-page-id}} :invalid-page]
+             [{:op :page/create :page {:id pages/recent-page-id}} :invalid-page]
              [{:op :page/delete :page-id pages/recent-page-id} :unknown-page]]]
       (let [result (model/apply-command show (command show operation))]
         (is (= expected-error (get-in result [:ack :code])))
