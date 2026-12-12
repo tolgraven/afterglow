@@ -451,13 +451,22 @@
     (receive [0x90 36 127])
     ;; Replacement transport fails only when feedback next writes. The session
     ;; still owns the acquired handles and must release them exactly once.
-    (let [failing (assoc-in device [:options :midi :send!]
-                           (fn [_ _] (throw (ex-info "unplugged" {}))))]
-      (session/receive! failing [0xf0 0 0x21 0x1d 0 1 9 100 0xf7])
-      (is (= :failed (:status (session/snapshot failing))))
-      (is (every? #(= :releasing (:phase %)) (vals (:instances @(:show h)))))
-      (is (= 1 (count (filter #(= [:midi/close] %) @(:log h)))))
-      (is (= 1 (count (filter #(= [:display/close] %) @(:log h))))))))
+    (let [midi-closed (promise)
+          failing (-> device
+                      (assoc-in [:options :midi :send!] (fn [_ _] (throw (ex-info "unplugged" {}))))
+                      (update-in [:options :midi :close!]
+                                 (fn [close!]
+                                   (fn [handle]
+                                     (close! handle)
+                                     (deliver midi-closed true)))))]
+      (try
+        (session/receive! failing [0xf0 0 0x21 0x1d 0 1 9 100 0xf7])
+        (is (= :failed (:status (session/snapshot failing))))
+        (is (every? #(= :releasing (:phase %)) (vals (:instances @(:show h)))))
+        (is (= 1 (count (filter #(= [:display/close] %) @(:log h)))))
+        (is (true? (deref midi-closed 2000 false)) "The failed callback hands off MIDI close")
+        (finally (session/close! failing true)))
+      (is (= 1 (count (filter #(= [:midi/close] %) @(:log h))))))))
 
 (deftest model-epoch-change-clears-gestures-but-retains-physical-palette-ownership
   (let [h (ready! (harness)) receive (last @(:callbacks h)) device (:session h)]
