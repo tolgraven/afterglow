@@ -572,3 +572,118 @@
     (session/close! (:session h))
     (is (true? (deref finished 3000 :timeout)))
     (is (= :closed (:status (session/snapshot (:session h)))))))
+
+;; Interleavings from the review of afterglow#251: simulated transports only.
+
+(defn- await! [p]
+  (let [result (deref p 5000 ::timeout)]
+    (is (not= ::timeout result))
+    result))
+
+(defn- in-background [operation]
+  (let [result (promise)]
+    (doto (Thread. ^Runnable #(deliver result (try (operation) (catch Throwable error error))))
+      (.setDaemon true)
+      (.start))
+    result))
+
+(defn- bare-session [options]
+  (session/create (merge {:session-id :interleaving
+                          :model! (constantly {:show-id "show" :epoch 0})
+                          :dispatch! (constantly {:status :accepted})
+                          :now-ms! (constantly 0)
+                          :profile {:id :interleaving}}
+                         options)))
+
+(deftest midi-closes-only-after-every-enclosing-lock-acquisition-unwinds
+  ;; A profile disconnect from receive!, a failed MIDI send during input or a
+  ;; refresh, and a failed startup refresh all close from inside an outer
+  ;; locked call. The close still has to run with the monitor free.
+  (doseq [mode [:direct :disconnect :input-error :refresh-error :startup-refresh-error]]
+    (testing mode
+      (let [held-during-close (promise)
+            device (promise)
+            callback (atom nil)
+            fail? (atom (= mode :startup-refresh-error))
+            profile (case mode
+                      :disconnect {:input (fn [& _] {:lifecycle :disconnect})}
+                      :input-error {:input (fn [& _] {:midi [[144 36 127]]})}
+                      (:refresh-error :startup-refresh-error) {:feedback (fn [& _] {:midi [[144 36 127]]})}
+                      {})
+            midi {:open! (fn [receive] (reset! callback receive) :handle)
+                  :send! (fn [& _] (when @fail? (throw (Exception. "send failed"))))
+                  :close! (fn [_] (deliver held-during-close (Thread/holdsLock (:lock @device))))}]
+        (deliver device (bare-session {:profile profile :midi midi}))
+        (try
+          (session/open! @device)
+          (reset! fail? true)
+          (case mode
+            :direct (session/close! @device)
+            (:disconnect :input-error) (@callback :event)
+            :refresh-error (session/refresh! @device))
+          (catch Exception _))
+        (is (false? (await! held-during-close)))
+        (is (#{:closed :failed} (:status (session/snapshot @device))))))))
+
+(deftest a-reopen-waits-for-the-previous-midi-teardown
+  ;; Java Sound can hand the same provider device to the next open. If the old
+  ;; close finished after the reopen, the new session would hold a closed port.
+  (doseq [mode [:close :startup-failure]]
+    (testing mode
+      (let [close-started (promise)
+            allow-close (promise)
+            endpoint-open (atom false)
+            first-display? (atom true)
+            closes (atom 0)
+            opens (atom 0)
+            midi {:open! (fn [_] (swap! opens inc) {:owned? (compare-and-set! endpoint-open false true)})
+                  :close! (fn [{:keys [owned?]}]
+                            (when (= 1 (swap! closes inc))
+                              (deliver close-started true)
+                              (await! allow-close))
+                            (when owned? (reset! endpoint-open false)))}
+            display (when (= mode :startup-failure)
+                      {:open! (fn [] (if (compare-and-set! first-display? true false)
+                                       (throw (Exception. "first display fails"))
+                                       :display))
+                       :render! (fn [& _])
+                       :close! (fn [_])})
+            device (bare-session (cond-> {:midi midi} display (assoc :display display)))]
+        (when (= mode :close) (session/open! device))
+        (let [first-result (in-background #(if (= mode :close) (session/close! device) (session/open! device)))]
+          (await! close-started)
+          (let [reopen (in-background #(session/open! device))]
+            (Thread/sleep 50)
+            (is (not (realized? reopen)) "the reopen waits for the old close")
+            (is (= 1 @opens) "no second open while the old port is closing")
+            (deliver allow-close true)
+            (await! first-result)
+            (is (map? (await! reopen)))
+            (is (= :active (:status (session/snapshot device))))
+            (is (true? @endpoint-open))
+            (is (true? (:owned? (:midi @(:resources device)))))))))))
+
+(deftest a-late-close-error-keeps-the-new-generation
+  (let [message-read (promise)
+        allow-message (promise)
+        opens (atom 0)
+        midi {:open! (fn [_] (swap! opens inc))
+              :close! (fn [_]
+                        (throw (proxy [IllegalStateException] []
+                                 (getMessage []
+                                   (deliver message-read true)
+                                   (await! allow-message)
+                                   "old MIDI close failed"))))}
+        device (session/open! (bare-session {:midi midi}))
+        closing (in-background #(session/close! device))]
+    (await! message-read)
+    (let [reopen (in-background #(session/open! device))]
+      (Thread/sleep 50)
+      (deliver allow-message true)
+      (await! closing)
+      (is (map? (await! reopen)))
+      (let [state (session/snapshot device)]
+        (is (= :active (:status state)))
+        (is (= 3 (:generation state)))
+        (is (some #{"old MIDI close failed"} (:errors state))))
+      (is (= 2 (:midi @(:resources device)))))))

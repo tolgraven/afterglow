@@ -37,6 +37,7 @@
                  (map? profile) (every? ifn? [model! dispatch! now-ms!]))
     (throw (ex-info "Session needs ID, profile, model!, dispatch! and now-ms!" {})))
   {:options options :lock (Object.) :resources (atom {}) :gesture-ends (atom {})
+   :teardown (atom {:pending [] :running 0}) :teardown-gate (Object.)
    :command-prefix (if (or (:grid-launches? profile) (:unique-command-prefix? profile))
                      (str (java.util.UUID/randomUUID)) session-id)
    :state (atom {:status :closed :generation 0 :counter 0
@@ -51,8 +52,67 @@
   ;; Callers hold the session lock. No user functions run in a CAS retry loop.
   (reset! (:state session) (apply f @(:state session) args)))
 
+(defn- record-message! [session message]
+  (update-state! session update :errors #(vec (take-last 32 (conj % message)))))
+
 (defn- record-error! [session error]
-  (update-state! session update :errors #(vec (take-last 32 (conj % (.getMessage ^Throwable error))))))
+  (record-message! session (.getMessage ^Throwable error)))
+
+;; MIDI teardown runs only once no frame of this thread holds the session lock.
+;; CoreMIDI's disconnect waits for an in-flight input callback, and that
+;; callback waits for the lock in receive!. Closing inside a nested call (a
+;; profile :disconnect from receive!, a send failure during refresh) would still
+;; hold the outer acquisition. Opening waits, outside the lock, until the
+;; previous teardown has finished so a shared endpoint is never closed under a
+;; new session.
+
+(defn- teardown-busy? [session]
+  (let [{:keys [pending running]} @(:teardown session)]
+    (or (seq pending) (pos? running))))
+
+(defn- run-teardown! [session thunk]
+  (when-let [error (try (thunk) nil (catch Throwable error error))]
+    ;; The message is user code and may block: read it before taking the lock.
+    (let [message (try (.getMessage ^Throwable error) (catch Throwable _ (str (class error))))]
+      (locking (:lock session) (record-message! session message)))))
+
+(defn- drain-teardown! [session]
+  (when-not (Thread/holdsLock (:lock session))
+    (loop []
+      (let [[{:keys [pending]}] (swap-vals! (:teardown session)
+                                            #(-> % (update :running + (count (:pending %))) (assoc :pending [])))]
+        (when (seq pending)
+          (doseq [thunk pending]
+            (try (run-teardown! session thunk)
+                 (finally (swap! (:teardown session) update :running dec))))
+          (recur))))
+    (let [gate (:teardown-gate session)] (locking gate (.notifyAll gate)))))
+
+(defn- await-teardown! [session]
+  ;; A caller that already holds the lock would wait on itself; it cannot have
+  ;; another thread's teardown in flight that the lock does not already order.
+  (when-not (Thread/holdsLock (:lock session))
+    (let [gate (:teardown-gate session)]
+      (locking gate
+        (while (teardown-busy? session) (.wait gate 50))))))
+
+(defn- drain-teardown-elsewhere! [session]
+  ;; Input callbacks run on the transport's own thread, and a port's close can
+  ;; wait for that very callback to return. Hand teardown to a fresh thread.
+  (when (and (not (Thread/holdsLock (:lock session))) (seq (:pending @(:teardown session))))
+    (doto (Thread. ^Runnable #(drain-teardown! session) "afterglow-midi-teardown")
+      (.setDaemon true)
+      (.start))))
+
+(defmacro ^:private with-session-lock
+  "Hold the session lock for body, then run MIDI teardown queued under it once
+  this thread's outermost acquisition has unwound. With a leading :callback the
+  teardown runs on another thread."
+  [session & body]
+  (let [[callback? body] (if (= :callback (first body)) [true (next body)] [false body])]
+    `(let [session# ~session]
+       (try (locking (:lock session#) ~@body)
+            (finally (~(if callback? `drain-teardown-elsewhere! `drain-teardown!) session#))))))
 
 (defn- envelope!
   ([session] (envelope! session ((get-in session [:options :model!]))))
@@ -251,21 +311,20 @@
          (catch Throwable error (record-error! session error)))))
 
 (defn- detach-midi!
-  "Take the MIDI handle out of the session under its lock and return a thunk
-  that closes it. Run the thunk after releasing the lock: CoreMIDI's disconnect
-  waits for an in-flight input callback, and that callback waits for the lock
-  in receive!. The generation has already moved, so the late input is ignored."
+  "Take the MIDI handle out of the session under its lock and queue its close
+  for after the outermost lock acquisition (see with-session-lock). The
+  generation has already moved, so a late input is ignored."
   [session]
   (when-let [handle (:midi @(:resources session))]
     (swap! (:resources session) dissoc :midi)
-    #(try ((get-in session [:options :midi :close!]) handle)
-          (catch Throwable error (record-error! session error)))))
+    (let [close! (get-in session [:options :midi :close!])]
+      (swap! (:teardown session) update :pending conj #(close! handle)))))
 
 (defn- start-schedule! [session]
   (when-let [schedule! (when (= :active (:status @(:state session)))
                         (get-in session [:options :schedule!]))]
     (let [schedule-generation (:schedule-generation (update-state! session update :schedule-generation (fnil inc 0)))
-          cancel (schedule! #(locking (:lock session)
+          cancel (schedule! #(with-session-lock session
                                (when (= schedule-generation (:schedule-generation @(:state session)))
                                  (refresh! session))))]
       (when-not (ifn? cancel) (throw (ex-info "schedule! must return a cancellation function" {})))
@@ -274,44 +333,50 @@
 (defn open!
   "Acquire owned transports and start the profile. Repeated open is idempotent.
   On partial failure, acquired resources are closed before the error propagates;
-  MIDI closes after the lock is released (see detach-midi!)."
+  MIDI closes after the lock is released (see with-session-lock). A reopen first
+  waits, outside the lock, for the previous MIDI teardown to finish."
   [session]
-  (let [close-midi (volatile! nil)]
-    (try
-      (locking (:lock session)
-        (when (#{:closed :failed} (:status @(:state session)))
-          (let [{:keys [profile midi model!]} (:options session)
-                generation (inc (:generation @(:state session)))]
-            (update-state! session assoc :status :opening :generation generation
-                           :local (:initial-state profile {}) :epoch (:epoch (model!)) :show-id (:show-id (model!))
-                           :failure nil :last-ack nil)
-            (try
-              (when midi
-                (let [handle ((:open! midi) #(receive! session generation %))]
-                  (reset! (:resources session) (assoc @(:resources session) :midi handle))))
-              (open-display! session)
-              (update-state! session assoc :status :active)
-              (when-let [start (:start profile)]
-                (enact! session (start (:local @(:state session)) (model!) (envelope! session))))
-              (refresh! session)
-              (start-schedule! session)
-              (catch Throwable error
-                (record-error! session error)
-                (update-state! session assoc :status :failed :generation (inc generation))
-                (close-resource! session :schedule)
-                (close-resource! session :feedback-source)
-                (close-resource! session :display)
-                (vreset! close-midi (detach-midi! session))
-                (throw error))))))
-      (finally (when-let [close @close-midi] (close))))
-    session))
+  (let [nested? (Thread/holdsLock (:lock session))]
+    (loop []
+      (await-teardown! session)
+      (when (= ::retry
+               (with-session-lock session
+                 (cond
+                   ;; Another thread detached a port between the wait and the lock.
+                   (and (not nested?) (teardown-busy? session)) ::retry
+                   (#{:closed :failed} (:status @(:state session)))
+                   (let [{:keys [profile midi model!]} (:options session)
+                         generation (inc (:generation @(:state session)))]
+                     (update-state! session assoc :status :opening :generation generation
+                                    :local (:initial-state profile {}) :epoch (:epoch (model!)) :show-id (:show-id (model!))
+                                    :failure nil :last-ack nil)
+                     (try
+                       (when midi
+                         (let [handle ((:open! midi) #(receive! session generation %))]
+                           (reset! (:resources session) (assoc @(:resources session) :midi handle))))
+                       (open-display! session)
+                       (update-state! session assoc :status :active)
+                       (when-let [start (:start profile)]
+                         (enact! session (start (:local @(:state session)) (model!) (envelope! session))))
+                       (refresh! session)
+                       (start-schedule! session)
+                       (catch Throwable error
+                         (record-error! session error)
+                         (update-state! session assoc :status :failed :generation (inc generation))
+                         (close-resource! session :schedule)
+                         (close-resource! session :feedback-source)
+                         (close-resource! session :display)
+                         (detach-midi! session)
+                         (throw error)))))))
+        (recur))))
+  session)
 
 (defn receive!
   "Deliver an input. Transport callbacks pass their captured generation so old
   listeners cannot affect a reopened session. Manual callers may omit it."
   ([session input] (receive! session (:generation @(:state session)) input))
   ([session generation input]
-   (locking (:lock session)
+   (with-session-lock session :callback
      (let [{:keys [profile model!]} (:options session)
            state @(:state session)]
        (when (and (= generation (:generation state)) (#{:active :suspended} (:status state)))
@@ -356,7 +421,7 @@
     model))
 
 (defn- refresh-session! [session advance?]
-  (locking (:lock session)
+  (with-session-lock session
     (try
       (retry-gesture-ends! session)
       (when (= :active (:status @(:state session)))
@@ -392,7 +457,7 @@
   "Release held gestures and restore device state before giving up its display.
   MIDI input stays owned solely to recognize the explicit resume event."
   [session]
-  (locking (:lock session)
+  (with-session-lock session
     (when (= :active (:status @(:state session)))
       (let [{:keys [profile model!]} (:options session)]
         (adopt-epoch! session (model!))
@@ -408,7 +473,7 @@
     (snapshot session)))
 
 (defn resume! [session]
-  (locking (:lock session)
+  (with-session-lock session
     (when (= :suspended (:status @(:state session)))
       (let [{:keys [profile model!]} (:options session)]
         (try
@@ -428,30 +493,27 @@
 (defn close!
   "Release only this session's gestures/resources. disconnected? skips protocol
   restoration while still releasing held show instances and closing handles.
-  MIDI closes after the lock is released (see detach-midi!)."
+  MIDI closes after the lock is released (see with-session-lock)."
   ([session] (close! session false))
   ([session disconnected?]
-   (let [close-midi (volatile! nil)]
-     (try
-       (locking (:lock session)
-         (let [{:keys [profile model!]} (:options session)
-               status (:status @(:state session))]
-           (when-not (= :closed status)
-             (update-state! session assoc :status :closing)
-             (update-state! session update :generation inc)
-             (close-resource! session :schedule)
-             (try
-               (adopt-epoch! session (model!))
-               (when (and (= status :active) (:stop profile))
-                 (enact! session ((:stop profile) (:local @(:state session)) (model!) (envelope! session) disconnected?)))
-               (catch Exception error (record-error! session error))
-               (finally
-                 (close-resource! session :feedback-source)
-                 (close-resource! session :display)
-                 (vreset! close-midi (detach-midi! session))
-                 (update-state! session assoc :status :closed :local (:initial-state profile {})))))))
-       (finally (when-let [close @close-midi] (close))))
-     (snapshot session))))
+   (with-session-lock session
+     (let [{:keys [profile model!]} (:options session)
+           status (:status @(:state session))]
+       (when-not (= :closed status)
+         (update-state! session assoc :status :closing)
+         (update-state! session update :generation inc)
+         (close-resource! session :schedule)
+         (try
+           (adopt-epoch! session (model!))
+           (when (and (= status :active) (:stop profile))
+             (enact! session ((:stop profile) (:local @(:state session)) (model!) (envelope! session) disconnected?)))
+           (catch Exception error (record-error! session error))
+           (finally
+             (close-resource! session :feedback-source)
+             (close-resource! session :display)
+             (detach-midi! session)
+             (update-state! session assoc :status :closed :local (:initial-state profile {})))))))
+   (snapshot session)))
 
 (defn reconnect! [session]
   (close! session true)
