@@ -868,4 +868,15 @@
     (reset! runs 0)
     (dotimes [_ 3] (session/refresh! s))
     (is (= 3 @runs) "without the option every refresh runs feedback"))
-  (is (thrown? clojure.lang.ExceptionInfo (counting-session {:idle-feedback-ms 0}))))
+  (let [{s :session :keys [now runs]} (counting-session {:idle-feedback-ms 40})]
+    (reset! now 1000) (session/refresh! s)
+    (reset! now 10) (reset! runs 0) (session/refresh! s)
+    (is (= 1 @runs) "a clock that went back runs feedback"))
+  (let [{s :session :keys [runs]} (counting-session {:idle-feedback-ms 40
+                                                     :feedback-source {:open! (constantly :h) :project! (fn [_ _ m] m)
+                                                                       :close! (fn [_])}})]
+    (reset! runs 0)
+    (dotimes [_ 3] (session/refresh! s))
+    (is (= 3 @runs) "a feedback source may read more than the model: never skipped"))
+  (is (thrown? clojure.lang.ExceptionInfo (counting-session {:idle-feedback-ms 0})))
+  (is (thrown? clojure.lang.ExceptionInfo (counting-session {:idle-feedback-ms ##Inf}))))

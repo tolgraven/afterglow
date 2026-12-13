@@ -35,13 +35,15 @@
   Optional :idle-feedback-ms lets a scheduled refresh skip feedback while the
   committed model and local state are the same objects its last feedback saw,
   until that many ms (by now-ms!) have passed. Feedback then still runs that
-  often for profiles that read the clock; input always runs it."
+  often for profiles that read the clock (a timeout checked in feedback can
+  fire up to that late; keep it below them); input always runs it. A session
+  with a :feedback-source, which may read more than the model, never skips."
   [{:keys [session-id profile model! dispatch! now-ms!] :as options}]
   (when-not (and (or (keyword? session-id) (and (string? session-id) (seq session-id)))
                  (map? profile) (every? ifn? [model! dispatch! now-ms!]))
     (throw (ex-info "Session needs ID, profile, model!, dispatch! and now-ms!" {})))
   (when-let [idle (:idle-feedback-ms options)]
-    (when-not (and (number? idle) (pos? idle))
+    (when-not (and (number? idle) (pos? idle) (Double/isFinite (double idle)))
       (throw (ex-info "Session :idle-feedback-ms must be a positive number" {:idle-feedback-ms idle}))))
   {:options options :lock (Object.) :resources (atom {}) :gesture-ends (atom {})
    ;; What the last feedback ran on, for :idle-feedback-ms (under the lock).
@@ -476,8 +478,12 @@
                     last-feedback @(:last-feedback session)]
                 ;; Nothing a pure feedback reads has changed: skip it until the clock may matter.
                 (when-not (and idle-ms advance? last-feedback
+                               (nil? (get-in session [:options :feedback-source]))
                                (identical? model (:model last-feedback))
                                (identical? local (:local last-feedback))
+                               (number? now)
+                               ;; A clock that went back runs feedback too.
+                               (<= 0 (- now (:at last-feedback)))
                                (< (- now (:at last-feedback)) idle-ms))
                   (enact! session (feedback local (feedback-model session local model) (envelope! session)))
                   (when idle-ms
@@ -506,6 +512,7 @@
       (let [{:keys [profile model!]} (:options session)]
         (adopt-epoch! session (model!))
         (update-state! session assoc :status :suspended)
+        (vreset! (:last-feedback session) nil)
         (close-resource! session :schedule)
         (try
           (when-let [stop (:stop profile)]
@@ -557,6 +564,7 @@
       (when-not (= :closed status)
         (update-state! session assoc :status :closing)
         (update-state! session update :generation inc)
+        (vreset! (:last-feedback session) nil)
         (close-resource! session :schedule)
         (try
           (adopt-epoch! session (model!))
