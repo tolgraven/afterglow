@@ -239,3 +239,38 @@
     (testing "a launch can carry its gate from the start"
       (is (= [true false] (get-in (launched {:system {:steps {:pattern [true false] :step {:beats 1}}}})
                                   [:instances "0:1" :system :steps :pattern]))))))
+
+(deftest enter-brings-a-prepared-launch-in-from-silence-along-its-attack
+  (let [prepared (launched {:system {:opacity 0.0 :attack {:beats 1}}})
+        id "0:1"
+        attack-done (get-in prepared [:instances id])
+        clock {:time-ms 0 :beat 4}]
+    (testing "a prepared launch runs at 0 % with its own attack long finished"
+      (is (= 0.0 (get-in attack-done [:system :opacity])))
+      (is (= 1.0 (get-in attack-done [:system :restore-opacity])))
+      (is (= 1.0 (system/envelope-level attack-done clock)))
+      (is (empty? (:assignments (advance prepared 10 4))) "Nothing reaches output"))
+    (testing "enter restores opacity and replays the launch's attack from zero"
+      (let [entered (system/apply-control attack-done {:op :instance/enter} clock)]
+        (is (= 1.0 (get-in entered [:system :opacity])))
+        (is (= [0.0 0.5 1.0] (mapv #(system/envelope-level entered {:time-ms 0 :beat %}) [4 4.5 5])))))
+    (testing "the command's attack wins; nil or no attack enters at once"
+      (let [two (system/apply-control attack-done {:op :instance/enter :attack {:beats 2}} clock)
+            instant (system/apply-control attack-done {:op :instance/enter :attack nil} clock)
+            plain (system/apply-control (get-in (launched {:system {:opacity 0.0}}) [:instances id]) {:op :instance/enter} clock)]
+        (is (= 0.5 (system/envelope-level two {:time-ms 0 :beat 5})))
+        (is (= 1.0 (system/envelope-level instant clock)))
+        (is (= 1.0 (system/envelope-level plain clock)))
+        (is (= 1.0 (get-in plain [:system :opacity])))))
+    (testing "through the model, groups and a bad attack"
+      (is (= 1.0 (get-in (apply! prepared {:op :instance/enter :instance-id id}) [:instances id :system :opacity])))
+      (is (= 1.0 (get-in (apply! prepared {:op :group/apply :selector {} :action {:op :instance/enter :attack {:beats 1}}})
+                         [:instances id :system :opacity])))
+      (is (= :rejected (get-in (model/apply-command prepared {:command-id "bad-enter" :source :test :show-id (:show-id prepared)
+                                                              :epoch (:epoch prepared) :time-ms 0
+                                                              :op :instance/enter :instance-id id :attack {:beats -1}})
+                               [:ack :status]))))
+    (testing "a zeroed launch enters at its last nonzero opacity"
+      (let [zeroed (-> (launched {}) (apply! {:op :instance/opacity-set :instance-id id :value 0.4})
+                       (apply! {:op :instance/opacity-toggle :instance-id id}))]
+        (is (= 0.4 (get-in (apply! zeroed {:op :instance/enter :instance-id id}) [:instances id :system :opacity])))))))

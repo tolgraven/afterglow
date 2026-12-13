@@ -122,6 +122,9 @@
                                (invalid! "Envelope needs attack and/or release durations"))
                              (validate-options envelope))
     :instance/steps-set (when (some? (:steps command)) (validate-steps (:steps command)))
+    :instance/enter (when (contains? command :attack)
+                      (when-not (or (nil? (:attack command)) (empty? (time/validate-duration (:attack command))))
+                        (invalid! "Enter needs a musical or explicit ms attack, or nil for an instant entry")))
     (:instance/pause :instance/resume :instance/opacity-toggle) nil
     (invalid! "Unknown system operation" {:op (:op command)}))
   command)
@@ -152,6 +155,18 @@
         (when-not (unit? value) (invalid! "Opacity must be in [0,1]"))
         (cond-> (assoc-in instance [:system :opacity] value)
           (pos? value) (assoc-in [:system :restore-opacity] value)))
+      ;; Bring a prepared (0 % opacity) launch in (tolglow#1434): its restore
+      ;; opacity back, faded up from silence along :attack (the launch's own
+      ;; system attack unless the command names one; nil enters at once). An
+      ;; envelope-set starts from the current level instead, which a launch
+      ;; whose attack already finished holds at 1.
+      :instance/enter
+      (let [attack (if (contains? command :attack) (:attack command) (get-in instance [:system :attack]))
+            opened (assoc-in instance [:system :opacity] (get-in instance [:system :restore-opacity] 1.0))]
+        (cond
+          (= :releasing (:phase instance)) opened
+          (and attack (pos? (val (first attack)))) (gate opened :attack attack clock 0.0)
+          :else (update opened :system dissoc :gate)))
       :instance/opacity-toggle
       (let [current (get-in instance [:system :opacity] 1.0)]
         (-> instance
