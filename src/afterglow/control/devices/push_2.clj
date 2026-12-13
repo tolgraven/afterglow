@@ -44,6 +44,34 @@
     (and (integer? (first raw)) (<= 0x80 (first raw) 0xef)) (midi/decode raw)
     :else nil))
 
+(defn- page-position
+  "The page coordinate [x y] of a pad note at the state's origin."
+  [state note]
+  (when-let [[x y] (codec/pad-coordinates note)]
+    (let [[left bottom] (:origin state)]
+      [(+ left x) (+ bottom y)])))
+
+(defn- empty-pad-press
+  "Commands the host's :empty-pad :press gives for a pad with no cue, or nil."
+  [options state model note]
+  (when-let [press (get-in options [:empty-pad :press])]
+    (when-let [position (page-position state note)]
+      (let [commands (press model (:page-id state) position)]
+        (when (some? commands)
+          (when-not (and (sequential? commands) (every? map? commands))
+            (throw (ex-info "Push 2 :empty-pad :press must return a sequence of command maps" {:result commands})))
+          (seq commands))))))
+
+(defn- empty-pad-color
+  "The host's colour for a pad with no cue: 0-255 [r g b], or dark when it
+  gives none, a malformed one or throws (feedback must keep running)."
+  [empty-pad state model x y]
+  (let [color (try ((:color empty-pad) model (:page-id state) (page-position state (codec/pad-note x y)))
+                   (catch Exception _ nil))]
+    (if (and (sequential? color) (= 3 (count color)) (every? #(and (integer? %) (<= 0 % 255)) color))
+      (vec color)
+      [0 0 0])))
+
 (defn- cue-at [state model note]
   (when-let [[x y] (codec/pad-coordinates note)]
     (let [[left bottom] (:origin state)
@@ -338,7 +366,10 @@
                   grid (assoc-in [:grid-presses note] (:command-id envelope)))
          :commands [{:op :cue/launch :cue-id (:id cue)
                      :pad-note note :launch launch-data}]}))
-    {:state state}))
+    ;; A host may put something else on pads with no cue (tolglow's racks).
+    (if-let [commands (empty-pad-press options state model (:note event))]
+      {:state state :commands (vec commands)}
+      {:state state})))
 
 (defn- release-pad [state note envelope]
   (let [state (cond-> (-> state (update :pressed-pads disj note) (update :pad-instances dissoc note))
@@ -676,7 +707,7 @@
       {:state (assoc state :encoder-overlay (:state change (:encoder-overlay state)))
        :commands (vec (:commands change))})))
 
-(defn- feedback [device-id timeout-ms batch-size pad-overlay encoder-overlay state model envelope]
+(defn- feedback [device-id timeout-ms batch-size pad-overlay encoder-overlay empty-pad state model envelope]
   (let [time (:time-ms envelope)
         state (encoder-gesture/observe-temporary-tails (selected-state state model) time)
         alive (set (keys (:instances model)))
@@ -731,7 +762,9 @@
                                           :enum (let [value (nth (or (:values schema) (:options schema)) (+ x (* y 8)) ::missing)
                                                       selected (get-in model [:instances (:instance-id touch) :params (:param touch)])]
                                                   (cond (= ::missing value) [0 0 0] (= selected value) [255 255 255] :else [30 70 120]))
-                                          (if cue (rgb (views/pad-view model (:id cue) (:by-cue index))) [0 0 0])))]))))
+                                          (cond cue (rgb (views/pad-view model (:id cue) (:by-cue index)))
+                                                (:color empty-pad) (empty-pad-color empty-pad state model x y)
+                                                :else [0 0 0])))]))))
         settled? (and (:ready? state) (nil? (:fault state)) (not (:awaiting-led-ack? state))
                       (= desired (:last-leds state)))
         state (cond-> state
@@ -850,6 +883,13 @@
   and :held-targets keyed by track encoder index. Open with :state and a
   :hold-encoder from those targets. The held overlay closes on lift. Its next
   toggle and pad choices wait for presented feedback.
+  Optional :empty-pad {:color f :press f} lights and plays pads where the page
+  has no cue: (color model page-id [x y]) returns 0-255 [r g b] or nil (dark),
+  (press model page-id [x y]) a vector of commands a pad press sends, or nil.
+  [x y] is the page coordinate. :color must be a pure function of the model
+  (idle feedback is skipped while the model is unchanged); a malformed colour
+  or a throw shows the pad dark. Neither is asked while an overlay, the active cue grid,
+  the target picker or a colour or choice parameter owns the pads.
   Optional :parameter-editor takes model, instance, parameter, input and edit
   options. Return {:value v} to use a host-specific exact representation through
   the normal parameter and gesture dispatch, or nil to use Afterglow typed editing.
@@ -874,6 +914,9 @@
   (when (and encoder-overlay (not (and (every? ifn? ((juxt :input :project) encoder-overlay))
                                        (or (nil? (:reset encoder-overlay)) (ifn? (:reset encoder-overlay))))))
     (throw (ex-info "Encoder overlay requires input and projection functions" {})))
+  (when-let [empty-pad (:empty-pad options)]
+    (when-not (and (map? empty-pad) (seq empty-pad) (every? #{:color :press} (keys empty-pad)) (every? fn? (vals empty-pad)))
+      (throw (ex-info "Push 2 :empty-pad takes :color and :press functions" {}))))
   (when-not (and (number? timeout-ms) (pos? timeout-ms)
                  (integer? led-batch-size) (<= 1 led-batch-size 16))
     (throw (ex-info "Invalid Push 2 timeout/batch size" {})))
@@ -984,7 +1027,7 @@
                                   (targets/launch state (input options device-id grid (true? operator-gestures?)
                                                                modifier-key parameter-editor state event model envelope)))))]
                 (if (and track? (not wrong-channel?)) (remember-track-touch result event) result)))
-     :feedback (partial feedback device-id timeout-ms led-batch-size pad-overlay encoder-overlay)
+     :feedback (partial feedback device-id timeout-ms led-batch-size pad-overlay encoder-overlay (:empty-pad options))
      :stop (partial stop device-id)
      :resume-event? #(and (= :control-change (:type %)) (= 59 (:controller %)) (pos? (:raw-value %)))
      :reset-model (fn [state]
