@@ -165,7 +165,10 @@
             opened (assoc-in instance [:system :opacity] (get-in instance [:system :restore-opacity] 1.0))]
         (cond
           (= :releasing (:phase instance)) opened
-          (and attack (pos? (val (first attack)))) (gate opened :attack attack clock 0.0)
+          ;; Already visible: no dip to black, the attack picks up from here.
+          (and attack (pos? (val (first attack))))
+          (gate opened :attack attack clock (if (pos? (get-in instance [:system :opacity] 1.0)) (envelope-level instance clock) 0.0))
+          (pos? (get-in instance [:system :opacity] 1.0)) opened
           :else (update opened :system dissoc :gate)))
       :instance/opacity-toggle
       (let [current (get-in instance [:system :opacity] 1.0)]

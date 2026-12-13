@@ -270,6 +270,10 @@
                                                               :epoch (:epoch prepared) :time-ms 0
                                                               :op :instance/enter :instance-id id :attack {:beats -1}})
                                [:ack :status]))))
+    (testing "entering a visible launch never dips it to black"
+      (let [visible (get-in (launched {:system {:attack {:beats 1}}}) [:instances id])]
+        (is (= 1.0 (system/envelope-level (system/apply-control visible {:op :instance/enter} clock) clock)))
+        (is (= 1.0 (system/envelope-level (system/apply-control visible {:op :instance/enter :attack nil} clock) clock)))))
     (testing "a zeroed launch enters at its last nonzero opacity"
       (let [zeroed (-> (launched {}) (apply! {:op :instance/opacity-set :instance-id id :value 0.4})
                        (apply! {:op :instance/opacity-toggle :instance-id id}))]
