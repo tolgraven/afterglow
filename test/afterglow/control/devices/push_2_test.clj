@@ -1856,3 +1856,23 @@
 (deftest an-encoder-overlay-needs-input-and-projection
   (doseq [overlay [{:input identity} {:project identity} {:input identity :project identity :reset 7}]]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Encoder overlay" (push/profile {:encoder-overlay overlay})))))
+
+(deftest a-host-lights-and-plays-pads-with-no-cue
+  (let [asked (atom #{})
+        profile (push/profile {:empty-pad {:color (fn [_ page-id xy] (swap! asked conj [page-id xy])
+                                                    (when (= [2 0] xy) [10 20 30]))
+                                           :press (fn [_ page-id xy] (when (= [2 0] xy) [{:op :host/rack :page page-id}]))}})
+        h (fixture/ready! (fixture/harness {:profile profile}))]
+    (try
+      (dotimes [_ 10] (session/refresh! (:session h)) (fixture/led-ack! h))
+      (is (= [10 20 30] (get-in (local h) [:last-leds [2 0]])) "An empty pad shows the host's colour")
+      (is (= [0 0 0] (get-in (local h) [:last-leds [3 0]])) "or stays dark")
+      (is (not (contains? @asked [:main [0 0]])) "A pad with a cue isn't asked")
+      (receive! h [0x90 38 127])
+      (receive! h [0x80 38 0])
+      (receive! h [0x90 36 127])
+      (is (= [{:op :host/rack :page :main} :cue/launch] (mapv #(if (= :host/rack (:op %)) (select-keys % [:op :page]) (:op %))
+                                                              (admitted-commands h)))
+          "A press on it sends the host's commands; a cue pad still launches")
+      (is (thrown? clojure.lang.ExceptionInfo (push/profile {:empty-pad {:color 3}})))
+      (finally (finish! h)))))
