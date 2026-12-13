@@ -849,3 +849,10 @@
         (is (= 1 (:safety-publications (scheduler/status owner))))
         (is (= 2 (:expired-before-send (scheduler/status owner)))))
       (finally (scheduler/close! owner)))))
+
+(deftest output-workers-are-named-for-profiles
+  (let [factory (#'scheduler/worker-factory)
+        ^Thread first-thread (.newThread ^java.util.concurrent.ThreadFactory factory #())
+        ^Thread second-thread (.newThread ^java.util.concurrent.ThreadFactory factory #())]
+    (is (= ["afterglow-output-1" "afterglow-output-2"] [(.getName first-thread) (.getName second-thread)]))
+    (is (not (.isDaemon first-thread)) "same lifecycle as the executor default")))

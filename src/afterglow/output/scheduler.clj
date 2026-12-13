@@ -3,7 +3,8 @@
   completions; the publisher never takes the show-owner lock or runs effects."
   (:require [afterglow.render.presentation :as policy]
             [afterglow.output.timeline :as timeline])
-  (:import [java.util.concurrent ArrayBlockingQueue Executors ScheduledExecutorService TimeUnit]
+  (:import [java.util.concurrent ArrayBlockingQueue Executors ScheduledExecutorService ThreadFactory TimeUnit]
+           [java.util.concurrent.atomic AtomicLong]
            [java.util.concurrent.atomic AtomicLong]))
 
 (defn validate-options [options]
@@ -399,6 +400,17 @@
                           (queue-ticket (timeline/next-render observed (get-in observed [:last :finished-at-ms])))))))]
       (queue-ticket (timeline/next-render grid (:origin-ms grid))))))
 
+(defn- worker-factory
+  "Named like the other show threads, so profiles and thread dumps say what
+  they are; otherwise the executor default (not daemon, normal priority)."
+  []
+  (let [n (AtomicLong.)]
+    (reify ThreadFactory
+      (newThread [_ task]
+        (doto (Thread. ^Runnable task (str "afterglow-output-" (.incrementAndGet n)))
+          (.setDaemon false)
+          (.setPriority Thread/NORM_PRIORITY))))))
+
 (defn start!
   "Own the physical publisher and optional render producer on separate workers.
   The producer receives the next physical deadline and its actual start time."
@@ -408,7 +420,7 @@
      (when (or @(:closed? owner) @(:scheduler owner))
        (throw (ex-info "Output publisher is closed or already scheduled" {})))
      (let [grid (timeline/timeline ((:now-ms owner)) period-ms)
-           executor (Executors/newScheduledThreadPool (if render! 2 1))]
+           executor (Executors/newScheduledThreadPool (int (if render! 2 1)) ^ThreadFactory (worker-factory))]
        (reset! (:scheduler owner) executor)
        (reset! (:timeline owner) grid)
        (start-publications! owner executor grid)
