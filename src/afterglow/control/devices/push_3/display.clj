@@ -6,9 +6,20 @@
 
 (def ^:private sample-limit 4096)
 
-(defn- sample [samples value]
+(defn- sample
+  "Append value, keeping at least the last sample-limit values. A subvec over
+  the old vector would keep every value ever added (conj onto a subvec grows
+  the vector beneath it), so the window is copied out once it reaches twice
+  the limit: amortised O(1), bounded memory."
+  [samples value]
   (let [samples (conj (or samples []) value)]
-    (if (> (count samples) sample-limit) (subvec samples (- (count samples) sample-limit)) samples)))
+    (if (>= (count samples) (* 2 sample-limit))
+      (into [] (subvec samples (- (count samples) sample-limit)))
+      samples)))
+
+(defn- recent [samples]
+  (let [n (count samples)]
+    (if (> n sample-limit) (subvec samples (- n sample-limit)) samples)))
 
 (defn- record-frame [stats start-ns header-ns payload-ns bytes]
   (cond-> (-> stats
@@ -60,7 +71,7 @@
 
 (defn- summary-ms [samples]
   (when (seq samples)
-    (let [sorted (vec (sort samples)) n (count sorted)
+    (let [sorted (vec (sort (recent samples))) n (count sorted)
           at #(/ (nth sorted (min (dec n) (long (Math/floor (* % n))))) 1e6)]
       {:samples n :min-ms (/ (first sorted) 1e6) :median-ms (at 0.5) :p95-ms (at 0.95)
        :max-ms (/ (peek sorted) 1e6)})))
@@ -80,7 +91,7 @@
              :frames-per-second (when elapsed (/ (dec frames) elapsed))
              :elapsed-ms (when elapsed (* 1000 elapsed))
              :interval (summary-ms interval-ns)
-             :late-intervals (when period-ns (count (filter #(> % (* 1.5 period-ns)) interval-ns)))
+             :late-intervals (when period-ns (count (filter #(> % (* 1.5 period-ns)) (recent interval-ns))))
              :header-transfer (summary-ms header-ns)
              :payload-transfer (summary-ms payload-ns)
              :failed? (boolean (:failure @state))}

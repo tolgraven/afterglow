@@ -207,6 +207,19 @@
       (is (number? (:open-ms receipt)))
       (is (false? (:failed? receipt))))))
 
+(deftest refresh-samples-stay-bounded-over-a-long-session
+  ;; 30 Hz for a day is 2.6 million frames; conj onto a subvec window would
+  ;; keep every one of them beneath the window.
+  (let [sample @#'display/sample
+        samples (reduce sample [] (range 50000))]
+    (is (instance? clojure.lang.PersistentVector samples) "a copied window, not a view over everything")
+    (is (< (count samples) 8192))
+    (is (= (range (- 50000 (count samples)) 50000) samples) "newest values, in order")
+    (let [receipt (display/refresh-receipt {:state (atom {:stats {:frames 50000 :interval-ns samples}})
+                                            :target-hz 30})]
+      (is (= 4096 (get-in receipt [:interval :samples])) "summaries cover the most recent 4096")
+      (is (= (/ (- 50000 4096) 1e6) (get-in receipt [:interval :min-ms]))))))
+
 (deftest default-refresh-runs-on-deadlines-despite-slow-transfers
   ;; A 10 ms payload transfer at the default 30 Hz, near the hardware's 12 ms in
   ;; 33 ms. Waiting a fixed 33 ms after each transfer, as the sink used to, gives
