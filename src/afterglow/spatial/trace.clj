@@ -11,12 +11,15 @@
             start (max (first span) (min a b)) end (min (second span) (max a b))]
         (when (<= start end) [start end])))))
 
-(defn- three? [v] (and (vector? v) (== 3 (count v)) (every? #(instance? Double %) v)))
+(defn- three? [v]
+  (and (vector? v) (== 3 (count v))
+       (instance? Double (nth v 0)) (instance? Double (nth v 1)) (instance? Double (nth v 2))))
 
 (defn- clip-box
   "The [start end] fraction of the segment inside bounds, or nil. Called for
   every candidate fixture on every substep, so the common case (3D doubles)
-  runs on primitives; anything else takes the general path."
+  runs on primitives (same values; a tie between 0.0 and -0.0 may come out
+  as 0.0); anything else takes the general path."
   [bounds origin direction]
   (let [lo (:min bounds) hi (:max bounds)]
     (if-not (and (three? origin) (three? direction) (three? lo) (three? hi))
@@ -43,7 +46,8 @@
   runs on primitives; anything else (an exact ratio t) takes at."
   [point delta]
   (if (and (vector? point) (vector? delta) (== 3 (count point) (count delta))
-           (every? integral-or-double? point) (every? integral-or-double? delta))
+           (integral-or-double? (nth point 0)) (integral-or-double? (nth point 1)) (integral-or-double? (nth point 2))
+           (integral-or-double? (nth delta 0)) (integral-or-double? (nth delta 1)) (integral-or-double? (nth delta 2)))
     (let [px (double (nth point 0)) py (double (nth point 1)) pz (double (nth point 2))
           dx (double (nth delta 0)) dy (double (nth delta 1)) dz (double (nth delta 2))]
       (fn [t]
