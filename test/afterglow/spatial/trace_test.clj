@@ -73,3 +73,20 @@
                 (doseq [k [:forward :inverse :inverse-delta]]
                   (is (= ((k old-coords) p) ((k new-coords) p)) (pr-str k spec p)))))))))
     (is (< 500 @checked) "primitive distances were exercised")))
+
+(deftest exact-and-wide-numbers-keep-the-boxed-distance
+  (doseq [spec [{:shape :sphere :position [1/2 0 0] :radius 1}
+                {:shape :sphere :position [0 0 0] :radius 0.25M}
+                {:shape :cylinder :position [1N 0 0] :radius 1 :height 2}
+                {:shape :rounded-box :position [0 0 1/3] :size [1 1 1] :rounding 0.1}]]
+    (is (nil? (:distance-xyz (shape/prepare spec))) (pr-str spec)))
+  (doseq [spec [{:shape :cylinder :position [0 1 2] :radius 1 :height 2}
+                {:shape :rounded-box :position [0 1 2] :size [2 2 2] :rounding 0.25}]]
+    (let [fresh (shape/prepare spec) old (shape-reference/prepare spec)]
+      (is (some? (:distance-xyz fresh)))
+      (doseq [p [[0.5 1.0 2.0] [3.0 -1.0 0.25] [0.0 2.0 2.0]]]
+        (is (= ((:distance old) p)
+               (.invokePrim ^clojure.lang.IFn$DDDD (:distance-xyz fresh) (p 0) (p 1) (p 2)))
+            (pr-str spec p)))))
+  (let [c (shape/coordinates {:scale [0.0 1.0 1.0]} nil)]
+    (is (thrown? ArithmeticException ((:inverse c) [1.0 0.5 0.5])) "a zero scale still throws")))

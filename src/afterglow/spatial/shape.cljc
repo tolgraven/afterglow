@@ -13,16 +13,20 @@
 
 (defn- length [x y z] (math/hypot (math/hypot x y) z))
 
-(defn- plain-numbers?
-  "Longs and doubles only: arithmetic with a double point then gives the same
+(defn- plain-number?
+  "A long or a double: arithmetic with a double point then gives the same
   doubles boxed or primitive (an exact ratio or bigint may not)."
-  [& xs]
-  (every? #(or (instance? #?(:clj Double :cljs js/Number) %) (instance? #?(:clj Long :cljs js/Number) %)) xs))
+  [x]
+  #?(:clj (or (instance? Double x) (instance? Long x)) :cljs (number? x)))
+
+(defn- plain-numbers? [& xs] (every? plain-number? xs))
 
 ;; :distance-xyz is the same distance as :distance taking three primitive
 ;; doubles (clj only), for hot loops that would otherwise build a point vector
 ;; per probe. Values match :distance for a double point; a zero may differ in
 ;; sign. Only plain primitives carry one; callers fall back to :distance.
+;; The two are one field: code that replaces :distance on a plan must dissoc
+;; :distance-xyz (transformed and compound build fresh maps without it).
 
 (defn- sphere [{[cx cy cz :as p] :position r :radius}]
   (cond-> {:witnesses [{:center p :radius r}] :bounds (centered-radius p r)
@@ -111,12 +115,12 @@
   (when bounds (mapv #(+ (* 0.5 %1) (* 0.5 %2)) (:min bounds) (:max bounds))))
 
 (defn- three-plain? [p]
-  (and (vector? p) (== 3 (count p)) (plain-numbers? (nth p 0) (nth p 1) (nth p 2))))
+  (and (vector? p) (== 3 (count p))
+       (plain-number? (nth p 0)) (plain-number? (nth p 1)) (plain-number? (nth p 2))))
 
-(defn- three-doubles? [v]
-  (and (instance? #?(:clj Double :cljs js/Number) (nth v 0))
-       (instance? #?(:clj Double :cljs js/Number) (nth v 1))
-       (instance? #?(:clj Double :cljs js/Number) (nth v 2))))
+#?(:clj
+   (defn- three-doubles? [v]
+     (and (instance? Double (nth v 0)) (instance? Double (nth v 1)) (instance? Double (nth v 2)))))
 
 (defn coordinates
   "Local-to-world transform and its inverse. Scale about the chosen pivot
@@ -137,7 +141,8 @@
          :inverse inverse
          :inverse-delta inverse-delta
          :scale s :offset offset :min-scale (reduce min s)}
-        #?(:clj (when (three-plain? s)
+        ;; A zero scale stays on the boxed path, which throws on the divide.
+        #?(:clj (when (and (three-plain? s) (not-any? zero? s))
                   (let [k0 (double (nth s 0)) k1 (double (nth s 1)) k2 (double (nth s 2))
                         t0 (double (nth offset 0)) t1 (double (nth offset 1)) t2 (double (nth offset 2))
                         double-scale? (three-doubles? s)]

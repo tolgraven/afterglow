@@ -40,16 +40,23 @@
 
 (defn- integral-or-double? [x] (or (instance? Double x) (instance? Long x)))
 
+(defn- line3
+  "point and delta as a double[6] [px py pz dx dy dz] when both are 3D long or
+  double vectors (then p + t * d for a double t is double arithmetic boxed or
+  not), else nil. Shared by along and line-distance so they agree."
+  ^doubles [point delta]
+  (when (and (vector? point) (vector? delta) (== 3 (count point) (count delta))
+             (integral-or-double? (nth point 0)) (integral-or-double? (nth point 1)) (integral-or-double? (nth point 2))
+             (integral-or-double? (nth delta 0)) (integral-or-double? (nth delta 1)) (integral-or-double? (nth delta 2)))
+    (double-array [(nth point 0) (nth point 1) (nth point 2) (nth delta 0) (nth delta 1) (nth delta 2)])))
+
 (defn- along
   "(fn [t]) giving point + t * delta exactly as at does. With a double t and
   3D long or double coordinates every step is double arithmetic anyway, so it
   runs on primitives; anything else (an exact ratio t) takes at."
   [point delta]
-  (if (and (vector? point) (vector? delta) (== 3 (count point) (count delta))
-           (integral-or-double? (nth point 0)) (integral-or-double? (nth point 1)) (integral-or-double? (nth point 2))
-           (integral-or-double? (nth delta 0)) (integral-or-double? (nth delta 1)) (integral-or-double? (nth delta 2)))
-    (let [px (double (nth point 0)) py (double (nth point 1)) pz (double (nth point 2))
-          dx (double (nth delta 0)) dy (double (nth delta 1)) dz (double (nth delta 2))]
+  (if-let [l (line3 point delta)]
+    (let [px (aget l 0) py (aget l 1) pz (aget l 2) dx (aget l 3) dy (aget l 4) dz (aget l 5)]
       (fn [t]
         (if (instance? Double t)
           (let [t (double t)] [(+ px (* t dx)) (+ py (* t dy)) (+ pz (* t dz))])
@@ -80,17 +87,15 @@
   :distance-xyz, 3D long/double coordinates and a double t, no point vector is
   built: the coordinates are the doubles along would build."
   [{:keys [distance distance-xyz]} point delta]
-  (if (and distance-xyz (vector? point) (vector? delta) (== 3 (count point) (count delta))
-           (integral-or-double? (nth point 0)) (integral-or-double? (nth point 1)) (integral-or-double? (nth point 2))
-           (integral-or-double? (nth delta 0)) (integral-or-double? (nth delta 1)) (integral-or-double? (nth delta 2)))
-    (let [^clojure.lang.IFn$DDDD f distance-xyz
-          px (double (nth point 0)) py (double (nth point 1)) pz (double (nth point 2))
-          dx (double (nth delta 0)) dy (double (nth delta 1)) dz (double (nth delta 2))]
-      (fn [t]
-        (if (instance? Double t)
-          (let [t (double t)] (.invokePrim f (+ px (* t dx)) (+ py (* t dy)) (+ pz (* t dz))))
-          (distance (at point delta t)))))
-    (let [line (along point delta)] #(distance (line %)))))
+  (let [l (when distance-xyz (line3 point delta))]
+    (if l
+      (let [^clojure.lang.IFn$DDDD f distance-xyz
+            px (aget l 0) py (aget l 1) pz (aget l 2) dx (aget l 3) dy (aget l 4) dz (aget l 5)]
+        (fn [t]
+          (if (instance? Double t)
+            (let [t (double t)] (.invokePrim f (+ px (* t dx)) (+ py (* t dy)) (+ pz (* t dz))))
+            (distance (at point delta t)))))
+      (let [line (along point delta)] #(distance (line %))))))
 
 (defn- convex [spec {:keys [bounds] :as plan} point delta]
   (when-let [[a b] (if bounds (clip-box bounds point delta) [0.0 1.0])]
