@@ -1875,4 +1875,19 @@
                                                               (admitted-commands h)))
           "A press on it sends the host's commands; a cue pad still launches")
       (is (thrown? clojure.lang.ExceptionInfo (push/profile {:empty-pad {:color 3}})))
+      (is (thrown? clojure.lang.ExceptionInfo (push/profile {:empty-pad {:colour (fn [& _])}})))
+      (finally (finish! h)))))
+
+(deftest empty-pads-play-under-a-launch-grid-and-survive-a-bad-host
+  (let [profile (push/profile {:launch-grid {:bars 1}
+                               :empty-pad {:color (fn [_ _ [x]] (case (int x) 2 [10 20 30] 3 '(1 2 300) 4 (throw (Exception. "host")) nil))
+                                           :press (fn [_ _ [x]] (when (= 2 x) [{:op :host/rack}]))}})
+        h (fixture/ready! (fixture/harness {:profile profile}))]
+    (try
+      (dotimes [_ 10] (session/refresh! (:session h)) (fixture/led-ack! h))
+      (is (= [10 20 30] (get-in (local h) [:last-leds [2 0]])))
+      (is (= [0 0 0] (get-in (local h) [:last-leds [3 0]]) (get-in (local h) [:last-leds [4 0]]))
+          "A malformed colour or a throwing host shows the pad dark, and feedback goes on")
+      (receive! h [0x90 38 127])
+      (is (= [:host/rack] (mapv :op (admitted-commands h))) "A quantised launch grid doesn't stop host presses")
       (finally (finish! h)))))

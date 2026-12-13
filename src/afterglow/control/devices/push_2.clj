@@ -56,7 +56,21 @@
   [options state model note]
   (when-let [press (get-in options [:empty-pad :press])]
     (when-let [position (page-position state note)]
-      (seq (press model (:page-id state) position)))))
+      (let [commands (press model (:page-id state) position)]
+        (when (some? commands)
+          (when-not (and (sequential? commands) (every? map? commands))
+            (throw (ex-info "Push 2 :empty-pad :press must return a sequence of command maps" {:result commands})))
+          (seq commands))))))
+
+(defn- empty-pad-color
+  "The host's colour for a pad with no cue: 0-255 [r g b], or dark when it
+  gives none, a malformed one or throws (feedback must keep running)."
+  [empty-pad state model x y]
+  (let [color (try ((:color empty-pad) model (:page-id state) (page-position state (codec/pad-note x y)))
+                   (catch Exception _ nil))]
+    (if (and (sequential? color) (= 3 (count color)) (every? #(and (integer? %) (<= 0 % 255)) color))
+      (vec color)
+      [0 0 0])))
 
 (defn- cue-at [state model note]
   (when-let [[x y] (codec/pad-coordinates note)]
@@ -353,7 +367,7 @@
          :commands [{:op :cue/launch :cue-id (:id cue)
                      :pad-note note :launch launch-data}]}))
     ;; A host may put something else on pads with no cue (tolglow's racks).
-    (if-let [commands (when-not grid (empty-pad-press options state model (:note event)))]
+    (if-let [commands (empty-pad-press options state model (:note event))]
       {:state state :commands (vec commands)}
       {:state state})))
 
@@ -749,9 +763,7 @@
                                                       selected (get-in model [:instances (:instance-id touch) :params (:param touch)])]
                                                   (cond (= ::missing value) [0 0 0] (= selected value) [255 255 255] :else [30 70 120]))
                                           (cond cue (rgb (views/pad-view model (:id cue) (:by-cue index)))
-                                                (:color empty-pad) (or ((:color empty-pad) model (:page-id state)
-                                                                        (page-position state (codec/pad-note x y)))
-                                                                       [0 0 0])
+                                                (:color empty-pad) (empty-pad-color empty-pad state model x y)
                                                 :else [0 0 0])))]))))
         settled? (and (:ready? state) (nil? (:fault state)) (not (:awaiting-led-ack? state))
                       (= desired (:last-leds state)))
@@ -873,8 +885,10 @@
   toggle and pad choices wait for presented feedback.
   Optional :empty-pad {:color f :press f} lights and plays pads where the page
   has no cue: (color model page-id [x y]) returns 0-255 [r g b] or nil (dark),
-  (press model page-id [x y]) the commands a pad press sends, or nil. [x y] is
-  the page coordinate. Neither is asked while an overlay, the active cue grid,
+  (press model page-id [x y]) a vector of commands a pad press sends, or nil.
+  [x y] is the page coordinate. :color must be a pure function of the model
+  (idle feedback is skipped while the model is unchanged); a malformed colour
+  or a throw shows the pad dark. Neither is asked while an overlay, the active cue grid,
   the target picker or a colour or choice parameter owns the pads.
   Optional :parameter-editor takes model, instance, parameter, input and edit
   options. Return {:value v} to use a host-specific exact representation through
@@ -901,7 +915,7 @@
                                        (or (nil? (:reset encoder-overlay)) (ifn? (:reset encoder-overlay))))))
     (throw (ex-info "Encoder overlay requires input and projection functions" {})))
   (when-let [empty-pad (:empty-pad options)]
-    (when-not (and (map? empty-pad) (every? #(or (nil? %) (ifn? %)) (vals (select-keys empty-pad [:color :press]))))
+    (when-not (and (map? empty-pad) (seq empty-pad) (every? #{:color :press} (keys empty-pad)) (every? fn? (vals empty-pad)))
       (throw (ex-info "Push 2 :empty-pad takes :color and :press functions" {}))))
   (when-not (and (number? timeout-ms) (pos? timeout-ms)
                  (integer? led-batch-size) (<= 1 led-batch-size 16))
