@@ -13,28 +13,69 @@
 
 (defn- length [x y z] (math/hypot (math/hypot x y) z))
 
+(defn- plain-number?
+  "A long or a double: arithmetic with a double point then gives the same
+  doubles boxed or primitive (an exact ratio or bigint may not)."
+  [x]
+  #?(:clj (or (instance? Double x) (instance? Long x)) :cljs (number? x)))
+
+(defn- plain-numbers? [& xs] (every? plain-number? xs))
+
+;; :distance-xyz is the same distance as :distance taking three primitive
+;; doubles (clj only), for hot loops that would otherwise build a point vector
+;; per probe. Values match :distance for a double point; a zero may differ in
+;; sign. Only plain primitives carry one; callers fall back to :distance.
+;; The two are one field: code that replaces :distance on a plan must dissoc
+;; :distance-xyz (transformed and compound build fresh maps without it).
+
 (defn- sphere [{[cx cy cz :as p] :position r :radius}]
-  {:witnesses [{:center p :radius r}] :bounds (centered-radius p r)
-   :distance (fn [[x y z]] (- (length (- x cx) (- y cy) (- z cz)) r))})
+  (cond-> {:witnesses [{:center p :radius r}] :bounds (centered-radius p r)
+           :distance (fn [[x y z]] (- (length (- x cx) (- y cy) (- z cz)) r))}
+    #?(:clj (plain-numbers? cx cy cz r) :cljs false)
+    (assoc :distance-xyz
+           #?(:clj (let [cx (double cx) cy (double cy) cz (double cz) r (double r)]
+                     (fn ^double [^double x ^double y ^double z]
+                       (- (Math/hypot (Math/hypot (- x cx) (- y cy)) (- z cz)) r)))
+              :cljs nil))))
 
 (defn- rounded-box [[cx cy cz :as center] [hx hy hz :as half-size] r]
   (let [bx (- hx r) by (- hy r) bz (- hz r)]
-    {:bounds (centered-box center half-size)
-     :distance (fn [[x y z]]
-                 (let [qx (- (abs (- x cx)) bx)
-                       qy (- (abs (- y cy)) by)
-                       qz (- (abs (- z cz)) bz)]
-                   (+ (length (max 0.0 qx) (max 0.0 qy) (max 0.0 qz))
-                      (min 0.0 (max qx qy qz)) (- r))))}))
+    (cond-> {:bounds (centered-box center half-size)
+             :distance (fn [[x y z]]
+                         (let [qx (- (abs (- x cx)) bx)
+                               qy (- (abs (- y cy)) by)
+                               qz (- (abs (- z cz)) bz)]
+                           (+ (length (max 0.0 qx) (max 0.0 qy) (max 0.0 qz))
+                              (min 0.0 (max qx qy qz)) (- r))))}
+      #?(:clj (plain-numbers? cx cy cz bx by bz r) :cljs false)
+      (assoc :distance-xyz
+             #?(:clj (let [cx (double cx) cy (double cy) cz (double cz)
+                           bx (double bx) by (double by) bz (double bz) r (double r)]
+                       (fn ^double [^double x ^double y ^double z]
+                         (let [qx (- (Math/abs (- x cx)) bx)
+                               qy (- (Math/abs (- y cy)) by)
+                               qz (- (Math/abs (- z cz)) bz)]
+                           (+ (Math/hypot (Math/hypot (max 0.0 qx) (max 0.0 qy)) (max 0.0 qz))
+                              (min 0.0 (max (max qx qy) qz)) (- r)))))
+                :cljs nil)))))
 
 (defn- cylinder [{[cx cy cz :as p] :position r :radius h :height}]
   (let [half (* 0.5 h)]
-    {:bounds (centered-box p [r half r])
-     :distance (fn [[x y z]]
-                 (let [radial (- (math/hypot (- x cx) (- z cz)) r)
-                       vertical (- (abs (- y cy)) half)]
-                   (+ (math/hypot (max radial 0.0) (max vertical 0.0))
-                      (min (max radial vertical) 0.0))))}))
+    (cond-> {:bounds (centered-box p [r half r])
+             :distance (fn [[x y z]]
+                         (let [radial (- (math/hypot (- x cx) (- z cz)) r)
+                               vertical (- (abs (- y cy)) half)]
+                           (+ (math/hypot (max radial 0.0) (max vertical 0.0))
+                              (min (max radial vertical) 0.0))))}
+      #?(:clj (plain-numbers? cx cy cz r half) :cljs false)
+      (assoc :distance-xyz
+             #?(:clj (let [cx (double cx) cy (double cy) cz (double cz) r (double r) half (double half)]
+                       (fn ^double [^double x ^double y ^double z]
+                         (let [radial (- (Math/hypot (- x cx) (- z cz)) r)
+                               vertical (- (Math/abs (- y cy)) half)]
+                           (+ (Math/hypot (max radial 0.0) (max vertical 0.0))
+                              (min (max radial vertical) 0.0)))))
+                :cljs nil)))))
 
 (defn- half-space [{[x y z] :normal offset :distance}]
   (let [size (length x y z)]
@@ -73,18 +114,49 @@
 (defn center [bounds]
   (when bounds (mapv #(+ (* 0.5 %1) (* 0.5 %2)) (:min bounds) (:max bounds))))
 
+(defn- three-plain? [p]
+  (and (vector? p) (== 3 (count p))
+       (plain-number? (nth p 0)) (plain-number? (nth p 1)) (plain-number? (nth p 2))))
+
+#?(:clj
+   (defn- three-doubles? [v]
+     (and (instance? Double (nth v 0)) (instance? Double (nth v 1)) (instance? Double (nth v 2)))))
+
 (defn coordinates
   "Local-to-world transform and its inverse. Scale about the chosen pivot
-  before moving the shape. Used by both contact tracing and field sampling."
+  before moving the shape. Used by both contact tracing and field sampling.
+  The inverses run on primitives for 3D long/double points (the per-probe
+  case) with the same arithmetic: offset is always double, so x - t is double
+  either way; inverse-delta takes the fast path only when its division is
+  double too (long / long would be an exact ratio)."
   [{:keys [scale translation position]} bounds]
   (when (or scale translation)
     (let [s (or scale [1.0 1.0 1.0])
           pivot (or position (center bounds) [0.0 0.0 0.0])
-          offset (mapv (fn [p k t] (+ t (* p (- 1.0 k)))) pivot s (or translation [0.0 0.0 0.0]))]
-      {:forward (fn [p] (mapv (fn [x k t] (+ (* x k) t)) p s offset))
-       :inverse (fn [p] (mapv (fn [x k t] (/ (- x t) k)) p s offset))
-       :inverse-delta (fn [d] (mapv / d s))
-       :scale s :offset offset :min-scale (reduce min s)})))
+          offset (mapv (fn [p k t] (+ t (* p (- 1.0 k)))) pivot s (or translation [0.0 0.0 0.0]))
+          inverse (fn [p] (mapv (fn [x k t] (/ (- x t) k)) p s offset))
+          inverse-delta (fn [d] (mapv / d s))]
+      (merge
+        {:forward (fn [p] (mapv (fn [x k t] (+ (* x k) t)) p s offset))
+         :inverse inverse
+         :inverse-delta inverse-delta
+         :scale s :offset offset :min-scale (reduce min s)}
+        ;; A zero scale stays on the boxed path, which throws on the divide.
+        #?(:clj (when (and (three-plain? s) (not-any? zero? s))
+                  (let [k0 (double (nth s 0)) k1 (double (nth s 1)) k2 (double (nth s 2))
+                        t0 (double (nth offset 0)) t1 (double (nth offset 1)) t2 (double (nth offset 2))
+                        double-scale? (three-doubles? s)]
+                    {:inverse (fn [p]
+                                (if (three-plain? p)
+                                  [(/ (- (double (nth p 0)) t0) k0) (/ (- (double (nth p 1)) t1) k1)
+                                   (/ (- (double (nth p 2)) t2) k2)]
+                                  (inverse p)))
+                     :inverse-delta (fn [d]
+                                      (if (and (three-plain? d) (or double-scale? (three-doubles? d)))
+                                        [(/ (double (nth d 0)) k0) (/ (double (nth d 1)) k1)
+                                         (/ (double (nth d 2)) k2)]
+                                        (inverse-delta d)))}))
+           :cljs nil)))))
 
 (defn- sphere-local-distance
   "Use the same inverse transform as contact tracing without constructing a

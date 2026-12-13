@@ -1,7 +1,7 @@
 (ns afterglow.spatial.trace-reference
-  "The pre-#298 boxed-vector trace, kept only to check that the primitive
-  one returns exactly the same intervals."
-  (:require [afterglow.spatial.shape :as shape]))
+  "The pre-#298 boxed-vector trace (over the pre-#298 shapes), kept only to
+  check that the primitive one returns the same intervals."
+  (:require [afterglow.spatial.shape-reference :as shape]))
 
 (defn- clip [span p step lo hi]
   (when span
