@@ -75,12 +75,28 @@
                     (if (< (distance u) (distance v))
                       (recur a v (inc n)) (recur u b (inc n))))))))
 
-(defn- convex [spec {:keys [distance bounds]} point delta]
+(defn- line-distance
+  "(fn [t]) giving (distance (at point delta t)). With the plan's primitive
+  :distance-xyz, 3D long/double coordinates and a double t, no point vector is
+  built: the coordinates are the doubles along would build."
+  [{:keys [distance distance-xyz]} point delta]
+  (if (and distance-xyz (vector? point) (vector? delta) (== 3 (count point) (count delta))
+           (integral-or-double? (nth point 0)) (integral-or-double? (nth point 1)) (integral-or-double? (nth point 2))
+           (integral-or-double? (nth delta 0)) (integral-or-double? (nth delta 1)) (integral-or-double? (nth delta 2)))
+    (let [^clojure.lang.IFn$DDDD f distance-xyz
+          px (double (nth point 0)) py (double (nth point 1)) pz (double (nth point 2))
+          dx (double (nth delta 0)) dy (double (nth delta 1)) dz (double (nth delta 2))]
+      (fn [t]
+        (if (instance? Double t)
+          (let [t (double t)] (.invokePrim f (+ px (* t dx)) (+ py (* t dy)) (+ pz (* t dz))))
+          (distance (at point delta t)))))
+    (let [line (along point delta)] #(distance (line %)))))
+
+(defn- convex [spec {:keys [bounds] :as plan} point delta]
   (when-let [[a b] (if bounds (clip-box bounds point delta) [0.0 1.0])]
     (if (or (= :box (:shape spec)) (and (= :rounded-box (:shape spec)) (zero? (:rounding spec 0))))
       [[a b]]
-      (let [line (along point delta)
-            d #(distance (line %))
+      (let [d (line-distance plan point delta)
             a? (<= (d a) 0.0) b? (<= (d b) 0.0)
             witness (cond a? a b? b :else (interior d a b))]
         (when (some? witness)

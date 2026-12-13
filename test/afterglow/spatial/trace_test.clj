@@ -1,5 +1,7 @@
 (ns afterglow.spatial.trace-test
   (:require [clojure.test :refer [deftest is]]
+            [afterglow.spatial.shape :as shape]
+            [afterglow.spatial.shape-reference :as shape-reference]
             [afterglow.spatial.trace :as trace]
             [afterglow.spatial.trace-reference :as reference]))
 
@@ -20,11 +22,15 @@
 
 (defn- long-point [^java.util.Random r n] (vec (repeatedly 3 #(- (.nextInt r (inc (* 2 n))) n))))
 
+(defn- long-point-in [^java.util.Random r lo hi] (vec (repeatedly 3 #(+ lo (.nextInt r (inc (- hi lo)))))))
+
 (defn- shape [^java.util.Random r]
   (cond-> (if (< (.nextDouble r) 0.25)
             {:shape (nth [:union :intersection :difference] (.nextInt r 3)) :parts [(primitive-shape r) (primitive-shape r)]}
             (primitive-shape r))
-    (< (.nextDouble r) 0.3) (assoc :scale (vec (repeatedly 3 #(rng r 0.5 2.0))))
+    (< (.nextDouble r) 0.3) (assoc :scale (if (zero? (.nextInt r 3))
+                                            (long-point-in r 1 3)
+                                            (vec (repeatedly 3 #(rng r 0.5 2.0)))))
     (< (.nextDouble r) 0.3) (assoc :translation (point r))))
 
 (deftest primitive-trace-returns-the-boxed-intervals
@@ -43,3 +49,27 @@
             (when (seq expected) (swap! hits inc))
             (is (= expected (fresh p d)) (pr-str spec p d))))))
     (is (< 100 @hits) "segments actually cross the shapes")))
+
+(deftest primitive-distances-and-transforms-match-the-boxed-ones
+  (let [r (java.util.Random. 912) checked (atom 0)]
+    (dotimes [_ 400]
+      (let [spec (shape r)
+            fresh (shape/prepare spec) old (shape-reference/prepare spec)]
+        (dotimes [_ 16]
+          (let [p (if (zero? (.nextInt r 4)) (long-point r 3) (point r))]
+            (is (= ((:distance old) p) ((:distance fresh) p)) (pr-str spec p))
+            (is (= ((:inside? old) p) ((:inside? fresh) p)) (pr-str spec p))
+            (when-let [f (:distance-xyz fresh)]
+              (swap! checked inc)
+              (is (= ((:distance old) (mapv double p))
+                     (.invokePrim ^clojure.lang.IFn$DDDD f (double (p 0)) (double (p 1)) (double (p 2))))
+                  (pr-str spec p)))))
+        (let [new-coords (shape/coordinates spec (:bounds fresh))
+              old-coords (shape-reference/coordinates spec (:bounds old))]
+          (is (= (some? old-coords) (some? new-coords)))
+          (when old-coords
+            (dotimes [_ 8]
+              (let [p (if (zero? (.nextInt r 3)) (long-point r 3) (point r))]
+                (doseq [k [:forward :inverse :inverse-delta]]
+                  (is (= ((k old-coords) p) ((k new-coords) p)) (pr-str k spec p)))))))))
+    (is (< 500 @checked) "primitive distances were exercised")))
