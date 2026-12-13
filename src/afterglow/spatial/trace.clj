@@ -11,11 +11,50 @@
             start (max (first span) (min a b)) end (min (second span) (max a b))]
         (when (<= start end) [start end])))))
 
-(defn- clip-box [bounds origin direction]
-  (reduce (fn [span [p d lo hi]] (or (clip span p d lo hi) (reduced nil)))
-          [0.0 1.0] (map vector origin direction (:min bounds) (:max bounds))))
+(defn- three? [v]
+  (and (vector? v) (== 3 (count v))
+       (instance? Double (nth v 0)) (instance? Double (nth v 1)) (instance? Double (nth v 2))))
+
+(defn- clip-box
+  "The [start end] fraction of the segment inside bounds, or nil. Called for
+  every candidate fixture on every substep, so the common case (3D doubles)
+  runs on primitives (same values; a tie between 0.0 and -0.0 may come out
+  as 0.0); anything else takes the general path."
+  [bounds origin direction]
+  (let [lo (:min bounds) hi (:max bounds)]
+    (if-not (and (three? origin) (three? direction) (three? lo) (three? hi))
+      (reduce (fn [span [p d lo hi]] (or (clip span p d lo hi) (reduced nil)))
+              [0.0 1.0] (map vector origin direction lo hi))
+      (loop [axis 0 start 0.0 end 1.0]
+        (if (== axis 3)
+          [start end]
+          (let [p (double (nth origin axis)) d (double (nth direction axis))
+                l (double (nth lo axis)) h (double (nth hi axis))]
+            (if (zero? d)
+              (when (and (<= l p) (<= p h)) (recur (inc axis) start end))
+              (let [a (/ (- l p) d) b (/ (- h p) d)
+                    start (max start (min a b)) end (min end (max a b))]
+                (when (<= start end) (recur (inc axis) start end))))))))))
 
 (defn- at [point delta t] (mapv (fn [p d] (+ p (* t d))) point delta))
+
+(defn- integral-or-double? [x] (or (instance? Double x) (instance? Long x)))
+
+(defn- along
+  "(fn [t]) giving point + t * delta exactly as at does. With a double t and
+  3D long or double coordinates every step is double arithmetic anyway, so it
+  runs on primitives; anything else (an exact ratio t) takes at."
+  [point delta]
+  (if (and (vector? point) (vector? delta) (== 3 (count point) (count delta))
+           (integral-or-double? (nth point 0)) (integral-or-double? (nth point 1)) (integral-or-double? (nth point 2))
+           (integral-or-double? (nth delta 0)) (integral-or-double? (nth delta 1)) (integral-or-double? (nth delta 2)))
+    (let [px (double (nth point 0)) py (double (nth point 1)) pz (double (nth point 2))
+          dx (double (nth delta 0)) dy (double (nth delta 1)) dz (double (nth delta 2))]
+      (fn [t]
+        (if (instance? Double t)
+          (let [t (double t)] [(+ px (* t dx)) (+ py (* t dy)) (+ pz (* t dz))])
+          (at point delta t))))
+    (fn [t] (at point delta t))))
 
 (defn- entering [distance outside inside]
   (loop [lo outside hi inside n 0]
@@ -40,7 +79,8 @@
   (when-let [[a b] (if bounds (clip-box bounds point delta) [0.0 1.0])]
     (if (or (= :box (:shape spec)) (and (= :rounded-box (:shape spec)) (zero? (:rounding spec 0))))
       [[a b]]
-      (let [d #(distance (at point delta %))
+      (let [line (along point delta)
+            d #(distance (line %))
             a? (<= (d a) 0.0) b? (<= (d b) 0.0)
             witness (cond a? a b? b :else (interior d a b))]
         (when (some? witness)
