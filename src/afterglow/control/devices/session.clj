@@ -31,12 +31,21 @@
   dispatched during teardown.
   A host without durable admission can retain the session and call refresh!
   until :pending-gesture-ends is empty, even after the transports close.
-  Call open! explicitly; without schedule! the host owns the refresh cadence."
+  Call open! explicitly; without schedule! the host owns the refresh cadence.
+  Optional :idle-feedback-ms lets a scheduled refresh skip feedback while the
+  committed model and local state are the same objects its last feedback saw,
+  until that many ms (by now-ms!) have passed. Feedback then still runs that
+  often for profiles that read the clock; input always runs it."
   [{:keys [session-id profile model! dispatch! now-ms!] :as options}]
   (when-not (and (or (keyword? session-id) (and (string? session-id) (seq session-id)))
                  (map? profile) (every? ifn? [model! dispatch! now-ms!]))
     (throw (ex-info "Session needs ID, profile, model!, dispatch! and now-ms!" {})))
+  (when-let [idle (:idle-feedback-ms options)]
+    (when-not (and (number? idle) (pos? idle))
+      (throw (ex-info "Session :idle-feedback-ms must be a positive number" {:idle-feedback-ms idle}))))
   {:options options :lock (Object.) :resources (atom {}) :gesture-ends (atom {})
+   ;; What the last feedback ran on, for :idle-feedback-ms (under the lock).
+   :last-feedback (volatile! nil)
    :teardown (atom {:pending [] :running 0}) :teardown-gate (Object.)
    :command-prefix (if (or (:grid-launches? profile) (:unique-command-prefix? profile))
                      (str (java.util.UUID/randomUUID)) session-id)
@@ -371,6 +380,7 @@
                    (#{:closed :failed} (:status @(:state session)))
                    (let [{:keys [profile midi model!]} (:options session)
                          generation (inc (:generation @(:state session)))]
+                     (vreset! (:last-feedback session) nil)
                      (update-state! session assoc :status :opening :generation generation
                                     :local (:initial-state profile {}) :epoch (:epoch (model!)) :show-id (:show-id (model!))
                                     :failure nil :last-ack nil)
@@ -460,8 +470,18 @@
                 model (if (seq (:commands result)) (model!) model)]
             (adopt-epoch! session model)
             (when-let [feedback (:feedback profile)]
-              (let [local (:local @(:state session))]
-                (enact! session (feedback local (feedback-model session local model) (envelope! session))))))))
+              (let [local (:local @(:state session))
+                    idle-ms (get-in session [:options :idle-feedback-ms])
+                    now (when idle-ms ((get-in session [:options :now-ms!])))
+                    last-feedback @(:last-feedback session)]
+                ;; Nothing a pure feedback reads has changed: skip it until the clock may matter.
+                (when-not (and idle-ms advance? last-feedback
+                               (identical? model (:model last-feedback))
+                               (identical? local (:local last-feedback))
+                               (< (- now (:at last-feedback)) idle-ms))
+                  (enact! session (feedback local (feedback-model session local model) (envelope! session)))
+                  (when idle-ms
+                    (vreset! (:last-feedback session) {:model model :local (:local @(:state session)) :at now}))))))))
       (catch Exception error
         (record-error! session error)
         (when (:device/transport-failed (ex-data error))
@@ -502,6 +522,7 @@
       (let [{:keys [profile model!]} (:options session)]
         (try
           (open-display! session)
+          (vreset! (:last-feedback session) nil)
           (update-state! session assoc :status :active :local (:initial-state profile {}) :failure nil)
           (when-let [start (:start profile)]
             (enact! session (start (:local @(:state session)) (model!) (envelope! session))))

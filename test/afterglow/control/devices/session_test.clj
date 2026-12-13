@@ -833,3 +833,39 @@
     (is (map? (await! (in-background #(session/close! @a)))))
     (is (= [:a :b] @closes))
     (is (= :closed (:status (session/snapshot @a)) (:status (session/snapshot @b))))))
+
+(defn- counting-session [extra]
+  (let [show (atom (initial-model)) now (atom 0) runs (atom 0)
+        profile {:feedback (fn [local _ _] (swap! runs inc) {:state (update local :shown (fnil inc 0))})
+                 :decode identity
+                 :input (fn [local event _ _] {:state (assoc local :last-event event)})}
+        s (session/create (merge {:session-id "idle" :profile profile :model! #(deref show) :now-ms! #(deref now)
+                                  :dispatch! (fn [_] nil)} extra))]
+    (session/open! s)
+    {:session s :show show :now now :runs runs}))
+
+(deftest idle-scheduled-refreshes-skip-feedback-until-something-changes
+  (let [{s :session :keys [show now runs]} (counting-session {:idle-feedback-ms 40})
+        refresh-runs #(do (reset! runs 0) (session/refresh! s) @runs)]
+    (is (pos? @runs) "open runs feedback")
+    (is (= 0 (refresh-runs)) "same model and local state: skipped")
+    (reset! now 39)
+    (is (= 0 (refresh-runs)))
+    (reset! now 40)
+    (is (= 1 (refresh-runs)) "the clock may matter again after idle-feedback-ms")
+    (is (= 0 (refresh-runs)))
+    (swap! show assoc :touched true)
+    (is (= 1 (refresh-runs)) "a new model runs feedback at once")
+    (reset! runs 0)
+    (session/receive! s [:press])
+    (is (= 1 @runs) "input always runs feedback")
+    (is (= 0 (refresh-runs)) "and counts as the last feedback")
+    (session/suspend! s)
+    (session/resume! s)
+    (is (pos? @runs) "resume starts over")
+    (is (= 0 (refresh-runs))))
+  (let [{s :session :keys [runs]} (counting-session {})]
+    (reset! runs 0)
+    (dotimes [_ 3] (session/refresh! s))
+    (is (= 3 @runs) "without the option every refresh runs feedback"))
+  (is (thrown? clojure.lang.ExceptionInfo (counting-session {:idle-feedback-ms 0}))))
