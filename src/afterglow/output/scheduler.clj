@@ -4,7 +4,6 @@
   (:require [afterglow.render.presentation :as policy]
             [afterglow.output.timeline :as timeline])
   (:import [java.util.concurrent ArrayBlockingQueue Executors ScheduledExecutorService ThreadFactory TimeUnit]
-           [java.util.concurrent.atomic AtomicLong]
            [java.util.concurrent.atomic AtomicLong]))
 
 (defn validate-options [options]
@@ -400,11 +399,14 @@
                           (queue-ticket (timeline/next-render observed (get-in observed [:last :finished-at-ms])))))))]
       (queue-ticket (timeline/next-render grid (:origin-ms grid))))))
 
+(def ^:private worker-count (AtomicLong.))
+
 (defn- worker-factory
-  "Named like the other show threads, so profiles and thread dumps say what
-  they are; otherwise the executor default (not daemon, normal priority)."
+  "Named threads, so profiles and thread dumps say what they are, numbered
+  across owners and restarts. Unlike most show threads they keep the
+  executor default lifecycle (not daemon, normal priority): close! ends them."
   []
-  (let [n (AtomicLong.)]
+  (let [n worker-count]
     (reify ThreadFactory
       (newThread [_ task]
         (doto (Thread. ^Runnable task (str "afterglow-output-" (.incrementAndGet n)))

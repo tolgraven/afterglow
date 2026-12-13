@@ -854,5 +854,7 @@
   (let [factory (#'scheduler/worker-factory)
         ^Thread first-thread (.newThread ^java.util.concurrent.ThreadFactory factory #())
         ^Thread second-thread (.newThread ^java.util.concurrent.ThreadFactory factory #())]
-    (is (= ["afterglow-output-1" "afterglow-output-2"] [(.getName first-thread) (.getName second-thread)]))
+    (is (every? #(re-matches #"afterglow-output-\d+" (.getName ^Thread %)) [first-thread second-thread]))
+    (is (not= (.getName first-thread) (.getName (.newThread ^java.util.concurrent.ThreadFactory (#'scheduler/worker-factory) #())))
+        "numbered across owners")
     (is (not (.isDaemon first-thread)) "same lifecycle as the executor default")))
