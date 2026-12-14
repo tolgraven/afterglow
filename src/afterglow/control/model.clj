@@ -251,7 +251,7 @@
   (when (contains? definition :categories)
     (require! (and (vector? (:categories definition)) (every? keyword? (:categories definition)))
               :invalid-definition "Categories must be a vector of keyword tags"))
-  (when (contains? definition :affiliations)
+  (when (some? (:affiliations definition))
     (require! (affiliation-list? (:affiliations definition))
               :invalid-definition "Affiliations must be a vector of distinct IDs" {:path [:affiliations]}))
   (case kind
@@ -576,7 +576,7 @@
   them, replace the cue's (a host resolving inherited cue properties passes
   them this way)."
   [cue launch]
-  (let [ks (when (map? launch) (select-keys launch [:effect-key :end-keys]))]
+  (let [ks (when (map? launch) (into {} (filter (comp some? val)) (select-keys launch [:effect-key :end-keys])))]
     (require! (or (nil? (:effect-key ks)) (keyword? (:effect-key ks)))
               :invalid-launch "Launch effect key must be a keyword" {:path [:launch :effect-key]})
     (require! (end-keys? (:end-keys ks))

@@ -98,4 +98,11 @@
     (testing "malformed launch keys are refused"
       (is (= :invalid-launch (get-in (model/apply-command s (command s {:op :cue/launch :cue-id :plain
                                                                         :launch {:effect-key "x"}}))
-                                     [:ack :code]))))))
+                                     [:ack :code])))
+      (is (= :invalid-launch (get-in (model/apply-command s (command s {:op :cue/launch :cue-id :plain
+                                                                        :launch {:end-keys {:a 1}}}))
+                                     [:ack :code]))))
+    (testing "a nil launch key leaves the cue's own"
+      (let [s (show [{:id :keyed :effect-key :own}])
+            {s :model} (apply! s {:op :cue/launch :cue-id :keyed :launch {:effect-key nil}})]
+        (is (= :own (:effect-key (first (vals (:instances s))))))))))
