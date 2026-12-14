@@ -436,10 +436,21 @@
     (if (and (#{:number :integer} (:type schema)) (number? value) (zero? (or component 0))
              (feel/stepped? options schema))
       (let [[state whole] (feel/accumulate state control-id [instance-id param] delta)
-            result (if (zero? whole) {:state state :commands []} (edit state whole))]
-        (feel/settle result control-id
-                     (or (some #(when (= :param/set (:op %)) (:value %)) (:commands result)) value)
-                     (:bounds schema)))
+            ;; A whole value is no fine edit: Shift stays out of it, as on Push 3.
+            result (if (zero? whole)
+                     {:state state :commands []}
+                     (update (edit (assoc state :shift? false) whole) :state assoc :shift? (:shift? state)))
+            ;; A gesture's edit arrives as its sample.
+            next-value (some #(when (#{:param/set :gesture/sample} (:op %)) (:value %)) (:commands result))
+            ;; Not taken (a gesture still pending, or held at a bound): the whole goes
+            ;; back to the part-turn; settle drops it again at a bound.
+            result (cond-> result
+                     (and (not (zero? whole)) (empty? (:commands result)))
+                     ;; At most two values wait, so a long wait never lands as one big jump.
+                     (update-in [:state :encoder-remainders control-id :steps]
+                                #(let [cap (* 2 feel/stepped-steps)]
+                                   (max (- cap) (min cap (+ (or % 0) (* whole feel/stepped-steps)))))))]
+        (feel/settle result control-id (or next-value value) (:bounds schema)))
       (edit state delta))))
 
 (defn- encoder [options parameter-editor state event model envelope]

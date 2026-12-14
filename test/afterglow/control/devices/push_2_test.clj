@@ -1790,6 +1790,31 @@
       (is (thrown? clojure.lang.ExceptionInfo (push/profile {:stepped? 3})))
       (finally (finish! h)))))
 
+(deftest a-touched-encoder-drops-its-part-turn-at-a-bound-and-ignores-shift
+  (let [{:keys [show] :as h} (fixture/harness {:profile (push/profile {:operator-gestures? true
+                                                                       :stepped? #(= :number (:type %))})}
+                                              push-operator)]
+    (swap! show assoc-in [:registry :effects :wash :params] schemas)
+    (swap! show assoc-in [:registry :effects :wash :param-order] order)
+    (fixture/ready! h)
+    (try
+      (let [id (launch! h 37)]
+        (receive! h [0x90 2 127])
+        (dotimes [_ 13] (receive! h [0xb0 73 15]))
+        (is (= 15 (:count (values h id))))
+        (receive! h [0xb0 73 20])
+        (is (= 16 (:count (values h id))) "a turn past the top stops there")
+        (receive! h [0xb0 73 (- 128 15)])
+        (is (= 15 (:count (values h id))) "and 15 steps come back, through the gesture's sample")
+        (receive! h [0x80 2 0])
+        (receive! h [0xb0 49 127])
+        (receive! h [0x90 1 127])
+        (dotimes [_ 15] (receive! h [0xb0 72 1]))
+        (is (= 0.51 (:level (values h id))) "Shift leaves a stepped value's whole step alone")
+        (receive! h [0x80 1 0])
+        (receive! h [0xb0 49 0]))
+      (finally (finish! h)))))
+
 (deftest shift-encoder-follows-the-selected-pan-channel
   (let [coarse {:id :spot :universe 1 :address 1 :channels {:pan 1}}
         fine {:id "spot" :universe 1 :address 2 :channels {:pan [1 2]}}]
