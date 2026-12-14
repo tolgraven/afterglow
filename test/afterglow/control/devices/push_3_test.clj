@@ -1096,6 +1096,22 @@
           (is (empty? (:errors (session/snapshot device))))
           (finally (session/close! device)))))))
 
+(deftest a-page-a-host-shows-drops-the-old-page-s-selection
+  (let [{:keys [show receive device]} (harness {:cue-gestures? true})]
+    (try
+      (session/open! device)
+      (@receive [0x93 12 100])
+      (@receive [0x83 12 0])
+      (let [local #(:local (session/snapshot device))]
+        (is (some? (get-in (local) [:cue-gesture :selection])))
+        (is (some? (:selected-cue (local))))
+        (swap! (:state device) update :local assoc :page-id :other :origin [0 0])
+        (session/refresh! device)
+        (is (= [:other [0 0]] (get-in (local) [:cue-gesture :page])) "The next refresh sees the host's page")
+        (is (nil? (get-in (local) [:cue-gesture :selection])) "and drops the old page's selection, as a page button does"))
+      (is (empty? (:errors (session/snapshot device))))
+      (finally (session/close! device)))))
+
 (deftest dedicated-temporary-button-does-not-select-an-active-cue
   (doseq [[mode pad] [[:poly-aftertouch [0x93 12]] [:mpe [0x91 40]]]]
     (testing (name mode)
