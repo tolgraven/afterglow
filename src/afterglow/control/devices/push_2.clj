@@ -428,7 +428,8 @@
 
 (defn- turn
   "(edit state delta) for a relative turn on selection, a stepped parameter
-  (encoder-feel) taking 15 encoder steps per whole value given to edit."
+  (encoder-feel) taking 15 encoder steps per whole value given to edit, fewer
+  on a long list (:value-count)."
   [options state model {:keys [instance-id param component]} control-id delta edit]
   (let [instance (get-in model [:instances instance-id])
         schema (get-in instance [:definition :params param])

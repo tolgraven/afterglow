@@ -78,11 +78,15 @@
   per-value is the encoder steps a value takes (default stepped-steps)."
   ([state control-id target delta] (accumulate state control-id target delta stepped-steps))
   ([state control-id target delta per-value]
-   (let [{previous :target steps :steps} (get-in state [:encoder-remainders control-id])
+   (let [{previous :target steps :steps per :per} (get-in state [:encoder-remainders control-id])
+         carried (if (= previous target) (or steps 0) 0)
+         ;; A list that changed length (a cue's ratio mode switched) keeps the
+         ;; part-turn as the same share of a place, not as raw steps.
+         carried (if (and per (not= per per-value)) (quot (* carried per-value) per) carried)
          ;; Whole encoder steps, so 15 single steps make exactly one value.
-         total (+ (if (= previous target) (or steps 0) 0) (long delta))
+         total (+ carried (long delta))
          whole (quot total per-value)]
-     [(assoc-in state [:encoder-remainders control-id] {:target target :steps (rem total per-value)}) whole])))
+     [(assoc-in state [:encoder-remainders control-id] {:target target :steps (rem total per-value) :per per-value}) whole])))
 
 (defn settle
   "result of a stepped turn on control-id, its part-turn dropped when it

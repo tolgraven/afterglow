@@ -773,7 +773,12 @@
     (is (= 15 (feel/steps-per-value nil) (feel/steps-per-value 2) (feel/steps-per-value 32) (feel/steps-per-value 34)))
     (is (= 14 (feel/steps-per-value 35)))
     (is (= 4 (feel/steps-per-value 130)))
-    (is (= 1 (feel/steps-per-value 5000))))
+    (is (= 1 (feel/steps-per-value 5000)))
+    (testing "a part-turn keeps its share of a place when the list changes length"
+      (let [[state whole] (feel/accumulate {} :e [:i :p] 14 15)
+            [_ after] (feel/accumulate state :e [:i :p] 1 3)]
+        (is (zero? whole))
+        (is (= 1 after) "14/15 of a place, then one step of a 3-step place: one place, not five"))))
   (let [inputs (atom [])
         counts (atom [])
         {:keys [show receive device]}
