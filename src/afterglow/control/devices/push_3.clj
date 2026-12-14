@@ -826,9 +826,15 @@
                :ack (fn [state command ack]
                       (gesture-result state (gesture/acknowledge (:cue-gesture state) command ack)))
                :advance (fn [state model envelope]
-                          (when-let [deadline (gesture/next-deadline-ms (:cue-gesture state))]
-                            (when (<= deadline (:time-ms envelope))
-                              (gesture-step options state {:type :tick} model envelope))))
+                          (let [deadline (gesture/next-deadline-ms (:cue-gesture state))
+                                seen (get-in state [:cue-gesture :page])]
+                            (cond
+                              (and deadline (<= deadline (:time-ms envelope)))
+                              (gesture-step options state {:type :tick} model envelope)
+                              ;; A host wrapper showed another page (Glow's jump pads, page
+                              ;; map): drop the old page's selection as a page button does.
+                              (and seen (not= seen [(:page-id state :main) (:origin state [0 0])]))
+                              (gesture-step options state {:type :context} model envelope))))
                :unique-command-prefix? true
                :fence-captured-commands? true
                :stop (fn [state _model envelope _disconnected?]
