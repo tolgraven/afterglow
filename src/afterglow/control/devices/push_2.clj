@@ -435,7 +435,8 @@
         value (get-in instance [:params param])]
     (if (and (#{:number :integer} (:type schema)) (number? value) (zero? (or component 0))
              (feel/stepped? options schema))
-      (let [[state whole] (feel/accumulate state control-id [instance-id param] delta)
+      (let [per-value (feel/value-steps options model instance param schema)
+            [state whole] (feel/accumulate state control-id [instance-id param] delta per-value)
             ;; A whole value is no fine edit: Shift stays out of it, as on Push 3.
             result (if (zero? whole)
                      {:state state :commands []}
@@ -448,8 +449,8 @@
                      (and (not (zero? whole)) (empty? (:commands result)))
                      ;; At most two values wait, so a long wait never lands as one big jump.
                      (update-in [:state :encoder-remainders control-id :steps]
-                                #(let [cap (* 2 feel/stepped-steps)]
-                                   (max (- cap) (min cap (+ (or % 0) (* whole feel/stepped-steps)))))))]
+                                #(let [cap (* 2 per-value)]
+                                   (max (- cap) (min cap (+ (or % 0) (* whole per-value)))))))]
         (feel/settle result control-id (or next-value value) (:bounds schema)))
       (edit state delta))))
 
@@ -955,6 +956,8 @@
   short integer ranges take 15 steps per value, Shift is 100x finer but never
   finer than a patched DMX code. Optional :stepped? takes a parameter schema;
   true steps that number the same way, whole inputs going to :parameter-editor.
+  Optional :value-count (model instance parameter schema -> places or nil) lets
+  a list longer than encoder-feel/stepped-values take fewer steps per place.
   Optional :encoder-overlay {:input f :project f :reset f} lets a host take
   encoders, touches and buttons. :input takes the overlay state, a decoded event,
   the committed model and {:shift? :touched}, where :touched is the set of track
@@ -981,6 +984,8 @@
       (throw (ex-info "Push 2 :empty-pad takes :color, :press and :page functions" {}))))
   (when (and (some? (:stepped? options)) (not (ifn? (:stepped? options))))
     (throw (ex-info "Push 2 :stepped? must be callable" {})))
+  (when (and (some? (:value-count options)) (not (ifn? (:value-count options))))
+    (throw (ex-info "Push 2 :value-count must be callable" {})))
   (when-not (and (number? timeout-ms) (pos? timeout-ms)
                  (integer? led-batch-size) (<= 1 led-batch-size 16))
     (throw (ex-info "Invalid Push 2 timeout/batch size" {})))

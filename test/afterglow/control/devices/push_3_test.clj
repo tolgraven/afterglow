@@ -768,6 +768,42 @@
       (is (thrown? clojure.lang.ExceptionInfo (harness {:stepped? 3})))
       (finally (session/close! device)))))
 
+(deftest a-long-list-takes-fewer-steps-per-place
+  (testing "the shared rule: a list keeps 15 steps per place up to 32 places, then about 2.3 turns in all"
+    (is (= 15 (feel/steps-per-value nil) (feel/steps-per-value 2) (feel/steps-per-value 32)))
+    (is (= 14 (feel/steps-per-value 33)))
+    (is (= 3 (feel/steps-per-value 130)))
+    (is (= 1 (feel/steps-per-value 5000))))
+  (let [inputs (atom [])
+        counts (atom [])
+        {:keys [show receive device]}
+        (harness {:stepped? #(= :number (:type %))
+                  ;; 130 places, as a free beat-ratio list.
+                  :value-count (fn [model instance param schema]
+                                 (swap! counts conj [(map? model) (:cue-id instance) param (:type schema)])
+                                 130)
+                  :parameter-editor (fn [_ instance param input _]
+                                      (swap! inputs conj input)
+                                      {:value (min 1.0 (+ (get-in instance [:params param]) (* 0.125 input)))})})]
+    (try
+      (session/open! device)
+      (@receive [0x93 12 100])
+      (let [instance (first (keys (:instances @show)))
+            level #(get-in @show [:instances instance :params :level])]
+        (dotimes [_ 2] (@receive [0xb2 19 1]))
+        (is (= 0.5 (level)) "2 steps stay in place")
+        (@receive [0xb2 19 1])
+        (is (= 0.625 (level)) "the 3rd moves one place")
+        (is (= [1] @inputs))
+        (@receive [0xb2 19 7])
+        (is (= 0.875 (level)) "7 more move two and keep one")
+        (@receive [0xb2 19 (- 128 4)])
+        (is (= 0.75 (level)) "the kept step and 4 back make one place back")
+        (is (= [true :held :level :number] (first @counts)) "the host counts with the model, instance, param and schema"))
+      (is (thrown? clojure.lang.ExceptionInfo (harness {:value-count 3})))
+      (is (empty? (:errors (session/snapshot device))))
+      (finally (session/close! device)))))
+
 (deftest an-encoder-turns-an-unbounded-number
   (testing "a count of bars has no top: a host steps it one place per 15 steps"
     (let [{:keys [show receive device]}
