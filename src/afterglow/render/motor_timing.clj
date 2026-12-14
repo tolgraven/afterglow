@@ -169,18 +169,22 @@
 
 (defn fit-axis
   "Fit latency, top speed and acceleration to one axis's timed moves
-  ({:degrees :start-ms :arrival-ms}). Deterministic grid search, refined
-  twice around the best cell. :rate-measured? is false when no move was long
-  enough to reach top speed: the rate is then only a lower bound."
+  ({:degrees :start-ms :arrival-ms}). Deterministic grid search: the best
+  few coarse cells are each refined, since speed, acceleration and latency
+  trade off and the single best coarse cell can sit in the wrong valley.
+  :rate-measured? is false when no move was long enough to reach top speed;
+  :rate is then the peak speed the longest move reached, a lower bound."
   [timed]
-  (let [best (fn [vs as] (apply min-key :rms-ms (for [v vs a as] (solve timed v a))))
-        coarse (best (log-grid 5 2000 70) (log-grid 20 50000 70))
+  (let [all (fn [vs as] (for [v vs a as] (solve timed v a)))
+        best (fn [vs as] (apply min-key :rms-ms (all vs as)))
         refine (fn [{:keys [rate accel]} k]
                  (best (log-grid (/ rate k) (* rate k) 25) (log-grid (/ accel k) (* accel k) 25)))
-        fit (-> coarse (refine 1.15) (refine 1.02))
-        longest (apply max (map :degrees timed))]
-    (assoc fit :steps (count timed)
-           :rate-measured? (>= longest (* 1.2 (/ (* (:rate fit) (:rate fit)) (:accel fit)))))))
+        candidates (take 8 (sort-by :rms-ms (all (log-grid 5 2000 70) (log-grid 20 50000 70))))
+        fit (apply min-key :rms-ms (map #(-> % (refine 1.15) (refine 1.02) (refine 1.003)) candidates))
+        longest (apply max (map :degrees timed))
+        measured? (>= longest (* 1.2 (/ (* (:rate fit) (:rate fit)) (:accel fit))))]
+    (cond-> (assoc fit :steps (count timed) :rate-measured? measured?)
+      (not measured?) (assoc :rate (min (:rate fit) (Math/sqrt (* (:accel fit) longest)))))))
 
 (defn fit
   "Fit every axis. observations are [{:id :axis :from-deg :to-deg :sent-at-ms

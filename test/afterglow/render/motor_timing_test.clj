@@ -77,3 +77,20 @@
     (let [result (mt/fit (into (sweeps linear :pan [30 90]) (sweeps linear :tilt [30])))]
       (is (= [:tilt] (:skipped-axes result)) (pr-str (:problems result)))
       (is (= #{:pan} (set (keys (:axes result))))))))
+
+(defn- exact [d v a latency]
+  {:degrees d :start-ms (+ latency (* 1000 (mt/time-to d (* mt/edge d) v a)))
+   :arrival-ms (+ latency (* 1000 (mt/time-to d (* (- 1 mt/edge) d) v a)))})
+
+(deftest the-grid-search-finds-the-exact-solution
+  (testing "speed, acceleration and latency that trade off still land on the truth"
+    (let [{:keys [rate accel latency-ms rms-ms]} (mt/fit-axis [(exact 90 120 1000 45) (exact 180 120 1000 45)])]
+      (is (close? 120 rate 0.01) (str rate))
+      (is (close? 1000 accel 0.03) (str accel))
+      (is (< (Math/abs (- latency-ms 45)) 2) (str latency-ms))
+      (is (< rms-ms 1) (str rms-ms))))
+  (testing "short moves never reach top speed: the rate is the peak they did reach"
+    (let [{:keys [rate accel rate-measured?]} (mt/fit-axis [(exact 5 120 500 45) (exact 10 120 500 45)])]
+      (is (false? rate-measured?))
+      (is (<= rate 120) (str "a lower bound, not " rate))
+      (is (close? (Math/sqrt (* accel 10)) rate 1e-9)))))
