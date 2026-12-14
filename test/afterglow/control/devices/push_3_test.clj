@@ -70,6 +70,26 @@
       (finally (session/close! device)))
     (is (= :closed (last @log)))))
 
+(deftest without-a-display-the-encoders-follow-a-launch-made-elsewhere
+  (let [{:keys [show receive device]} (harness {})]
+    (try
+      (session/open! device)
+      (is (nil? (get-in (session/snapshot device) [:local :selected-instance])))
+      (swap! show #(:model (model/apply-command % (merge (select-keys % [:show-id :epoch])
+                                                          {:command-id "studio-launch" :time-ms 0 :source :studio
+                                                           :op :cue/launch :cue-id :latched :launch {:mode :persistent}}))))
+      (let [id (first (keys (:instances @show)))]
+        (session/refresh! device)
+        (is (= id (get-in (session/snapshot device) [:local :selected-instance])) "The new launch is selected")
+        (is (= :latched (get-in (session/snapshot device) [:local :selected-cue])))
+        (@receive [0xb2 19 10])
+        (is (= 0.6 (get-in @show [:instances id :params :level])) "and the level encoder edits it")
+        (let [before (:local @(:state device))]
+          (session/refresh! device)
+          (is (identical? before (:local @(:state device))) "An unchanged selection leaves the state alone")))
+      (is (= [] (:errors (session/snapshot device))))
+      (finally (session/close! device)))))
+
 (deftest button-and-pad-presses-are-edges-not-repeat-triggers
   (let [{:keys [show receive device]} (harness {})]
     (try

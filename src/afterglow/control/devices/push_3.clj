@@ -974,11 +974,42 @@
                   (cond-> entry (some? slot) (assoc :encoder slot))))))
           touched-ids)))
 
+(defn- followed-instance
+  "The launch the encoders edit: the selected one while it runs, else the
+  latest, unless a cue gesture holds the selection."
+  [controls model index]
+  (or (get-in model [:instances (:selected-instance controls)])
+      (when-not (get-in controls [:cue-gesture :selection]) (last (:active index)))))
+
+(defn- with-selected
+  "state with controls as the surface state and instance as the selection
+  the MPE members follow."
+  [state controls instance]
+  (if (:controls state)
+    (cond-> (assoc state :controls controls)
+      (not (:cue-gesture controls)) (assoc-in [:mpe :selected-instance] (:id instance)))
+    controls))
+
+(defn- selection-feedback
+  "Feedback without a display: the encoders still follow the latest launch,
+  so a cue launched elsewhere is the one they edit."
+  [state model _envelope]
+  (let [controls (surface-state state)
+        instance (followed-instance controls model (push-view/cue-index model))
+        selected (cond-> (assoc controls :selected-instance (:id instance))
+                   instance (assoc :selected-cue (:cue-id instance)))
+        stored (or (:controls state) state)
+        same? (and (= (select-keys selected [:selected-instance :selected-cue])
+                      (select-keys stored [:selected-instance :selected-cue]))
+                   (or (nil? (:controls state)) (:cue-gesture controls)
+                       (= (:id instance) (get-in state [:mpe :selected-instance]))))]
+    ;; An unchanged selection keeps the state identical, so an idle session stays idle.
+    {:state (if same? state (with-selected state selected instance))}))
+
 (defn- display-feedback [{:keys [pad-overlay layout encoder-bindings] :as options} state model envelope]
   (let [controls (surface-state state)
         index (push-view/cue-index model)
-        instance (or (get-in model [:instances (:selected-instance controls)])
-                     (when-not (get-in controls [:cue-gesture :selection]) (last (:active index))))
+        instance (followed-instance controls model index)
         slots (:encoder-slots layout)
         touched-ids (sort-by str (:touches controls))
         touches (parameter-touches slots encoder-bindings controls model instance touched-ids)
@@ -1012,10 +1043,7 @@
         selected (cond-> (assoc selected :selected-instance (:id instance) :last-display view)
                    pad-overlay (assoc :pad-overlay-frame frame :pad-overlay-projection projection)
                    (and frame-changed? (not keep-presented?)) (dissoc :pad-overlay-presented))
-        next-state (if (:controls state)
-                     (cond-> (assoc state :controls selected)
-                       (not (:cue-gesture controls)) (assoc-in [:mpe :selected-instance] (:id instance)))
-                     selected)]
+        next-state (with-selected state selected instance)]
     (cond-> {:state next-state}
       (or frame-changed? (not= view (:last-display controls))) (assoc :display view))))
 
@@ -1202,7 +1230,7 @@
                   mpe? (mpe-profile options)
                   :else (user-profile options))]
     (cond-> (launch/with-grid profile grid (:launch-receipt options))
-      (:display options) (assoc :feedback (partial display-feedback options))
+      true (assoc :feedback (if (:display options) (partial display-feedback options) selection-feedback))
       (:operator-gestures? options) (with-encoder-gestures options)
       pad-overlay (with-pad-overlay options)
       (some selection-actions (vals button-bindings)) (keep-selection-button-state options))))
