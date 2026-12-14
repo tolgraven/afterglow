@@ -228,10 +228,14 @@
   list; a wider one turns as a continuous one."
   32)
 
-(defn- stepped? [schema]
+(defn- stepped?
+  "True for a short integer range, or a schema the host's :stepped? marks
+  (a musical number its :parameter-editor moves one place per whole value)."
+  [options schema]
   (let [[low high] (:bounds schema)]
-    (and (= :integer (:type schema)) (number? low) (number? high)
-         (< (- (double high) (double low)) stepped-values))))
+    (or (and (= :integer (:type schema)) (number? low) (number? high)
+             (< (- (double high) (double low)) stepped-values))
+        (boolean (when-let [host (:stepped? options)] (host schema))))))
 
 (defn- accumulate
   "[state whole] for delta encoder steps on a stepped target: whole values
@@ -246,16 +250,18 @@
 (defn- turn-parameter
   [options state model instance-id {:keys [param step component] :as binding} delta fine? component-sample?]
   (let [numeric (when (zero? (or component 0)) (numeric-parameter model instance-id param))
-        stepped (when (and numeric (not step) (stepped? (:schema numeric)) (::control-id binding))
+        stepped (when (and numeric (not step) (stepped? options (:schema numeric)) (::control-id binding))
                   (accumulate state (::control-id binding) [instance-id param] delta))]
     (cond
       (and stepped (zero? (second stepped))) {:state (first stepped) :commands []}
       stepped (let [result (turn-parameter* options (first stepped) model instance-id binding (second stepped) false component-sample?)
                     [low high] (:bounds (:schema numeric))
                     target (+ (:value numeric) (second stepped))]
-                ;; Turned past a bound: the part-turn starts again, so turning back takes 15 steps.
+                ;; Turned past a bound (or held there: no change): the part-turn starts
+                ;; again, so turning back takes 15 steps.
                 (cond-> result
-                  (and (:state result) (or (< target low) (> target high)))
+                  (and (:state result) (or (empty? (:commands result))
+                                           (and (number? low) (< target low)) (and (number? high) (> target high))))
                   (assoc-in [:state :encoder-remainders (::control-id binding) :steps] 0)))
       :else (turn-parameter* options state model instance-id binding delta fine? component-sample?))))
 
@@ -1208,6 +1214,9 @@
   parameter binding can set zero-based `:component` for direct compound edits.
   Optional :parameter-editor takes model, instance, parameter, input and edit
   options. Return {:value value} to edit that parameter or nil for the normal step.
+  Optional :stepped? takes a parameter schema; true makes a number step like
+  a short integer range (stepped-steps encoder steps per whole input, given
+  to :parameter-editor), for values that move between places.
   A host :pad-overlay {:project f :input f} can use captured :button-bindings
   for :variation/cycle, :variation/ratio-mode, :variation/previous-page,
   :variation/next-page and held :variation/record. The projection returns
@@ -1246,6 +1255,8 @@
     (valid! (boolean? (get options key)) "Gesture opt-in must be boolean" {:option key}))
   (when (some? (:parameter-editor options))
     (valid! (ifn? (:parameter-editor options)) "Parameter editor must be callable" {}))
+  (when (some? (:stepped? options))
+    (valid! (ifn? (:stepped? options)) "Stepped predicate must be callable" {}))
   (let [grid (launch/grid options)
         mpe? (= :mpe (:expression-mode options))
         options (cond-> (assoc options ::grid grid)
