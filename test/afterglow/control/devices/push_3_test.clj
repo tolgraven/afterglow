@@ -1,5 +1,6 @@
 (ns afterglow.control.devices.push-3-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [afterglow.control.encoder-feel :as feel]
+            [clojure.test :refer [deftest is testing]]
             [afterglow.control.model :as model]
             [afterglow.control.params :as params]
             [afterglow.control.pages :as pages]
@@ -800,7 +801,7 @@
           (@receive [0xb4 23 127])
           (is (= (assoc before-shift :fine? true) (peek @views)))
           (@receive [0xb2 19 1])
-          (is (= (+ normal (/ 0.01 push/fine-factor)) (level))
+          (is (= (+ normal (/ 0.01 feel/fine-factor)) (level))
               "Shift: 100x finer, as Live, while that is coarser than one 16-bit code")
           (let [fine (level) before-release (peek @views)]
             (is (true? (:fine? before-release)))
@@ -835,14 +836,14 @@
         (@receive [0x92 10 127])
         (@receive [0x92 9 127])
         (@receive [0xb2 19 1])
-        (@receive [0xb2 21 push/stepped-steps])
-        (is (= (+ 0.5 (/ 0.01 push/fine-factor)) (:level (params))))
+        (@receive [0xb2 21 feel/stepped-steps])
+        (is (= (+ 0.5 (/ 0.01 feel/fine-factor)) (:level (params))))
         (is (= 6 (:count (params))))
         (is (= 2 (count (:open (history)))))
         (@receive [0xb0 57 0])
         (@receive [0xb0 49 0])
         (@receive [0xb2 19 1])
-        (is (= (+ 0.5 (/ 0.01 push/fine-factor) 0.01) (:level (params))))
+        (is (= (+ 0.5 (/ 0.01 feel/fine-factor) 0.01) (:level (params))))
         (@receive [0x92 9 0])
         (@receive [0xb2 19 1])
         (is (= {:level 0.5 :count 6} (params)))
@@ -858,7 +859,7 @@
         (@receive [0xb2 19 1])
         (@receive [0x82 9 0])
         (@receive [0xb0 49 0])
-        (is (= (+ 0.5 (/ 0.01 push/fine-factor)) (:level (params))))
+        (is (= (+ 0.5 (/ 0.01 feel/fine-factor)) (:level (params))))
         (is (= [1 1] ((juxt :cursor :position) (history))))
         (is (empty? (:errors (session/snapshot device)))))
       (finally (session/close! device)))))
@@ -1377,7 +1378,7 @@
         (midi! 0x82 0 0)
         (is (= [(touch 4 :position 1) (touch 7 :position 2) (touch 6 :level 0)] (:touched-parameters (view))))
         (is (= (touch 4 :position 1) (:touched-parameter (view))))
-        (doseq [i [4 5]] (midi! 0x92 i 127) (midi! 0xb2 i push/stepped-steps))
+        (doseq [i [4 5]] (midi! 0x92 i 127) (midi! 0xb2 i feel/stepped-steps))
         (is (= 6 (get-in @model [:instances id :params :count])))
         (is (= [0.25 0.625 0.75] (get-in @model [:instances id :params :position])))
         (is (= [(touch 4 :position 1) (touch 7 :position 2) (touch 6 :level 0)] (:touched-parameters (view))))
