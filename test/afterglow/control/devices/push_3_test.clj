@@ -728,7 +728,11 @@
         (@receive [0xb2 21 (- 128 8)])
         (is (= 8 (value)) "a new touch starts its part-turn again")
         (@receive [0xb2 21 (- 128 7)])
-        (is (= 7 (value))))
+        (is (= 7 (value)))
+        (@receive [0xb2 21 63])
+        (is (= 10 (value)) "a wild spin clamps at the top")
+        (@receive [0xb2 21 (- 128 15)])
+        (is (= 9 (value)) "and 15 steps come back one value"))
       (is (empty? (:errors (session/snapshot device))))
       (finally (session/close! device)))))
 

@@ -187,7 +187,8 @@
             instance-id (:selected-instance state)
             compound? (some? (component-parameter model instance-id param component))
             temporary? (and param (:dedicated-modifier-down? state))
-            state (cond-> (update state :touches conj control-id)
+            ;; A new touch starts a stepped value's part-turn again, whatever the last lift did.
+            state (cond-> (update (update state :touches conj control-id) :encoder-remainders dissoc control-id)
                     compound?
                     (assoc-in [:encoder-component-targets control-id] {:instance-id instance-id :param param :component component})
                     (and param (:temporary-encoder-modifier options))
@@ -205,8 +206,8 @@
 (declare turn-parameter*)
 
 (def coarse-steps
-  "Encoder steps across a continuous parameter's whole range when it
-  declares no :step. A Push encoder sends about 210 steps a turn, so a full
+  "Encoder steps across a continuous parameter's whole range when its
+  binding declares no :step (a schema :step is not used for turning). A Push encoder sends about 210 steps a turn, so a full
   sweep is about half a turn; Live's 7-bit Push mapping is near this
   (about 128 steps, unmeasured)."
   100)
@@ -230,7 +231,7 @@
 (defn- stepped? [schema]
   (let [[low high] (:bounds schema)]
     (and (= :integer (:type schema)) (number? low) (number? high)
-         (<= (- (double high) (double low)) stepped-values))))
+         (< (- (double high) (double low)) stepped-values))))
 
 (defn- accumulate
   "[state whole] for delta encoder steps on a stepped target: whole values
@@ -249,7 +250,13 @@
                   (accumulate state (::control-id binding) [instance-id param] delta))]
     (cond
       (and stepped (zero? (second stepped))) {:state (first stepped) :commands []}
-      stepped (recur options (first stepped) model instance-id (dissoc binding ::control-id) (second stepped) false component-sample?)
+      stepped (let [result (turn-parameter* options (first stepped) model instance-id binding (second stepped) false component-sample?)
+                    [low high] (:bounds (:schema numeric))
+                    target (+ (:value numeric) (second stepped))]
+                ;; Turned past a bound: the part-turn starts again, so turning back takes 15 steps.
+                (cond-> result
+                  (and (:state result) (or (< target low) (> target high)))
+                  (assoc-in [:state :encoder-remainders (::control-id binding) :steps] 0)))
       :else (turn-parameter* options state model instance-id binding delta fine? component-sample?))))
 
 (defn- turn-parameter*
@@ -272,8 +279,9 @@
                                       :else (:value custom))
                          (not numeric) (edit/edit (cond-> schema step (assoc :step step)) value delta edit-options)
                          :else (let [coarse (or step (if (= :integer (:type schema)) 1 (/ (- high low) (double coarse-steps))))
+                                     ;; Never finer than a code the rig shows, never coarser than no Shift.
                                      increment (if (and fine? (not= :integer (:type schema)))
-                                                 (max (/ coarse fine-factor) (or (resolution/fine-step bits [low high]) 0.0))
+                                                 (min coarse (max (/ coarse fine-factor) (or (resolution/fine-step bits [low high]) 0.0)))
                                                  coarse)]
                                  (bounded-value schema (+ value (* delta increment)))))
             unchanged? (if component-sample? (== current-value next-value) (= current-value next-value))]
