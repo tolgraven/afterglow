@@ -47,9 +47,13 @@
       (let [end (first (peek samples))
             recent (filterv #(>= (first %) (- end 500.0)) samples)
             tail (if (< (count recent) 3) (subvec samples (- n 3)) recent)
-            p0 (point before)]
-        {:p0 p0 :p1 (point tail) :tail tail :samples samples
-         :noise (Math/sqrt (mean (map (fn [[_ x y]] (let [dx (- x (p0 0)) dy (- y (p0 1))] (+ (* dx dx) (* dy dy)))) before)))}))))
+            p0 (point before) p1 (point tail)
+            noise (Math/sqrt (mean (map (fn [[_ x y]] (let [dx (- x (p0 0)) dy (- y (p0 1))] (+ (* dx dx) (* dy dy)))) before)))
+            drift (reduce max 0.0 (map (fn [[_ x y]] (Math/hypot (- x (p1 0)) (- y (p1 1)))) tail))]
+        ;; The tail's own mean is the move's end, so the tail must be still.
+        (if (> drift (max 2.0 (* 4 noise)))
+          {:problem "The head had not settled when recording stopped"}
+          {:p0 p0 :p1 p1 :tail tail :samples samples :noise noise})))))
 
 ;; Image position as a function of angle
 
@@ -118,12 +122,18 @@
         level (fn [f] (/ (- (position (+ from-deg (* f (- to-deg from-deg)))) g0) (- g1 g0)))
         lo (level edge) hi (level (- 1 edge))
         fraction (fn [[_ x y]] (/ (- (project [x y]) c0) travel))
-        ;; Upward crossings of a level after the send, interpolated.
+        ;; A crossing is only read between frames close in time: across a
+        ;; tracking dropout it would be invented.
+        frame-ms (let [gaps (sort (map - (rest (map first samples)) (map first samples)))]
+                   (nth gaps (quot (count gaps) 2)))
+        max-gap (max 50.0 (* 3 frame-ms))
+        ;; Upward crossings of a level after the send, interpolated; :gap
+        ;; where the frames around one are too far apart.
         upward (fn [level]
                  (keep (fn [[[ta :as a] [tb :as b]]]
                          (let [fa (fraction a) fb (fraction b)]
                            (when (and (> tb sent-at-ms) (< fa level) (>= fb level))
-                             (+ ta (* (- tb ta) (/ (- level fa) (- fb fa)))))))
+                             (if (> (- tb ta) max-gap) :gap (+ ta (* (- tb ta) (/ (- level fa) (- fb fa))))))))
                        (partition 2 1 samples)))]
     (cond
       (< (Math/abs travel) (max 4.0 (* 20 noise))) {:problem "The spot did not move clearly more than its jitter"}
@@ -133,10 +143,12 @@
       ;; crossing of the 5 % level before it, so a jitter spike before the
       ;; move is ignored.
       :else (let [arrival (first (upward hi))
-                  start (last (take-while #(< % (or arrival Double/NEGATIVE_INFINITY)) (upward lo)))]
-              (if (and start arrival (< start arrival))
+                  start (when (number? arrival) (last (take-while #(or (= :gap %) (< % arrival)) (upward lo))))]
+              (if (or (= :gap arrival) (= :gap start))
+                {:problem "Tracking dropped out during the move; keep the spot in view and the room dark"}
+                (if (and start arrival (< start arrival))
                 {:start-ms (- start sent-at-ms) :arrival-ms (- arrival sent-at-ms) :travel-px (Math/abs travel)}
-                {:problem "Could not find the start and end of the move"})))))
+                {:problem "Could not find the start and end of the move"}))))))
 
 ;; Motion model and fit
 
@@ -173,7 +185,9 @@
   few coarse cells are each refined, since speed, acceleration and latency
   trade off and the single best coarse cell can sit in the wrong valley.
   :rate-measured? is false when no move was long enough to reach top speed;
-  :rate is then the peak speed the longest move reached, a lower bound."
+  :rate is then the peak speed the longest move reached, a lower bound.
+  :accel-measured? is false when no crossing fell in an acceleration ramp:
+  acceleration and latency are then not separately known."
   [timed]
   (let [all (fn [vs as] (for [v vs a as] (solve timed v a)))
         best (fn [vs as] (apply min-key :rms-ms (all vs as)))
@@ -182,8 +196,15 @@
         candidates (take 8 (sort-by :rms-ms (all (log-grid 5 2000 70) (log-grid 20 50000 70))))
         fit (apply min-key :rms-ms (map #(-> % (refine 1.15) (refine 1.02) (refine 1.003)) candidates))
         longest (apply max (map :degrees timed))
-        measured? (>= longest (* 1.2 (/ (* (:rate fit) (:rate fit)) (:accel fit))))]
-    (cond-> (assoc fit :steps (count timed) :rate-measured? measured?)
+        measured? (>= longest (* 1.2 (/ (* (:rate fit) (:rate fit)) (:accel fit))))
+        ;; When every crossing falls in the cruise, only latency + v/2a is
+        ;; observed: halving or doubling the acceleration then fits about as
+        ;; well, and neither it nor the latency is known on its own.
+        at-accel (fn [a] (let [{v :rate} (best (log-grid (/ (:rate fit) 1.5) (* (:rate fit) 1.5) 41) [a])]
+                           (best (log-grid (/ v 1.03) (* v 1.03) 41) [a])))
+        rivals (map #(:rms-ms (at-accel (* % (:accel fit)))) [0.5 2.0])
+        accel-measured? (every? #(> (- % (:rms-ms fit)) (max 1.0 (* 0.25 (:rms-ms fit)))) rivals)]
+    (cond-> (assoc fit :steps (count timed) :rate-measured? measured? :accel-measured? accel-measured?)
       (not measured?) (assoc :rate (min (:rate fit) (Math/sqrt (* (:accel fit) longest)))))))
 
 (defn fit
@@ -192,6 +213,7 @@
   :latency-ms}, with :skipped-axes for an axis measured at only one move size,
   or {:problems [{:id|:axis :problem}]}."
   [observations]
+  ;; :latency-ms is left out when no axis's acceleration was measured.
   (let [read (for [{:keys [id samples sent-at-ms] :as o} observations]
                (merge (select-keys o [:id :axis :from-deg :to-deg :sent-at-ms])
                       {:degrees (Math/abs (- (double (:to-deg o)) (double (:from-deg o))))}
@@ -216,5 +238,7 @@
                        {:axis axis :problem (format "Timing scatter %.0f ms is too large to trust" (:rms-ms f))}))]
         (if (seq bad)
           {:problems bad}
-          (cond-> {:axes fits :latency-ms (mean (map :latency-ms (vals fits)))}
+          (cond-> {:axes fits}
+            ;; Latency is only known where acceleration was.
+            (some :accel-measured? (vals fits)) (assoc :latency-ms (mean (keep #(when (:accel-measured? %) (:latency-ms %)) (vals fits))))
             (seq skipped) (assoc :skipped-axes skipped)))))))

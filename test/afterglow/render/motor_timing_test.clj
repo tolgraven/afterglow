@@ -58,6 +58,7 @@
         (is (< (Math/abs (- latency-ms 45)) 6) (str latency-ms))
         (doseq [axis [:pan :tilt] :let [{:keys [rate accel rms-ms rate-measured?]} (axes axis)]]
           (is rate-measured?)
+          (is (:accel-measured? (axes axis)))
           (is (close? (get-in truth [axis :rate]) rate 0.05) (str axis " rate " rate))
           (is (close? (get-in truth [axis :accel]) accel 0.15) (str axis " accel " accel))
           (is (< rms-ms 10) (str axis " rms " rms-ms)))))))
@@ -89,8 +90,26 @@
       (is (close? 1000 accel 0.03) (str accel))
       (is (< (Math/abs (- latency-ms 45)) 2) (str latency-ms))
       (is (< rms-ms 1) (str rms-ms))))
+  (testing "crossings all in the cruise cannot tell acceleration from latency"
+    (let [fit (mt/fit-axis [(exact 90 120 10000 45) (exact 180 120 10000 45)])]
+      (is (false? (:accel-measured? fit)) (pr-str fit))
+      (is (close? 120 (:rate fit) 0.01) "the speed still is")))
   (testing "short moves never reach top speed: the rate is the peak they did reach"
     (let [{:keys [rate accel rate-measured?]} (mt/fit-axis [(exact 5 120 500 45) (exact 10 120 500 45)])]
       (is (false? rate-measured?))
       (is (<= rate 120) (str "a lower bound, not " rate))
       (is (close? (Math/sqrt (* accel 10)) rate 1e-9)))))
+
+(defn- clip
+  "An observation's samples, keeping only those for which keep? is true of
+  the time since the send."
+  [o keep?] (update o :samples (partial filterv (fn [[t]] (keep? (- t (:sent-at-ms o)))))))
+
+(deftest recordings-that-miss-part-of-the-move-are-refused
+  (let [obs (sweeps linear :pan [30 90])]
+    (testing "a recording that stops mid-move"
+      (let [stopped (update obs 2 clip #(< % 500))]
+        (is (= [{:id 2 :problem "The head had not settled when recording stopped"}] (:problems (mt/fit stopped))))))
+    (testing "tracking lost during the move"
+      (let [dropped (update obs 2 clip #(or (< % 50) (> % 900)))]
+        (is (re-find #"Tracking dropped out" (str (:problems (mt/fit dropped)))))))))
