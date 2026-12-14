@@ -97,6 +97,13 @@
              :failed? (boolean (:failure @state))}
       (and (map? wire) (:timing wire)) (assoc :usb (:timing wire)))))
 
+(defn delivery
+  "Frames sent so far and the target refresh of an open or closed sink handle:
+  {:frames n :target-hz hz}. Cheap enough to read on every status check, unlike
+  refresh-receipt, which summarises the sample history."
+  [{:keys [state target-hz]}]
+  {:frames (or (:frames (:stats @state)) 0) :target-hz target-hz})
+
 (defn sink
   "Choose :bus and :address from usb/locations, or inject a replay backend.
   One transport owner resends the latest packed frame on a fixed grid of
@@ -106,7 +113,8 @@
   closes the native handle. Optional :render-with-receipt! takes a completion
   callback invoked only after both writes for that frame succeed. A newer
   frame replaces any packed frame waiting for transfer and its receipt.
-  refresh-receipt reports the measured rate and transfer times. Until the
+  refresh-receipt reports the measured rate and transfer times; :delivery!
+  (delivery) only the frame count and target rate. Until the
   first image arrives the sink sends black frames, so the firmware screen is
   replaced as soon as the display opens; :blank? false sends nothing until then.
   :model :push-2 drives a Push 2's display instead: same frame format and
@@ -146,4 +154,5 @@
                   (catch Throwable e (locking lock (stop! handle)) (throw e)))))
      :render! (fn [handle image] (render! handle image nil))
      :render-with-receipt! render!
+     :delivery! delivery
      :close! (fn [{:keys [lock] :as handle}] (locking lock (stop! handle)))}))

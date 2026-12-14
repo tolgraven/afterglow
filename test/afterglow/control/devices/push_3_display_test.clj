@@ -197,6 +197,8 @@
     (@refresh)
     (let [receipt (display/refresh-receipt handle)]
       (is (= 5 (:frames receipt)))
+      (is (= {:frames 5 :target-hz nil} ((:delivery! sink) handle))
+          "delivery reads the frame count without the sample history")
       (is (= (* 5 (+ 16 screen/payload-length)) (:bytes receipt)))
       (is (nil? (:target-hz receipt)) "an injected schedule owns its cadence")
       (is (= {:context :reused :open-ms 3.0} (:usb receipt)))
