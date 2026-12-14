@@ -1804,10 +1804,10 @@
     (fixture/ready! h)
     (try
       (let [id (launch! h 37)]
-        (dotimes [_ 2] (receive! h [0xb0 72 1]))
-        (is (empty? @inputs) "2 steps stay in place")
+        (dotimes [_ 3] (receive! h [0xb0 72 1]))
+        (is (empty? @inputs) "3 steps stay in place")
         (receive! h [0xb0 72 1])
-        (is (= [1] @inputs) "the 3rd moves one place")
+        (is (= [1] @inputs) "the 4th moves one place")
         (is (= 0.625 (:level (values h id))))
         (dotimes [_ 14] (receive! h [0xb0 73 1]))
         (is (= 2 (:count (values h id))) "a short range without a count keeps 15 steps")

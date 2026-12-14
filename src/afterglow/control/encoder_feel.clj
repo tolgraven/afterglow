@@ -32,19 +32,20 @@
   32)
 
 (def stepped-range-steps
-  "Encoder steps across a whole stepped list at most, about two and a third
-  turns: a list of up to stepped-values values keeps stepped-steps per
-  value, a longer one (130 free beat ratios) takes fewer per value, never
-  fewer than one, so its ends stay a couple of turns apart, not nine."
+  "Encoder steps a long stepped list shares, about two and a third turns: a
+  list of up to stepped-values values (and a few more, rounding up) keeps
+  stepped-steps per value, a longer one (130 free beat ratios) takes fewer
+  per value, never fewer than one, so its ends stay a few turns apart, not
+  nine."
   (* stepped-steps stepped-values))
 
 (defn steps-per-value
   "Encoder steps per value of a stepped list of `places` values (nil when
-  the host cannot count them): stepped-steps up to stepped-values values,
-  then stepped-range-steps shared between them."
+  the host cannot count them): stepped-range-steps shared between them,
+  rounded up, at most stepped-steps."
   [places]
-  (if (and (integer? places) (> places stepped-values))
-    (max 1 (quot stepped-range-steps places))
+  (if (and (integer? places) (pos? places))
+    (min stepped-steps (long (Math/ceil (/ stepped-range-steps (double places)))))
     stepped-steps))
 
 (defn value-steps

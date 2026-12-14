@@ -769,10 +769,10 @@
       (finally (session/close! device)))))
 
 (deftest a-long-list-takes-fewer-steps-per-place
-  (testing "the shared rule: a list keeps 15 steps per place up to 32 places, then about 2.3 turns in all"
-    (is (= 15 (feel/steps-per-value nil) (feel/steps-per-value 2) (feel/steps-per-value 32)))
-    (is (= 14 (feel/steps-per-value 33)))
-    (is (= 3 (feel/steps-per-value 130)))
+  (testing "the shared rule: a list keeps 15 steps per place up to 34 places, then about 2.3 turns in all"
+    (is (= 15 (feel/steps-per-value nil) (feel/steps-per-value 2) (feel/steps-per-value 32) (feel/steps-per-value 34)))
+    (is (= 14 (feel/steps-per-value 35)))
+    (is (= 4 (feel/steps-per-value 130)))
     (is (= 1 (feel/steps-per-value 5000))))
   (let [inputs (atom [])
         counts (atom [])
@@ -790,15 +790,15 @@
       (@receive [0x93 12 100])
       (let [instance (first (keys (:instances @show)))
             level #(get-in @show [:instances instance :params :level])]
-        (dotimes [_ 2] (@receive [0xb2 19 1]))
-        (is (= 0.5 (level)) "2 steps stay in place")
+        (dotimes [_ 3] (@receive [0xb2 19 1]))
+        (is (= 0.5 (level)) "3 steps stay in place")
         (@receive [0xb2 19 1])
-        (is (= 0.625 (level)) "the 3rd moves one place")
+        (is (= 0.625 (level)) "the 4th moves one place")
         (is (= [1] @inputs))
-        (@receive [0xb2 19 7])
-        (is (= 0.875 (level)) "7 more move two and keep one")
-        (@receive [0xb2 19 (- 128 4)])
-        (is (= 0.75 (level)) "the kept step and 4 back make one place back")
+        (@receive [0xb2 19 9])
+        (is (= 0.875 (level)) "9 more move two and keep one")
+        (@receive [0xb2 19 (- 128 5)])
+        (is (= 0.75 (level)) "the kept step and 5 back make one place back")
         (is (= [true :held :level :number] (first @counts)) "the host counts with the model, instance, param and schema"))
       (is (thrown? clojure.lang.ExceptionInfo (harness {:value-count 3})))
       (is (empty? (:errors (session/snapshot device))))
