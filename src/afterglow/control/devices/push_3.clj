@@ -252,18 +252,21 @@
   (let [numeric (when (zero? (or component 0)) (numeric-parameter model instance-id param))
         stepped (when (and numeric (not step) (stepped? options (:schema numeric)) (::control-id binding))
                   (accumulate state (::control-id binding) [instance-id param] delta))]
-    (cond
-      (and stepped (zero? (second stepped))) {:state (first stepped) :commands []}
-      stepped (let [result (turn-parameter* options (first stepped) model instance-id binding (second stepped) false component-sample?)
-                    [low high] (:bounds (:schema numeric))
-                    target (+ (:value numeric) (second stepped))]
-                ;; Turned past a bound (or held there: no change): the part-turn starts
-                ;; again, so turning back takes 15 steps.
-                (cond-> result
-                  (and (:state result) (or (empty? (:commands result))
-                                           (and (number? low) (< target low)) (and (number? high) (> target high))))
-                  (assoc-in [:state :encoder-remainders (::control-id binding) :steps] 0)))
-      :else (turn-parameter* options state model instance-id binding delta fine? component-sample?))))
+    (if stepped
+      (let [[low high] (:bounds (:schema numeric))
+            result (if (zero? (second stepped))
+                     {:state (first stepped) :commands []}
+                     (turn-parameter* options (first stepped) model instance-id binding (second stepped) false component-sample?))
+            value (or (some #(when (= :param/set (:op %)) (:value %)) (:commands result)) (:value numeric))
+            steps (get-in result [:state :encoder-remainders (::control-id binding) :steps] 0)]
+        ;; A part-turn pushing past the bound the value now rests on starts
+        ;; again, so turning back always takes 15 steps. The value is compared,
+        ;; not value + whole: a host's places need not be one unit apart.
+        (cond-> result
+          (and (:state result) (number? value)
+               (or (and (number? high) (>= value high) (pos? steps)) (and (number? low) (<= value low) (neg? steps))))
+          (assoc-in [:state :encoder-remainders (::control-id binding) :steps] 0)))
+      (turn-parameter* options state model instance-id binding delta fine? component-sample?))))
 
 (defn- turn-parameter*
   [{:keys [parameter-editor]} state model instance-id {:keys [param step component]} delta fine? component-sample?]

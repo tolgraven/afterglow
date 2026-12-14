@@ -758,7 +758,12 @@
         (@receive [0xb2 19 63])
         (is (= 1.0 (level)) "a wild spin stops at the editor's bound")
         (@receive [0xb2 19 (- 128 15)])
-        (is (= 0.75 (level)) "and 15 steps come back one place"))
+        (is (= 0.75 (level)) "and 15 steps come back one place")
+        (@receive [0xb2 19 63])
+        (dotimes [_ 10] (@receive [0xb2 19 1]))
+        (is (= 1.0 (level)))
+        (@receive [0xb2 19 (- 128 15)])
+        (is (= 0.75 (level)) "a part-turn pushed against the bound is not kept"))
       (is (thrown? clojure.lang.ExceptionInfo (harness {:stepped? 3})))
       (finally (session/close! device)))))
 
