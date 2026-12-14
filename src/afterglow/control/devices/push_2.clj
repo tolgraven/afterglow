@@ -10,6 +10,7 @@
             [afterglow.control.views :as views]
             [afterglow.control.display :as display]
             [afterglow.control.devices.encoder-gesture :as encoder-gesture]
+            [afterglow.control.encoder-feel :as feel]
             [afterglow.control.devices.active-cue-grid :as active-grid]
             [afterglow.control.devices.held-pad-overlay :as held-overlay]
             [afterglow.control.devices.expressive :as expressive]
@@ -154,7 +155,18 @@
                            (parameter-edit/patch-step (:shift-patch state) model instance param))
             options {:mode mode :component component :fine? (:shift? state) :dmx-bits bits}
             edit (when parameter-editor (parameter-editor model instance param value options))
-            next-value (if edit (:value edit) (parameter-edit/edit schema current value options))]
+            [low high :as bounds] (:bounds schema)
+            next-value (cond
+                         edit (:value edit)
+                         ;; Shift as Live: 100x finer, never finer than a patched code (encoder-feel).
+                         (and (:shift? state) (= mode :relative) (= :number (:type schema)) (number? current)
+                              (number? low) (number? high) (zero? (or component 0)))
+                         (let [declared (:step schema)
+                               coarse (if (and (params/finite-number? declared) (pos? declared))
+                                        declared
+                                        (/ (- high low) (double feel/coarse-steps)))]
+                           (bindings/clamp (+ current (* value (feel/fine-increment coarse bits bounds))) bounds))
+                         :else (parameter-edit/edit schema current value options))]
         {:state (cond-> state cache (assoc :shift-patch cache)) :commands (if (= current next-value) []
                                     [{:op :param/set :instance-id instance-id :param param :value next-value}])})
       {:state state})))
@@ -176,7 +188,9 @@
         temporary? (= :temporary (or captured-mode mode))
         state (cond-> state
                 (and (< note 8) mode (nil? captured-mode)) (assoc-in [:encoder-touch-modes note] mode)
-                (contains? (:temporary-release-tails state) note) (update :temporary-release-tails dissoc note))]
+                (contains? (:temporary-release-tails state) note) (update :temporary-release-tails dissoc note)
+                ;; A new touch starts a stepped value's part-turn again.
+                true (feel/forget (encoder-control-id note)))]
     (if-let [selection (case note
                          8 {:target :master :encoder note}
                          9 {:target :tempo :encoder note}
@@ -203,7 +217,8 @@
         touched? (contains? (:touches state) note)
         time-ms (:time-ms envelope)
         state (cond-> (-> state (update :touches dissoc note)
-                          (update :touch-order #(vec (remove #{note} %))))
+                          (update :touch-order #(vec (remove #{note} %)))
+                          (feel/forget (encoder-control-id note)))
                 mode (update :encoder-touch-modes dissoc note)
                 (= :temporary mode) (encoder-gesture/start-temporary-tail note time-ms))]
     (encoder-gesture/release state (encoder-control-id note) time-ms touched?)))
@@ -411,17 +426,47 @@
                     temporary? (assoc :component (get-in state [:components [instance-id param]] component)))]
     (encoder-gesture/edit state gesture #(edit-parameter parameter-editor state model selection value mode))))
 
-(defn- encoder [parameter-editor state event model envelope]
+(defn- turn
+  "(edit state delta) for a relative turn on selection, a stepped parameter
+  (encoder-feel) taking 15 encoder steps per whole value given to edit."
+  [options state model {:keys [instance-id param component]} control-id delta edit]
+  (let [instance (get-in model [:instances instance-id])
+        schema (get-in instance [:definition :params param])
+        value (get-in instance [:params param])]
+    (if (and (#{:number :integer} (:type schema)) (number? value) (zero? (or component 0))
+             (feel/stepped? options schema))
+      (let [[state whole] (feel/accumulate state control-id [instance-id param] delta)
+            ;; A whole value is no fine edit: Shift stays out of it, as on Push 3.
+            result (if (zero? whole)
+                     {:state state :commands []}
+                     (update (edit (assoc state :shift? false) whole) :state assoc :shift? (:shift? state)))
+            ;; A gesture's edit arrives as its sample.
+            next-value (some #(when (#{:param/set :gesture/sample} (:op %)) (:value %)) (:commands result))
+            ;; Not taken (a gesture still pending, or held at a bound): the whole goes
+            ;; back to the part-turn; settle drops it again at a bound.
+            result (cond-> result
+                     (and (not (zero? whole)) (empty? (:commands result)))
+                     ;; At most two values wait, so a long wait never lands as one big jump.
+                     (update-in [:state :encoder-remainders control-id :steps]
+                                #(let [cap (* 2 feel/stepped-steps)]
+                                   (max (- cap) (min cap (+ (or % 0) (* whole feel/stepped-steps)))))))]
+        (feel/settle result control-id (or next-value value) (:bounds schema)))
+      (edit state delta))))
+
+(defn- encoder [options parameter-editor state event model envelope]
   (let [note (- (:controller event) 71)
         control-id (encoder-control-id note)
         gesture (encoder-gesture/active state control-id)
         delta (codec/signed-encoder (:raw-value event))]
     (cond
-      gesture (edit-encoder-gesture parameter-editor state model gesture delta :relative)
+      gesture (turn options state model gesture control-id delta
+                    #(edit-encoder-gesture parameter-editor %1 model gesture %2 :relative))
       (= :temporary (get-in state [:encoder-touch-modes note])) {:state state}
       (contains? (:temporary-release-tails state) note) {:state state}
       (encoder-gesture/after-release? state control-id (:time-ms envelope)) {:state state}
-      :else (edit-parameter parameter-editor state model (parameter-at state model note) delta :relative))))
+      :else (let [selection (parameter-at state model note)]
+              (turn options state model selection control-id delta
+                    #(edit-parameter parameter-editor %1 model selection %2 :relative))))))
 
 (defn- edit-touch-strip [parameter-editor state model value]
   (if-let [target (system-touch state)]
@@ -508,7 +553,7 @@
     (= :note-off (:type event)) (release-pad state (:note event) envelope)
     (= :poly-pressure (:type event)) (pressure-pad options state event model)
     (and (= :control-change (:type event)) (<= 71 (:controller event) 78))
-    (encoder parameter-editor state event model envelope)
+    (encoder options parameter-editor state event model envelope)
     (and (= :control-change (:type event)) (= 79 (:controller event)))
     (edit-system state model :master (codec/signed-encoder (:raw-value event)) :relative)
     (and (= :control-change (:type event)) (= 15 (:controller event)))
@@ -812,7 +857,7 @@
 
 (defn- stop [device-id state _model envelope disconnected?]
   {:state (cond-> (assoc (dissoc (targets/clear-selection state) :grid-selection :grid-presses
-                                :encoder-gestures :encoder-releases :encoder-touch-modes
+                                :encoder-gestures :encoder-releases :encoder-touch-modes :encoder-remainders
                                 :temporary-release-tails :temporary-release-time-ms
                                 :pad-overlay :pad-overlay-pressed :pad-overlay-clearing?
                                 :pad-overlay-projection :pad-overlay-presented :pad-overlay-host-button-down?
@@ -906,6 +951,10 @@
   Optional :parameter-editor takes model, instance, parameter, input and edit
   options. Return {:value v} to use a host-specific exact representation through
   the normal parameter and gesture dispatch, or nil to use Afterglow typed editing.
+  Encoders turn as Live's Push script does (afterglow.control.encoder-feel):
+  short integer ranges take 15 steps per value, Shift is 100x finer but never
+  finer than a patched DMX code. Optional :stepped? takes a parameter schema;
+  true steps that number the same way, whole inputs going to :parameter-editor.
   Optional :encoder-overlay {:input f :project f :reset f} lets a host take
   encoders, touches and buttons. :input takes the overlay state, a decoded event,
   the committed model and {:shift? :touched}, where :touched is the set of track
@@ -930,6 +979,8 @@
   (when-let [empty-pad (:empty-pad options)]
     (when-not (and (map? empty-pad) (seq empty-pad) (every? #{:color :press :page} (keys empty-pad)) (every? fn? (vals empty-pad)))
       (throw (ex-info "Push 2 :empty-pad takes :color, :press and :page functions" {}))))
+  (when (and (some? (:stepped? options)) (not (ifn? (:stepped? options))))
+    (throw (ex-info "Push 2 :stepped? must be callable" {})))
   (when-not (and (number? timeout-ms) (pos? timeout-ms)
                  (integer? led-batch-size) (<= 1 led-batch-size 16))
     (throw (ex-info "Invalid Push 2 timeout/batch size" {})))

@@ -695,14 +695,14 @@
         (is (= 0.27 (:speed (values h id))))
         (receive! h [0xb0 49 127])
         (receive! h [0xb0 71 10])
-        (is (= 0.51 (:level (values h id))))
+        (is (= 0.501 (:level (values h id))))
         (receive! h [0x80 1 0])
-        (is (= {:level 0.51 :speed 0.25} (values h id)))
+        (is (= {:level 0.501 :speed 0.25} (values h id)))
         (is (= #{[:instance-param id :level]} (set (keys (:open (history))))))
         (is (= [0 0] ((juxt :cursor :position) (history))))
         (receive! h [0x80 0 0])
         (is (= [1 1] ((juxt :cursor :position) (history))))
-        (is (= {:level 0.51 :speed 0.25} (values h id)))
+        (is (= {:level 0.501 :speed 0.25} (values h id)))
         (is (empty? (:open (history))))
         (let [commands (rest (admitted-commands h))
               [ordinary temporary & _] commands]
@@ -729,7 +729,7 @@
         (receive! h [0xb0 71 1])
         (receive! h [0x80 0 0])
         (receive! h [0xb0 49 0])
-        (is (= 0.501 (:level (values h id))))
+        (is (= 0.5001 (:level (values h id))) "Shift is 100x finer, as Live")
         (is (= [:cue/launch :gesture/begin :gesture/sample :gesture/cancel
                 :gesture/begin :gesture/sample :gesture/end]
                (mapv :op (admitted-commands h))))
@@ -1309,7 +1309,8 @@
         (is (= (subvec order 0 8) (mapv :id (:parameters (view h)))))
         (receive! h [0xb0 71 1])
         (receive! h [0xb0 72 10])
-        (receive! h [0xb0 73 3])
+        ;; A short integer range takes 15 steps per value, as Live.
+        (receive! h [0xb0 73 45])
         (receive! h [0xb0 74 1])
         (is (= {:enabled true :level 0.6 :count 5 :wave saw}
                (select-keys (values h id) [:enabled :level :count :wave])))
@@ -1411,7 +1412,7 @@
         (is (= :level (get-in (view h) [:touched-parameter :param])))
         (receive! h [0xb0 49 127])
         (receive! h [0xb0 72 10])
-        (is (= 0.51 (:level (values h second-id))))
+        (is (= 0.501 (:level (values h second-id))) "Shift is 100x finer, as Live")
         ;; Simulate an external human ending this exact instance through the model.
         (let [show @(:show h)]
           (reset! (:show h) (:model (model/apply-command show {:command-id "external-remove"
@@ -1751,6 +1752,69 @@
         (is (= {:mode :pages :parameter-view :history} (get-in @(:show h) [:settings :controllers :push-display]))))
       (finally (finish! h)))))
 
+(deftest encoders-step-short-ranges-and-host-marked-numbers-like-live
+  (let [inputs (atom [])
+        h (fixture/harness {:profile (push/profile {:stepped? #(= :number (:type %))
+                                                    :parameter-editor (fn [_ instance param input _]
+                                                                        (when (= :level param)
+                                                                          (swap! inputs conj input)
+                                                                          {:value (min 1.0 (+ (get-in instance [:params param]) (* 0.25 input)))}))})})]
+    (swap! (:show h) assoc-in [:registry :effects :wash :params] schemas)
+    (swap! (:show h) assoc-in [:registry :effects :wash :param-order] order)
+    (fixture/ready! h)
+    (try
+      (let [id (launch! h 37)]
+        (testing "a short integer range"
+          (dotimes [_ 14] (receive! h [0xb0 73 1]))
+          (is (= 2 (:count (values h id))) "14 steps stay on the value")
+          (receive! h [0xb0 73 1])
+          (is (= 3 (:count (values h id))) "the 15th moves it")
+          (receive! h [0x90 2 127])
+          (dotimes [_ 14] (receive! h [0xb0 73 127]))
+          (receive! h [0x80 2 0])
+          (receive! h [0x90 2 127])
+          (receive! h [0xb0 73 127])
+          (is (= 3 (:count (values h id))) "a new touch starts the part-turn again")
+          (receive! h [0x80 2 0]))
+        (testing "a number the host marks"
+          (dotimes [_ 14] (receive! h [0xb0 72 1]))
+          (is (empty? @inputs))
+          (receive! h [0xb0 72 1])
+          (is (= [1] @inputs) "the editor gets one whole input")
+          (is (= 0.75 (:level (values h id))))
+          (receive! h [0xb0 72 63])
+          (dotimes [_ 10] (receive! h [0xb0 72 1]))
+          (is (= 1.0 (:level (values h id))))
+          (receive! h [0xb0 72 (- 128 15)])
+          (is (= 0.75 (:level (values h id))) "a part-turn against the bound is not kept")))
+      (is (thrown? clojure.lang.ExceptionInfo (push/profile {:stepped? 3})))
+      (finally (finish! h)))))
+
+(deftest a-touched-encoder-drops-its-part-turn-at-a-bound-and-ignores-shift
+  (let [{:keys [show] :as h} (fixture/harness {:profile (push/profile {:operator-gestures? true
+                                                                       :stepped? #(= :number (:type %))})}
+                                              push-operator)]
+    (swap! show assoc-in [:registry :effects :wash :params] schemas)
+    (swap! show assoc-in [:registry :effects :wash :param-order] order)
+    (fixture/ready! h)
+    (try
+      (let [id (launch! h 37)]
+        (receive! h [0x90 2 127])
+        (dotimes [_ 13] (receive! h [0xb0 73 15]))
+        (is (= 15 (:count (values h id))))
+        (receive! h [0xb0 73 20])
+        (is (= 16 (:count (values h id))) "a turn past the top stops there")
+        (receive! h [0xb0 73 (- 128 15)])
+        (is (= 15 (:count (values h id))) "and 15 steps come back, through the gesture's sample")
+        (receive! h [0x80 2 0])
+        (receive! h [0xb0 49 127])
+        (receive! h [0x90 1 127])
+        (dotimes [_ 15] (receive! h [0xb0 72 1]))
+        (is (= 0.51 (:level (values h id))) "Shift leaves a stepped value's whole step alone")
+        (receive! h [0x80 1 0])
+        (receive! h [0xb0 49 0]))
+      (finally (finish! h)))))
+
 (deftest shift-encoder-follows-the-selected-pan-channel
   (let [coarse {:id :spot :universe 1 :address 1 :channels {:pan 1}}
         fine {:id "spot" :universe 1 :address 2 :channels {:pan [1 2]}}]
@@ -1759,7 +1823,8 @@
         (try
           (swap! (:show h) assoc :rig {:fixtures rig})
           (swap! (:show h) assoc-in [:registry :effects :wash :outputs] {:pan {:op :param :key :level}})
-          (doseq [[target expected] [[:spot [1 0 0]] ["spot" [0 0 1]]]]
+          ;; One code of an 8-bit patch; 16-bit stops at 1/100 of the normal step (about 7 codes).
+          (doseq [[target expected] [[:spot [1 0 0]] ["spot" [0 0 7]]]]
             (swap! (:show h) assoc-in [:registry :effects :wash :targets] [target])
             (let [id (launch! h 36)]
               (receive! h [0xb0 49 127])

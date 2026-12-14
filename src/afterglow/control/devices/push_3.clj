@@ -18,7 +18,7 @@
             [afterglow.control.pages :as pages]
             [afterglow.control.params :as params]
             [afterglow.control.parameter-edit :as edit]
-            [afterglow.control.resolution :as resolution]
+            [afterglow.control.encoder-feel :as feel]
             [afterglow.control.views :as views]))
 
 (def capabilities
@@ -205,67 +205,18 @@
 
 (declare turn-parameter*)
 
-(def coarse-steps
-  "Encoder steps across a continuous parameter's whole range when its
-  binding declares no :step (a schema :step is not used for turning). A Push encoder sends about 210 steps a turn, so a full
-  sweep is about half a turn; Live's 7-bit Push mapping is near this
-  (about 128 steps, unmeasured)."
-  100)
-
-(def fine-factor
-  "Shift makes a continuous edit this many times finer, as Live's Push
-  script (FINE_GRAINED_CONTINUOUS_MAPPING_SENSITIVITY 0.01), but never finer
-  than one DMX code of the patch: finer changes nothing on the rig."
-  100)
-
-(def stepped-steps
-  "Encoder steps per value of a stepped parameter, as Live's Push script
-  (QUANTIZED_MAPPING_SENSITIVITY 1/15). Each encoder keeps its remainder."
-  15)
-
-(def stepped-values
-  "An integer parameter with at most this many values steps like an option
-  list; a wider one turns as a continuous one."
-  32)
-
-(defn- stepped?
-  "True for a short integer range, or a schema the host's :stepped? marks
-  (a musical number its :parameter-editor moves one place per whole value)."
-  [options schema]
-  (let [[low high] (:bounds schema)]
-    (or (and (= :integer (:type schema)) (number? low) (number? high)
-             (< (- (double high) (double low)) stepped-values))
-        (boolean (when-let [host (:stepped? options)] (host schema))))))
-
-(defn- accumulate
-  "[state whole] for delta encoder steps on a stepped target: whole values
-  to move now, the rest kept per encoder while it stays on that target."
-  [state control-id target delta]
-  (let [{previous :target steps :steps} (get-in state [:encoder-remainders control-id])
-        ;; Whole encoder steps, so 15 single steps make exactly one value.
-        total (+ (if (= previous target) (or steps 0) 0) (long delta))
-        whole (quot total stepped-steps)]
-    [(assoc-in state [:encoder-remainders control-id] {:target target :steps (rem total stepped-steps)}) whole]))
-
 (defn- turn-parameter
   [options state model instance-id {:keys [param step component] :as binding} delta fine? component-sample?]
   (let [numeric (when (zero? (or component 0)) (numeric-parameter model instance-id param))
-        stepped (when (and numeric (not step) (stepped? options (:schema numeric)) (::control-id binding))
-                  (accumulate state (::control-id binding) [instance-id param] delta))]
+        stepped (when (and numeric (not step) (feel/stepped? options (:schema numeric)) (::control-id binding))
+                  (feel/accumulate state (::control-id binding) [instance-id param] delta))]
     (if stepped
-      (let [[low high] (:bounds (:schema numeric))
-            result (if (zero? (second stepped))
+      (let [result (if (zero? (second stepped))
                      {:state (first stepped) :commands []}
-                     (turn-parameter* options (first stepped) model instance-id binding (second stepped) false component-sample?))
-            value (or (some #(when (= :param/set (:op %)) (:value %)) (:commands result)) (:value numeric))
-            steps (get-in result [:state :encoder-remainders (::control-id binding) :steps] 0)]
-        ;; A part-turn pushing past the bound the value now rests on starts
-        ;; again, so turning back always takes 15 steps. The value is compared,
-        ;; not value + whole: a host's places need not be one unit apart.
-        (cond-> result
-          (and (:state result) (number? value)
-               (or (and (number? high) (>= value high) (pos? steps)) (and (number? low) (<= value low) (neg? steps))))
-          (assoc-in [:state :encoder-remainders (::control-id binding) :steps] 0)))
+                     (turn-parameter* options (first stepped) model instance-id binding (second stepped) false component-sample?))]
+        (feel/settle result (::control-id binding)
+                     (or (some #(when (= :param/set (:op %)) (:value %)) (:commands result)) (:value numeric))
+                     (:bounds (:schema numeric))))
       (turn-parameter* options state model instance-id binding delta fine? component-sample?))))
 
 (defn- turn-parameter*
@@ -287,10 +238,10 @@
                                       numeric (bounded-value schema (:value custom))
                                       :else (:value custom))
                          (not numeric) (edit/edit (cond-> schema step (assoc :step step)) value delta edit-options)
-                         :else (let [coarse (or step (if (= :integer (:type schema)) 1 (/ (- high low) (double coarse-steps))))
+                         :else (let [coarse (or step (if (= :integer (:type schema)) 1 (/ (- high low) (double feel/coarse-steps))))
                                      ;; Never finer than a code the rig shows, never coarser than no Shift.
                                      increment (if (and fine? (not= :integer (:type schema)))
-                                                 (min coarse (max (/ coarse fine-factor) (or (resolution/fine-step bits [low high]) 0.0)))
+                                                 (feel/fine-increment coarse bits [low high])
                                                  coarse)]
                                  (bounded-value schema (+ value (* delta increment)))))
             unchanged? (if component-sample? (== current-value next-value) (= current-value next-value))]
