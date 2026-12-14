@@ -62,6 +62,14 @@
             (throw (ex-info "Push 2 :empty-pad :press must return a sequence of command maps" {:result commands})))
           (seq commands))))))
 
+(defn- empty-pad-page
+  "The page the host's :empty-pad :page shows for a press on a pad with no
+  cue, or nil."
+  [options state model note]
+  (when-let [page (get-in options [:empty-pad :page])]
+    (when-let [position (page-position state note)]
+      (page model (:page-id state) position))))
+
 (defn- empty-pad-color
   "The host's colour for a pad with no cue: 0-255 [r g b], or dark when it
   gives none, a malformed one or throws (feedback must keep running)."
@@ -366,10 +374,13 @@
                   grid (assoc-in [:grid-presses note] (:command-id envelope)))
          :commands [{:op :cue/launch :cue-id (:id cue)
                      :pad-note note :launch launch-data}]}))
-    ;; A host may put something else on pads with no cue (tolglow's racks).
+    ;; A host may put something else on pads with no cue (Glow's racks and jump pads).
     (if-let [commands (empty-pad-press options state model (:note event))]
       {:state state :commands (vec commands)}
-      {:state state})))
+      (if-let [page-id (empty-pad-page options state model (:note event))]
+        ;; Shown from its first pad, every pad repainted, the Pages display following it.
+        {:state (-> state (assoc :page-id page-id :origin [0 0] :last-leds {}) (dissoc :page-bank))}
+        {:state state}))))
 
 (defn- release-pad [state note envelope]
   (let [state (cond-> (-> state (update :pressed-pads disj note) (update :pad-instances dissoc note))
@@ -883,12 +894,14 @@
   and :held-targets keyed by track encoder index. Open with :state and a
   :hold-encoder from those targets. The held overlay closes on lift. Its next
   toggle and pad choices wait for presented feedback.
-  Optional :empty-pad {:color f :press f} lights and plays pads where the page
-  has no cue: (color model page-id [x y]) returns 0-255 [r g b] or nil (dark),
-  (press model page-id [x y]) a vector of commands a pad press sends, or nil.
+  Optional :empty-pad {:color f :press f :page f} lights and plays pads where
+  the page has no cue: (color model page-id [x y]) returns 0-255 [r g b] or nil
+  (dark), (press model page-id [x y]) a vector of commands a pad press sends,
+  or nil, and (page model page-id [x y]) the page ID a press shows from its
+  origin [0 0] instead, or nil. :press is asked first.
   [x y] is the page coordinate. :color must be a pure function of the model
   (idle feedback is skipped while the model is unchanged); a malformed colour
-  or a throw shows the pad dark. Neither is asked while an overlay, the active cue grid,
+  or a throw shows the pad dark. None is asked while an overlay, the active cue grid,
   the target picker or a colour or choice parameter owns the pads.
   Optional :parameter-editor takes model, instance, parameter, input and edit
   options. Return {:value v} to use a host-specific exact representation through
@@ -915,8 +928,8 @@
                                        (or (nil? (:reset encoder-overlay)) (ifn? (:reset encoder-overlay))))))
     (throw (ex-info "Encoder overlay requires input and projection functions" {})))
   (when-let [empty-pad (:empty-pad options)]
-    (when-not (and (map? empty-pad) (seq empty-pad) (every? #{:color :press} (keys empty-pad)) (every? fn? (vals empty-pad)))
-      (throw (ex-info "Push 2 :empty-pad takes :color and :press functions" {}))))
+    (when-not (and (map? empty-pad) (seq empty-pad) (every? #{:color :press :page} (keys empty-pad)) (every? fn? (vals empty-pad)))
+      (throw (ex-info "Push 2 :empty-pad takes :color, :press and :page functions" {}))))
   (when-not (and (number? timeout-ms) (pos? timeout-ms)
                  (integer? led-batch-size) (<= 1 led-batch-size 16))
     (throw (ex-info "Invalid Push 2 timeout/batch size" {})))

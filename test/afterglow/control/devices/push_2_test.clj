@@ -1878,6 +1878,28 @@
       (is (thrown? clojure.lang.ExceptionInfo (push/profile {:empty-pad {:colour (fn [& _])}})))
       (finally (finish! h)))))
 
+(deftest a-host-pad-can-show-another-page
+  (let [profile (push/profile {:empty-pad {:color (fn [_ page-id [x]] (when (and (= :main page-id) (= 2 x)) [10 20 30]))
+                                           :press (fn [_ _ [x]] (when (= 3 x) [{:op :host/rack}]))
+                                           :page (fn [_ page-id [x]] (when (and (= :main page-id) (#{2 3} x)) :other))}})
+        h (fixture/ready! (fixture/harness {:profile profile}))]
+    (try
+      (dotimes [_ 10] (session/refresh! (:session h)) (fixture/led-ack! h))
+      (receive! h [0x90 39 127])
+      (receive! h [0x80 39 0])
+      (is (= :main (:page-id (local h))) "A press with commands wins")
+      (is (= [:host/rack] (mapv :op (admitted-commands h))))
+      (receive! h [0x90 38 127])
+      (is (= {:page-id :other :origin [0 0]} (select-keys (local h) [:page-id :origin]))
+          "Else the pad shows its page from the first pad")
+      (receive! h [0x80 38 0])
+      (is (= :other (:page-id (local h))) "The release changes nothing")
+      (is (= [:host/rack] (mapv :op (admitted-commands h))) "and sends nothing")
+      (dotimes [_ 10] (session/refresh! (:session h)) (fixture/led-ack! h))
+      (is (= [0 0 0] (get-in (local h) [:last-leds [2 0]])) "The new page's pads are asked again")
+      (is (thrown? clojure.lang.ExceptionInfo (push/profile {:empty-pad {:page :other}})))
+      (finally (finish! h)))))
+
 (deftest empty-pads-play-under-a-launch-grid-and-survive-a-bad-host
   (let [profile (push/profile {:launch-grid {:bars 1}
                                :empty-pad {:color (fn [_ _ [x]] (case (int x) 2 [10 20 30] 3 '(1 2 300) 4 (throw (Exception. "host")) nil))
