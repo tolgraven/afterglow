@@ -802,7 +802,25 @@
         (let [id (first (keys (:instances @show)))
               level #(get-in @show [:instances id :params :level])]
           (@receive [0xb2 19 5])
-          (is (< 0.5 (level)) "it moves"))
+          (is (< (Math/abs (- 0.55 (level))) 1e-9) "a hundredth a step")
+          (@receive [0xb2 19 60])
+          (is (< (Math/abs (- 1.15 (level))) 1e-9) "a fast turn is not capped"))
+        (is (empty? (:errors (session/snapshot device))))
+        (finally (session/close! device)))))
+  (testing "a binding's step on an unbounded number is not capped, and Shift is 100x finer"
+    (let [{:keys [show receive device]} (harness {:encoder-bindings (assoc-in (:encoder-bindings options) [:level :step] 5)
+                                                  :button-bindings {:right :shift}})]
+      (try
+        (swap! show update-in [:registry :effects :wash :params :level] dissoc :bounds)
+        (session/open! device)
+        (@receive [0x93 12 100])
+        (let [id (first (keys (:instances @show)))
+              level #(get-in @show [:instances id :params :level])]
+          (@receive [0xb2 19 1])
+          (is (== 5.5 (level)))
+          (@receive [0xb4 23 127])
+          (@receive [0xb2 19 1])
+          (is (< (Math/abs (- 5.55 (level))) 1e-9)))
         (is (empty? (:errors (session/snapshot device))))
         (finally (session/close! device))))))
 

@@ -242,7 +242,17 @@
                          custom (cond component-sample? (nth (edit/component-values schema (:value custom)) component)
                                       numeric (bounded-value schema (:value custom))
                                       :else (:value custom))
-                         (or (not numeric) (nil? low)) (edit/edit (cond-> schema step (assoc :step step)) value delta edit-options)
+                         (not numeric) (edit/edit (cond-> schema step (assoc :step step)) value delta edit-options)
+                         ;; No range: the binding's or schema's step, else one unit of an integer or a
+                         ;; hundredth; Shift 100x finer (there is no patch range to find a code in).
+                         (nil? low) (let [declared (or step (:step schema))
+                                          coarse (cond (and (params/finite-number? declared) (pos? declared)) declared
+                                                       (= :integer (:type schema)) 1
+                                                       :else 0.01)
+                                          increment (if (and fine? (not= :integer (:type schema)))
+                                                      (/ coarse (double feel/fine-factor))
+                                                      coarse)]
+                                      (bounded-value schema (+ value (* delta increment))))
                          :else (let [coarse (or step (if (= :integer (:type schema)) 1 (/ (- high low) (double feel/coarse-steps))))
                                      ;; Never finer than a code the rig shows, never coarser than no Shift.
                                      increment (if (and fine? (not= :integer (:type schema)))
