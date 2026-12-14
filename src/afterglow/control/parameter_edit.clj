@@ -2,6 +2,7 @@
   "Pure typed editing for encoders, touch strips and other normalized controls.
   No device addresses, mutable state, clocks or command admission live here."
   (:require [afterglow.control.bindings :as bindings]
+            [afterglow.control.encoder-feel :as feel]
             [afterglow.control.params :as params]
             [afterglow.control.resolution :as resolution]))
 
@@ -64,12 +65,30 @@
 (defn- numeric-range [schema value]
   (or (:bounds schema) [(- (double value) 1.0) (+ (double value) 1.0)]))
 
-(defn- step [schema bounds fine?]
+(defn- fine
+  "Shift's increment for a component or typed number whose normal increment
+  is base: one DMX code of the patch when it is known (a 16-bit fog code
+  stays reachable), never coarser than base; else fine-factor times finer,
+  as Live's Push script (encoder-feel)."
+  [base dmx-bits bounds]
+  (if-let [code (resolution/fine-step dmx-bits bounds)]
+    (min base code)
+    (/ base (double feel/fine-factor))))
+
+(defn- step
+  "One relative input's increment; Shift (fine?) as `fine`."
+  [schema bounds fine? dmx-bits]
   (let [declared (:step schema)
         base (cond (= :integer (:type schema)) (if (and (integer? declared) (pos? declared)) declared 1)
                    (and (params/finite-number? declared) (pos? declared)) declared
                    :else (/ (- (second bounds) (first bounds)) 100.0))]
-    (if (and fine? (not= :integer (:type schema))) (/ base 10.0) base)))
+    (if (and fine? (not= :integer (:type schema))) (fine base dmx-bits (or (:bounds schema) [0 1])) base)))
+
+(defn- hsv-step
+  "A colour component's increment: 1/100 of its circle or range, Shift as
+  `step`."
+  [fine? dmx-bits]
+  (if fine? (fine 0.01 dmx-bits [0 1]) 0.01))
 
 (defn patch-step
   "Keep one immutable width index per held Shift gesture and rig snapshot.
@@ -100,12 +119,10 @@
   (let [component (component-index schema component)
         absolute? (= :absolute mode)
         fraction (when absolute? (bindings/clamp input [0 1]))
-        physical-step (when (and fine? (not absolute?) (not= :integer (:type schema)))
-                        (resolution/fine-step (:dmx-bits options) (or (:bounds schema) [0 1])))
         number-edit (fn [current bounds]
                       (let [result (if absolute?
                                      (+ (first bounds) (* fraction (- (second bounds) (first bounds))))
-                                     (+ current (* input (or physical-step (step schema (or (:bounds schema) bounds) fine?)))))]
+                                     (+ current (* input (step schema (or (:bounds schema) bounds) fine? (:dmx-bits options)))))]
                         (bindings/clamp result bounds)))
         result
         (case (:type schema)
@@ -121,9 +138,9 @@
                   (nth values (int (bindings/clamp index [0 (dec (count values))]))))
           :color (let [hsv (or coordinates (component-values schema value))
                        changed (if (and (zero? component) (not absolute?))
-                                 (mod (+ (nth hsv component) (* input (or (when fine? (resolution/fine-step (:dmx-bits options) [0 1])) (if fine? 0.001 0.01)))) 1.0)
+                                 (mod (+ (nth hsv component) (* input (hsv-step fine? (:dmx-bits options)))) 1.0)
                                  (if absolute? fraction
-                                     (bindings/clamp (+ (nth hsv component) (* input (or (when fine? (resolution/fine-step (:dmx-bits options) [0 1])) (if fine? 0.001 0.01)))) [0 1])))]
+                                     (bindings/clamp (+ (nth hsv component) (* input (hsv-step fine? (:dmx-bits options)))) [0 1])))]
                    (if component-value? changed (from-components schema (assoc hsv component changed))))
           :gradient value
           (:vector :range)

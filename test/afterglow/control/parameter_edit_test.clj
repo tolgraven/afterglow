@@ -1,5 +1,5 @@
 (ns afterglow.control.parameter-edit-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
             [afterglow.control.parameter-edit :as edit]
             [afterglow.control.params :as params]))
 
@@ -11,7 +11,13 @@
 (deftest numeric-fine-integer-and-boundaries
   (let [schema {:type :number :default 0 :bounds [-1 1]}]
     (is (= 0.2 (edit/edit schema 0 10 {}))))
-  (is (= 0.02 (edit/edit {:type :number :default 0 :bounds [-1 1]} 0 10 {:fine? true})))
+  (is (== 0.002 (edit/edit {:type :number :default 0 :bounds [-1 1]} 0 10 {:fine? true}))
+      "Shift is 100x finer without a patch, as Live")
+  (testing "a patched code bounds Shift: one 8-bit code, never coarser than the normal step"
+    (let [schema {:type :vector :size 1 :default [0.0] :bounds [0 1]}]
+      (is (< (Math/abs (- (/ 3 255.0) (first (edit/edit schema [0.0] 3 {:fine? true :dmx-bits 8})))) 1e-12))
+      (is (< (Math/abs (- 0.003 (first (edit/edit (assoc schema :step 0.001) [0.0] 3 {:fine? true :dmx-bits 8})))) 1e-12)
+          "a 1/255 code is coarser than a 0.001 step")))
   (is (= 1 (edit/edit {:type :number :default 0 :bounds [-1 1]} 0 127 {})))
   (is (= 6 (edit/edit {:type :integer :default 3 :bounds [0 8]} 3 3 {:fine? true})))
   (is (= 8 (edit/edit {:type :integer :default 3 :bounds [0 8]} 3 1 {:mode :absolute})))
