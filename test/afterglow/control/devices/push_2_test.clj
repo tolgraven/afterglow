@@ -1790,6 +1790,32 @@
       (is (thrown? clojure.lang.ExceptionInfo (push/profile {:stepped? 3})))
       (finally (finish! h)))))
 
+(deftest a-long-list-takes-fewer-steps-per-place
+  (let [inputs (atom [])
+        h (fixture/harness {:profile (push/profile {:stepped? #(= :number (:type %))
+                                                    ;; 130 places, as a free beat-ratio list.
+                                                    :value-count (fn [_ _ param _] (when (= :level param) 130))
+                                                    :parameter-editor (fn [_ instance param input _]
+                                                                        (when (= :level param)
+                                                                          (swap! inputs conj input)
+                                                                          {:value (min 1.0 (+ (get-in instance [:params param]) (* 0.125 input)))}))})})]
+    (swap! (:show h) assoc-in [:registry :effects :wash :params] schemas)
+    (swap! (:show h) assoc-in [:registry :effects :wash :param-order] order)
+    (fixture/ready! h)
+    (try
+      (let [id (launch! h 37)]
+        (dotimes [_ 3] (receive! h [0xb0 72 1]))
+        (is (empty? @inputs) "3 steps stay in place")
+        (receive! h [0xb0 72 1])
+        (is (= [1] @inputs) "the 4th moves one place")
+        (is (= 0.625 (:level (values h id))))
+        (dotimes [_ 14] (receive! h [0xb0 73 1]))
+        (is (= 2 (:count (values h id))) "a short range without a count keeps 15 steps")
+        (receive! h [0xb0 73 1])
+        (is (= 3 (:count (values h id)))))
+      (is (thrown? clojure.lang.ExceptionInfo (push/profile {:value-count 3})))
+      (finally (finish! h)))))
+
 (deftest a-touched-encoder-drops-its-part-turn-at-a-bound-and-ignores-shift
   (let [{:keys [show] :as h} (fixture/harness {:profile (push/profile {:operator-gestures? true
                                                                        :stepped? #(= :number (:type %))})}

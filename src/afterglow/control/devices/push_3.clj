@@ -214,7 +214,8 @@
   [options state model instance-id {:keys [param step component] :as binding} delta fine? component-sample?]
   (let [numeric (when (zero? (or component 0)) (numeric-parameter model instance-id param false))
         stepped (when (and numeric (not step) (feel/stepped? options (:schema numeric)) (::control-id binding))
-                  (feel/accumulate state (::control-id binding) [instance-id param] delta))]
+                  (feel/accumulate state (::control-id binding) [instance-id param] delta
+                                   (feel/value-steps options model (:instance numeric) param (:schema numeric))))]
     (if stepped
       (let [result (if (zero? (second stepped))
                      {:state (first stepped) :commands []}
@@ -1191,7 +1192,10 @@
   options. Return {:value value} to edit that parameter or nil for the normal step.
   Optional :stepped? takes a parameter schema; true makes a number step like
   a short integer range (stepped-steps encoder steps per whole input, given
-  to :parameter-editor), for values that move between places. An encoder
+  to :parameter-editor), for values that move between places. Optional
+  :value-count takes model, instance, parameter and schema and returns how
+  many places a stepped value moves through (nil if unknown); a list longer
+  than encoder-feel/stepped-values takes fewer steps per place. An encoder
   turns an unbounded number too (by its :step, or the host's places);
   pressure and the touch strip need bounds to map onto.
   A host :pad-overlay {:project f :input f} can use captured :button-bindings
@@ -1234,6 +1238,8 @@
     (valid! (ifn? (:parameter-editor options)) "Parameter editor must be callable" {}))
   (when (some? (:stepped? options))
     (valid! (ifn? (:stepped? options)) "Stepped predicate must be callable" {}))
+  (when (some? (:value-count options))
+    (valid! (ifn? (:value-count options)) "Value count must be callable" {}))
   (let [grid (launch/grid options)
         mpe? (= :mpe (:expression-mode options))
         options (cond-> (assoc options ::grid grid)

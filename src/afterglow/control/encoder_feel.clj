@@ -31,6 +31,30 @@
   list; a wider one turns as a continuous one."
   32)
 
+(def stepped-range-steps
+  "Encoder steps a long stepped list shares, about two and a third turns: a
+  list of up to stepped-values values (and a few more, rounding up) keeps
+  stepped-steps per value, a longer one (130 free beat ratios) takes fewer
+  per value, never fewer than one, so its ends stay a few turns apart, not
+  nine."
+  (* stepped-steps stepped-values))
+
+(defn steps-per-value
+  "Encoder steps per value of a stepped list of `places` values (nil when
+  the host cannot count them): stepped-range-steps shared between them,
+  rounded up, at most stepped-steps."
+  [places]
+  (if (and (integer? places) (pos? places))
+    (min stepped-steps (long (Math/ceil (/ stepped-range-steps (double places)))))
+    stepped-steps))
+
+(defn value-steps
+  "steps-per-value for the parameter a stepped turn moves, from the host's
+  optional :value-count (model instance param schema -> how many places the
+  turn moves through, or nil)."
+  [options model instance param schema]
+  (steps-per-value (when-let [count-fn (:value-count options)] (count-fn model instance param schema))))
+
 (defn stepped?
   "True for a short integer range, or a schema the host's :stepped? option
   marks (a musical number its :parameter-editor moves one place per whole
@@ -50,18 +74,24 @@
 
 (defn accumulate
   "[state whole] for delta encoder steps on a stepped target: whole values
-  to move now, the rest kept per encoder while it stays on that target."
-  [state control-id target delta]
-  (let [{previous :target steps :steps} (get-in state [:encoder-remainders control-id])
-        ;; Whole encoder steps, so 15 single steps make exactly one value.
-        total (+ (if (= previous target) (or steps 0) 0) (long delta))
-        whole (quot total stepped-steps)]
-    [(assoc-in state [:encoder-remainders control-id] {:target target :steps (rem total stepped-steps)}) whole]))
+  to move now, the rest kept per encoder while it stays on that target.
+  per-value is the encoder steps a value takes (default stepped-steps)."
+  ([state control-id target delta] (accumulate state control-id target delta stepped-steps))
+  ([state control-id target delta per-value]
+   (let [{previous :target steps :steps per :per} (get-in state [:encoder-remainders control-id])
+         carried (if (= previous target) (or steps 0) 0)
+         ;; A list that changed length (a cue's ratio mode switched) keeps the
+         ;; part-turn as the same share of a place, not as raw steps.
+         carried (if (and per (not= per per-value)) (quot (* carried per-value) per) carried)
+         ;; Whole encoder steps, so 15 single steps make exactly one value.
+         total (+ carried (long delta))
+         whole (quot total per-value)]
+     [(assoc-in state [:encoder-remainders control-id] {:target target :steps (rem total per-value) :per per-value}) whole])))
 
 (defn settle
   "result of a stepped turn on control-id, its part-turn dropped when it
   pushes past the bound the value now rests on, so turning back always takes
-  stepped-steps steps. value is the parameter's value after the turn; the
+  a value's whole steps. value is the parameter's value after the turn; the
   value is compared, not value + whole: a host's places need not be one
   unit apart."
   [result control-id value [low high]]

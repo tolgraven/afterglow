@@ -768,6 +768,47 @@
       (is (thrown? clojure.lang.ExceptionInfo (harness {:stepped? 3})))
       (finally (session/close! device)))))
 
+(deftest a-long-list-takes-fewer-steps-per-place
+  (testing "the shared rule: a list keeps 15 steps per place up to 34 places, then about 2.3 turns in all"
+    (is (= 15 (feel/steps-per-value nil) (feel/steps-per-value 2) (feel/steps-per-value 32) (feel/steps-per-value 34)))
+    (is (= 14 (feel/steps-per-value 35)))
+    (is (= 4 (feel/steps-per-value 130)))
+    (is (= 1 (feel/steps-per-value 5000)))
+    (testing "a part-turn keeps its share of a place when the list changes length"
+      (let [[state whole] (feel/accumulate {} :e [:i :p] 14 15)
+            [_ after] (feel/accumulate state :e [:i :p] 1 3)]
+        (is (zero? whole))
+        (is (= 1 after) "14/15 of a place, then one step of a 3-step place: one place, not five"))))
+  (let [inputs (atom [])
+        counts (atom [])
+        {:keys [show receive device]}
+        (harness {:stepped? #(= :number (:type %))
+                  ;; 130 places, as a free beat-ratio list.
+                  :value-count (fn [model instance param schema]
+                                 (swap! counts conj [(map? model) (:cue-id instance) param (:type schema)])
+                                 130)
+                  :parameter-editor (fn [_ instance param input _]
+                                      (swap! inputs conj input)
+                                      {:value (min 1.0 (+ (get-in instance [:params param]) (* 0.125 input)))})})]
+    (try
+      (session/open! device)
+      (@receive [0x93 12 100])
+      (let [instance (first (keys (:instances @show)))
+            level #(get-in @show [:instances instance :params :level])]
+        (dotimes [_ 3] (@receive [0xb2 19 1]))
+        (is (= 0.5 (level)) "3 steps stay in place")
+        (@receive [0xb2 19 1])
+        (is (= 0.625 (level)) "the 4th moves one place")
+        (is (= [1] @inputs))
+        (@receive [0xb2 19 9])
+        (is (= 0.875 (level)) "9 more move two and keep one")
+        (@receive [0xb2 19 (- 128 5)])
+        (is (= 0.75 (level)) "the kept step and 5 back make one place back")
+        (is (= [true :held :level :number] (first @counts)) "the host counts with the model, instance, param and schema"))
+      (is (thrown? clojure.lang.ExceptionInfo (harness {:value-count 3})))
+      (is (empty? (:errors (session/snapshot device))))
+      (finally (session/close! device)))))
+
 (deftest an-encoder-turns-an-unbounded-number
   (testing "a count of bars has no top: a host steps it one place per 15 steps"
     (let [{:keys [show receive device]}
