@@ -134,14 +134,19 @@
         ;; turn a repeated pressure-like note-on into an unintended launch.
         {:state (assoc-in state [:pads key] {:mode :empty})}))))
 
-(defn- numeric-parameter [model instance-id parameter]
-  (let [instance (get-in model [:instances instance-id])
-        schema (get-in instance [:definition :params parameter])
-        value (get-in instance [:params parameter])]
-    (when (and instance (= :running (:phase instance))
-               (#{:number :integer} (:type schema)) (:bounds schema)
-               (params/finite-number? value))
-      {:instance instance :schema schema :value value})))
+(defn- numeric-parameter
+  "A running instance's number parameter. An encoder turns an unbounded
+  number too (a count of bars has no top); a position (pressure, the strip)
+  needs bounded? true, a range to map onto."
+  ([model instance-id parameter] (numeric-parameter model instance-id parameter true))
+  ([model instance-id parameter bounded?]
+   (let [instance (get-in model [:instances instance-id])
+         schema (get-in instance [:definition :params parameter])
+         value (get-in instance [:params parameter])]
+     (when (and instance (= :running (:phase instance))
+                (#{:number :integer} (:type schema)) (or (not bounded?) (:bounds schema))
+                (params/finite-number? value))
+       {:instance instance :schema schema :value value}))))
 
 (defn- component-parameter [model instance-id param component]
   (let [instance (get-in model [:instances instance-id])
@@ -152,7 +157,7 @@
       {:instance instance :schema schema :value value})))
 
 (defn- bounded-value [schema value]
-  (let [value (bindings/clamp value (:bounds schema))]
+  (let [value (if (:bounds schema) (bindings/clamp value (:bounds schema)) value)]
     (if (= :integer (:type schema)) (long (Math/round (double value))) value)))
 
 (defn- parameter-command [model instance-id parameter transform]
@@ -196,7 +201,7 @@
                     (contains? (:temporary-release-tails state) control-id)
                     (update :temporary-release-tails dissoc control-id))]
         (if (and (:operator-gestures? options) param
-                 (or compound? (and (zero? (or component 0)) (numeric-parameter model instance-id param))))
+                 (or compound? (and (zero? (or component 0)) (numeric-parameter model instance-id param false))))
           (encoder-gesture/start state control-id
                                  (cond-> {:instance-id instance-id :param param :encoder control-id}
                                    compound? (assoc :component component ::encoder-gesture/component component))
@@ -207,7 +212,7 @@
 
 (defn- turn-parameter
   [options state model instance-id {:keys [param step component] :as binding} delta fine? component-sample?]
-  (let [numeric (when (zero? (or component 0)) (numeric-parameter model instance-id param))
+  (let [numeric (when (zero? (or component 0)) (numeric-parameter model instance-id param false))
         stepped (when (and numeric (not step) (feel/stepped? options (:schema numeric)) (::control-id binding))
                   (feel/accumulate state (::control-id binding) [instance-id param] delta))]
     (if stepped
@@ -221,7 +226,7 @@
 
 (defn- turn-parameter*
   [{:keys [parameter-editor]} state model instance-id {:keys [param step component]} delta fine? component-sample?]
-  (let [numeric (when (zero? (or component 0)) (numeric-parameter model instance-id param))]
+  (let [numeric (when (zero? (or component 0)) (numeric-parameter model instance-id param false))]
     (if-let [{:keys [instance schema value]} (or numeric (component-parameter model instance-id param component))]
       (let [[cache bits] (when fine? (edit/patch-step (:shift-patch state) model instance param))
             edit-options {:mode :relative :component (or component 0) :fine? fine? :dmx-bits bits}
@@ -238,6 +243,16 @@
                                       numeric (bounded-value schema (:value custom))
                                       :else (:value custom))
                          (not numeric) (edit/edit (cond-> schema step (assoc :step step)) value delta edit-options)
+                         ;; No range: the binding's or schema's step, else one unit of an integer or a
+                         ;; hundredth; Shift 100x finer (there is no patch range to find a code in).
+                         (nil? low) (let [declared (or step (:step schema))
+                                          coarse (cond (and (params/finite-number? declared) (pos? declared)) declared
+                                                       (= :integer (:type schema)) 1
+                                                       :else 0.01)
+                                          increment (if (and fine? (not= :integer (:type schema)))
+                                                      (/ coarse (double feel/fine-factor))
+                                                      coarse)]
+                                      (bounded-value schema (+ value (* delta increment))))
                          :else (let [coarse (or step (if (= :integer (:type schema)) 1 (/ (- high low) (double feel/coarse-steps))))
                                      ;; Never finer than a code the rig shows, never coarser than no Shift.
                                      increment (if (and fine? (not= :integer (:type schema)))
@@ -502,7 +517,7 @@
                           (not= :temporary (get-in next-state [:encoder-touch-modes control-id])))
                  (or owner (get-in next-state [:encoder-component-targets control-id])
                      (when (and (zero? (or (:component binding) 0))
-                                (numeric-parameter model (:selected-instance state) (:param binding)))
+                                (numeric-parameter model (:selected-instance state) (:param binding) false))
                        {:instance-id (:selected-instance state) :param (:param binding)})))]
     (update result :state
             (fn [state]
@@ -1176,7 +1191,9 @@
   options. Return {:value value} to edit that parameter or nil for the normal step.
   Optional :stepped? takes a parameter schema; true makes a number step like
   a short integer range (stepped-steps encoder steps per whole input, given
-  to :parameter-editor), for values that move between places.
+  to :parameter-editor), for values that move between places. An encoder
+  turns an unbounded number too (by its :step, or the host's places);
+  pressure and the touch strip need bounds to map onto.
   A host :pad-overlay {:project f :input f} can use captured :button-bindings
   for :variation/cycle, :variation/ratio-mode, :variation/previous-page,
   :variation/next-page and held :variation/record. The projection returns

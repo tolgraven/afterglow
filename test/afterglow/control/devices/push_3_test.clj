@@ -768,6 +768,62 @@
       (is (thrown? clojure.lang.ExceptionInfo (harness {:stepped? 3})))
       (finally (session/close! device)))))
 
+(deftest an-encoder-turns-an-unbounded-number
+  (testing "a count of bars has no top: a host steps it one place per 15 steps"
+    (let [{:keys [show receive device]}
+          (harness {:layout (-> layout
+                                (assoc-in [:encoders :count] {:channel 2 :controller 21})
+                                (assoc-in [:encoder-touches :count] {:channel 2 :note 10}))
+                    :encoder-bindings (assoc (:encoder-bindings options) :count {:param :count})
+                    :stepped? #(= :integer (:type %))
+                    :parameter-editor (fn [_ instance param input _]
+                                        (when (= :count param) {:value (+ (get-in instance [:params param]) input)}))})]
+      (try
+        (swap! show update-in [:registry :effects :wash :params :count] dissoc :bounds)
+        (session/open! device)
+        (@receive [0x93 12 100])
+        (let [id (first (keys (:instances @show)))
+              value #(get-in @show [:instances id :params :count])]
+          (@receive [0x92 10 127])
+          (dotimes [_ 14] (@receive [0xb2 21 1]))
+          (is (= 5 (value)))
+          (@receive [0xb2 21 1])
+          (is (= 6 (value)) "the 15th moves it")
+          (@receive [0xb2 21 60])
+          (is (= 10 (value)) "past where its old bound was"))
+        (is (empty? (:errors (session/snapshot device))))
+        (finally (session/close! device)))))
+  (testing "without a host, an unbounded number turns by its own step"
+    (let [{:keys [show receive device]} (harness {})]
+      (try
+        (swap! show update-in [:registry :effects :wash :params :level] dissoc :bounds)
+        (session/open! device)
+        (@receive [0x93 12 100])
+        (let [id (first (keys (:instances @show)))
+              level #(get-in @show [:instances id :params :level])]
+          (@receive [0xb2 19 5])
+          (is (< (Math/abs (- 0.55 (level))) 1e-9) "a hundredth a step")
+          (@receive [0xb2 19 60])
+          (is (< (Math/abs (- 1.15 (level))) 1e-9) "a fast turn is not capped"))
+        (is (empty? (:errors (session/snapshot device))))
+        (finally (session/close! device)))))
+  (testing "a binding's step on an unbounded number is not capped, and Shift is 100x finer"
+    (let [{:keys [show receive device]} (harness {:encoder-bindings (assoc-in (:encoder-bindings options) [:level :step] 5)
+                                                  :button-bindings {:right :shift}})]
+      (try
+        (swap! show update-in [:registry :effects :wash :params :level] dissoc :bounds)
+        (session/open! device)
+        (@receive [0x93 12 100])
+        (let [id (first (keys (:instances @show)))
+              level #(get-in @show [:instances id :params :level])]
+          (@receive [0xb2 19 1])
+          (is (== 5.5 (level)))
+          (@receive [0xb4 23 127])
+          (@receive [0xb2 19 1])
+          (is (< (Math/abs (- 5.55 (level))) 1e-9)))
+        (is (empty? (:errors (session/snapshot device))))
+        (finally (session/close! device))))))
+
 (deftest shift-on-an-8-bit-patch-moves-one-code
   (let [{:keys [show receive device]} (harness {:button-bindings {:right :shift}})]
     (try
