@@ -18,6 +18,7 @@
             [afterglow.control.pages :as pages]
             [afterglow.control.params :as params]
             [afterglow.control.parameter-edit :as edit]
+            [afterglow.control.resolution :as resolution]
             [afterglow.control.views :as views]))
 
 (def capabilities
@@ -79,7 +80,7 @@
 
 (defn- reset-interactions [state]
   (assoc (dissoc (targets/clear-selection state) :encoder-gestures :encoder-releases :encoder-touch-modes
-                 :encoder-component-targets
+                 :encoder-component-targets :encoder-remainders
                  :temporary-release-tails :temporary-release-time-ms :pad-overlay :pad-overlay-pads
                  :pad-overlay-generation :pad-overlay-frame :pad-overlay-projection :pad-overlay-presented
                  :pad-overlay-encoder :pad-overlay-host-target :pad-overlay-held-targets)
@@ -170,6 +171,8 @@
                 (contains? (:encoder-component-targets state) control-id)
                 (update :encoder-component-targets dissoc control-id)
                 mode (update :encoder-touch-modes dissoc control-id)
+                ;; A stepped value's part-turn starts again with the next touch.
+                (contains? (:encoder-remainders state) control-id) (update :encoder-remainders dissoc control-id)
                 (= :temporary mode) (encoder-gesture/start-temporary-tail control-id time-ms))]
     (encoder-gesture/release state control-id time-ms touched?)))
 
@@ -199,7 +202,57 @@
                                  envelope (boolean temporary?))
           {:state state})))))
 
+(declare turn-parameter*)
+
+(def coarse-steps
+  "Encoder steps across a continuous parameter's whole range when it
+  declares no :step. A Push encoder sends about 210 steps a turn, so a full
+  sweep is about half a turn; Live's 7-bit Push mapping is near this
+  (about 128 steps, unmeasured)."
+  100)
+
+(def fine-factor
+  "Shift makes a continuous edit this many times finer, as Live's Push
+  script (FINE_GRAINED_CONTINUOUS_MAPPING_SENSITIVITY 0.01), but never finer
+  than one DMX code of the patch: finer changes nothing on the rig."
+  100)
+
+(def stepped-steps
+  "Encoder steps per value of a stepped parameter, as Live's Push script
+  (QUANTIZED_MAPPING_SENSITIVITY 1/15). Each encoder keeps its remainder."
+  15)
+
+(def stepped-values
+  "An integer parameter with at most this many values steps like an option
+  list; a wider one turns as a continuous one."
+  32)
+
+(defn- stepped? [schema]
+  (let [[low high] (:bounds schema)]
+    (and (= :integer (:type schema)) (number? low) (number? high)
+         (<= (- (double high) (double low)) stepped-values))))
+
+(defn- accumulate
+  "[state whole] for delta encoder steps on a stepped target: whole values
+  to move now, the rest kept per encoder while it stays on that target."
+  [state control-id target delta]
+  (let [{previous :target steps :steps} (get-in state [:encoder-remainders control-id])
+        ;; Whole encoder steps, so 15 single steps make exactly one value.
+        total (+ (if (= previous target) (or steps 0) 0) (long delta))
+        whole (quot total stepped-steps)]
+    [(assoc-in state [:encoder-remainders control-id] {:target target :steps (rem total stepped-steps)}) whole]))
+
 (defn- turn-parameter
+  [options state model instance-id {:keys [param step component] :as binding} delta fine? component-sample?]
+  (let [numeric (when (zero? (or component 0)) (numeric-parameter model instance-id param))
+        stepped (when (and numeric (not step) (stepped? (:schema numeric)) (::control-id binding))
+                  (accumulate state (::control-id binding) [instance-id param] delta))]
+    (cond
+      (and stepped (zero? (second stepped))) {:state (first stepped) :commands []}
+      stepped (recur options (first stepped) model instance-id (dissoc binding ::control-id) (second stepped) false component-sample?)
+      :else (turn-parameter* options state model instance-id binding delta fine? component-sample?))))
+
+(defn- turn-parameter*
   [{:keys [parameter-editor]} state model instance-id {:keys [param step component]} delta fine? component-sample?]
   (let [numeric (when (zero? (or component 0)) (numeric-parameter model instance-id param))]
     (if-let [{:keys [instance schema value]} (or numeric (component-parameter model instance-id param component))]
@@ -217,8 +270,11 @@
                          custom (cond component-sample? (nth (edit/component-values schema (:value custom)) component)
                                       numeric (bounded-value schema (:value custom))
                                       :else (:value custom))
-                         (or fine? (not numeric)) (edit/edit (cond-> schema step (assoc :step step)) value delta edit-options)
-                         :else (let [increment (or step (if (= :integer (:type schema)) 1 (/ (- high low) 100.0)))]
+                         (not numeric) (edit/edit (cond-> schema step (assoc :step step)) value delta edit-options)
+                         :else (let [coarse (or step (if (= :integer (:type schema)) 1 (/ (- high low) (double coarse-steps))))
+                                     increment (if (and fine? (not= :integer (:type schema)))
+                                                 (max (/ coarse fine-factor) (or (resolution/fine-step bits [low high]) 0.0))
+                                                 coarse)]
                                  (bounded-value schema (+ value (* delta increment)))))
             unchanged? (if component-sample? (== current-value next-value) (= current-value next-value))]
         {:state (cond-> state fine? (assoc :shift-patch cache))
@@ -240,14 +296,14 @@
       {:state state :commands (vec ((:host-encoder options) control delta fine? model))}
       active (encoder-gesture/edit state active
                #(turn-parameter options state model (:instance-id active)
-                                (merge binding (select-keys active [:param :component])) delta fine?
+                                (merge binding (select-keys active [:param :component]) {::control-id control-id}) delta fine?
                                 (and (= :accepted (:status active)) (some? (::encoder-gesture/component active)))))
       (or (= :temporary mode)
           (and (nil? mode) (:dedicated-modifier-down? state))
           (contains? (:temporary-release-tails state) control-id)
           (encoder-gesture/after-release? state control-id (:time-ms envelope))) {:state state}
       :else (turn-parameter options state model (or (:instance-id component-target) (:selected-instance state))
-                            binding delta fine? false))))
+                            (assoc binding ::control-id control-id) delta fine? false))))
 
 (defn- expression [options state event model]
   (let [poly? (= :poly-pressure (:type event))

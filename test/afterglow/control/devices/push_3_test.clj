@@ -704,6 +704,48 @@
         (is (empty? (:errors (session/snapshot device)))))
       (finally (session/close! device)))))
 
+(deftest stepped-parameters-take-live-s-fifteen-steps-per-value
+  (let [{:keys [show receive device]} (harness {:layout (-> layout
+                                                            (assoc-in [:encoders :count] {:channel 2 :controller 21})
+                                                            (assoc-in [:encoder-touches :count] {:channel 2 :note 10}))
+                                                :encoder-bindings (assoc (:encoder-bindings options) :count {:param :count})})]
+    (try
+      (session/open! device)
+      (@receive [0x93 12 100])
+      (let [id (first (keys (:instances @show)))
+            value #(get-in @show [:instances id :params :count])]
+        (@receive [0x92 10 127])
+        (dotimes [_ 14] (@receive [0xb2 21 1]))
+        (is (= 5 (value)) "14 steps stay under one value")
+        (@receive [0xb2 21 1])
+        (is (= 6 (value)) "the 15th moves it")
+        (@receive [0xb2 21 30])
+        (is (= 8 (value)) "a fast turn moves two")
+        (@receive [0xb2 21 (- 128 7)])
+        (is (= 8 (value)))
+        (@receive [0x82 10 0])
+        (@receive [0x92 10 127])
+        (@receive [0xb2 21 (- 128 8)])
+        (is (= 8 (value)) "a new touch starts its part-turn again")
+        (@receive [0xb2 21 (- 128 7)])
+        (is (= 7 (value))))
+      (is (empty? (:errors (session/snapshot device))))
+      (finally (session/close! device)))))
+
+(deftest shift-on-an-8-bit-patch-moves-one-code
+  (let [{:keys [show receive device]} (harness {:button-bindings {:right :shift}})]
+    (try
+      (swap! show assoc :rig {:fixtures [{:id :light :channels {:pan 1}}]})
+      (swap! show assoc-in [:registry :effects :wash :outputs] {:pan {:op :param :key :level}})
+      (session/open! device)
+      (@receive [0x93 12 100])
+      (let [instance (first (keys (:instances @show)))
+            level #(get-in @show [:instances instance :params :level])]
+        (@receive [0xb4 23 127])
+        (@receive [0xb2 19 1])
+        (is (= (+ 0.5 (/ 1.0 255)) (level)) "never finer than a code the rig can show"))
+      (finally (session/close! device)))))
+
 (deftest captured-shift-encoder-edits-one-patched-code
   (let [views (atom [])
         display {:device :push-3 :input :view :open! (constantly :capture-display)
@@ -723,7 +765,8 @@
           (@receive [0xb4 23 127])
           (is (= (assoc before-shift :fine? true) (peek @views)))
           (@receive [0xb2 19 1])
-          (is (= (+ normal (/ 1.0 65535)) (level)))
+          (is (= (+ normal (/ 0.01 push/fine-factor)) (level))
+              "Shift: 100x finer, as Live, while that is coarser than one 16-bit code")
           (let [fine (level) before-release (peek @views)]
             (is (true? (:fine? before-release)))
             (@receive [0xb4 23 0])
@@ -757,14 +800,14 @@
         (@receive [0x92 10 127])
         (@receive [0x92 9 127])
         (@receive [0xb2 19 1])
-        (@receive [0xb2 21 1])
-        (is (= (+ 0.5 (/ 1.0 65535)) (:level (params))))
+        (@receive [0xb2 21 push/stepped-steps])
+        (is (= (+ 0.5 (/ 0.01 push/fine-factor)) (:level (params))))
         (is (= 6 (:count (params))))
         (is (= 2 (count (:open (history)))))
         (@receive [0xb0 57 0])
         (@receive [0xb0 49 0])
         (@receive [0xb2 19 1])
-        (is (= (+ 0.5 (/ 1.0 65535) 0.01) (:level (params))))
+        (is (= (+ 0.5 (/ 0.01 push/fine-factor) 0.01) (:level (params))))
         (@receive [0x92 9 0])
         (@receive [0xb2 19 1])
         (is (= {:level 0.5 :count 6} (params)))
@@ -780,7 +823,7 @@
         (@receive [0xb2 19 1])
         (@receive [0x82 9 0])
         (@receive [0xb0 49 0])
-        (is (= (+ 0.5 (/ 1.0 65535)) (:level (params))))
+        (is (= (+ 0.5 (/ 0.01 push/fine-factor)) (:level (params))))
         (is (= [1 1] ((juxt :cursor :position) (history))))
         (is (empty? (:errors (session/snapshot device)))))
       (finally (session/close! device)))))
@@ -1299,7 +1342,7 @@
         (midi! 0x82 0 0)
         (is (= [(touch 4 :position 1) (touch 7 :position 2) (touch 6 :level 0)] (:touched-parameters (view))))
         (is (= (touch 4 :position 1) (:touched-parameter (view))))
-        (doseq [i [4 5]] (midi! 0x92 i 127) (midi! 0xb2 i 1))
+        (doseq [i [4 5]] (midi! 0x92 i 127) (midi! 0xb2 i push/stepped-steps))
         (is (= 6 (get-in @model [:instances id :params :count])))
         (is (= [0.25 0.625 0.75] (get-in @model [:instances id :params :position])))
         (is (= [(touch 4 :position 1) (touch 7 :position 2) (touch 6 :level 0)] (:touched-parameters (view))))
