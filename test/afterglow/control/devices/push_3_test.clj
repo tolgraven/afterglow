@@ -736,6 +736,37 @@
       (is (empty? (:errors (session/snapshot device))))
       (finally (session/close! device)))))
 
+(deftest a-host-can-step-a-number-like-an-option-list
+  (let [inputs (atom [])
+        {:keys [show receive device]}
+        (harness {:stepped? #(= :number (:type %))
+                  :parameter-editor (fn [_ instance param input _]
+                                      (swap! inputs conj input)
+                                      ;; Places a quarter apart; a spin past 1 changes nothing.
+                                      {:value (min 1.0 (+ (get-in instance [:params param]) (* 0.25 input)))})})]
+    (try
+      (session/open! device)
+      (@receive [0x93 12 100])
+      (let [instance (first (keys (:instances @show)))
+            level #(get-in @show [:instances instance :params :level])]
+        (dotimes [_ 14] (@receive [0xb2 19 1]))
+        (is (= 0.5 (level)) "14 steps stay in place")
+        (is (empty? @inputs) "and never ask the editor")
+        (@receive [0xb2 19 1])
+        (is (= 0.75 (level)) "the 15th moves one place")
+        (is (= [1] @inputs) "as one whole input")
+        (@receive [0xb2 19 63])
+        (is (= 1.0 (level)) "a wild spin stops at the editor's bound")
+        (@receive [0xb2 19 (- 128 15)])
+        (is (= 0.75 (level)) "and 15 steps come back one place")
+        (@receive [0xb2 19 63])
+        (dotimes [_ 10] (@receive [0xb2 19 1]))
+        (is (= 1.0 (level)))
+        (@receive [0xb2 19 (- 128 15)])
+        (is (= 0.75 (level)) "a part-turn pushed against the bound is not kept"))
+      (is (thrown? clojure.lang.ExceptionInfo (harness {:stepped? 3})))
+      (finally (session/close! device)))))
+
 (deftest shift-on-an-8-bit-patch-moves-one-code
   (let [{:keys [show receive device]} (harness {:button-bindings {:right :shift}})]
     (try
