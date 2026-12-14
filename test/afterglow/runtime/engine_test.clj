@@ -798,3 +798,18 @@
     (is (= {} (::engine/priority-overrides
                (#'engine/rekey-overrides {::engine/priority-overrides {"waiting" 10}} (model waiting) {"waiting" waiting})))
         "with no live member the override waits with its layer")))
+
+(deftest layer-transforms-wrap-an-instance's-own-output
+  (let [wrap [{:attribute :dimmer :value {:op :multiply :args [{:op :field :attribute :dimmer} 0.5]}}]
+        own (instance "own" :system {:opacity 0.5} :layer-transforms wrap)
+        slot (instance "slot" :priority 1 :layer-transforms wrap
+                       :source {:native-layer {:id :compound :member 1 :transforms [{:attribute :focus :value 1.0}]}})
+        compile-step (fn [_] (fn [context] (update context :assignments conj {:target-id :pixel :attribute :dimmer :value 0.8})))
+        frame (engine/advance (model own slot) {:time-ms 0} compile-step)
+        [own-block slot-block] (:contributions frame)]
+    (testing "an instance without a layer gets one of its own, its gain as member opacity"
+      (is (= {:id [::engine/standalone "own"] :member 0 :transforms wrap :member-opacity 0.5}
+             (:native-layer own-block)))
+      (is (every? #(nil? (:opacity %)) (:assignments own-block))))
+    (testing "in a slot they run before the slot's transforms"
+      (is (= (into wrap [{:attribute :focus :value 1.0}]) (get-in slot-block [:native-layer :transforms]))))))

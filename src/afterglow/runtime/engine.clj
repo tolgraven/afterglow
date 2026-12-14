@@ -316,11 +316,19 @@
        (vector? (:intents result)) (instance? Boolean (:done? result))
        (or (not (contains? result :contributions)) (vector? (:contributions result)))))
 
-(defn- native-layer [instance program-definition]
+(defn- native-layer
+  "The layer an instance renders in: its source's slot, else a layer of its
+  own when its program has a layer or the instance carries
+  `:layer-transforms`. Those wrap the instance's output, so they run after
+  the program's layer transforms and before the slot's."
+  [instance program-definition]
   (let [program (get-in instance [:definition :layer])
-        slot (get-in instance [:source :native-layer])]
-    (when (or program slot)
+        slot (get-in instance [:source :native-layer])
+        wrap (:layer-transforms instance)]
+    (when (or program slot (seq wrap))
       (cond-> (or slot {:id [::standalone (:id instance)] :member 0})
+        (seq wrap)
+        (update :transforms #(into (vec wrap) %))
         (seq (:transforms program))
         (update :transforms #(into (vec (:transforms program)) %))
         (= :previous (:targets program))
