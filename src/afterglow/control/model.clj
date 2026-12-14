@@ -226,8 +226,17 @@
   (let [errors (params/validate-values schemas values)]
     (require! (empty? errors) :invalid-params "Invalid parameters" {:errors errors})))
 
+(defn- end-keys? [ks]
+  (or (nil? ks) (and (coll? ks) (not (map? ks)) (every? keyword? ks))))
+
+(defn- affiliation-list?
+  "A vector of distinct definition IDs, as a cue or an affiliation names its
+  affiliations, highest priority first."
+  [ids]
+  (and (vector? ids) (every? identifier? ids) (= (count ids) (count (distinct ids)))))
+
 (defn- validate-definition! [model kind definition]
-  (require! (#{:effects :cues :fixtures} kind) :invalid-kind "Unknown registry kind")
+  (require! (#{:effects :cues :fixtures :affiliations} kind) :invalid-kind "Unknown registry kind")
   (require! (map? definition) :invalid-definition "Definition must be a map")
   (require! (identifier? (:id definition)) :invalid-definition "Definition needs an ID")
   (require! (and (integer? (:version definition)) (pos? (:version definition)))
@@ -242,6 +251,9 @@
   (when (contains? definition :categories)
     (require! (and (vector? (:categories definition)) (every? keyword? (:categories definition)))
               :invalid-definition "Categories must be a vector of keyword tags"))
+  (when (some? (:affiliations definition))
+    (require! (affiliation-list? (:affiliations definition))
+              :invalid-definition "Affiliations must be a vector of distinct IDs" {:path [:affiliations]}))
   (case kind
     :effects
     (let [schemas (get definition :params {})]
@@ -258,9 +270,7 @@
                 :invalid-definition "Priority must be finite")
       (require! (or (nil? (:effect-key definition)) (keyword? (:effect-key definition)))
                 :invalid-definition "Effect key must be a keyword" {:path [:effect-key]})
-      (require! (or (nil? (:end-keys definition))
-                    (and (coll? (:end-keys definition)) (not (map? (:end-keys definition)))
-                         (every? keyword? (:end-keys definition))))
+      (require! (end-keys? (:end-keys definition))
                 :invalid-definition "End keys must be a collection of keywords" {:path [:end-keys]})
       ;; An explicit nil policy predates validation and means the default, :pinned.
       (when (some? (:reload-policy definition))
@@ -268,7 +278,17 @@
                   "Unknown reload policy" {:path [:reload-policy] :reload-policy (:reload-policy definition)}))
       (check-params! (get effect :params {}) (get definition :params {}))
       (check-params! (get effect :params {}) (get definition :saved-params {})))
-    :fixtures nil)
+    :fixtures nil
+    ;; The host gives affiliations their meaning and resolves them before a
+    ;; launch (Glow's cue affiliations); the model stores and versions them.
+    :affiliations
+    (do (require! (not (some #{(:id definition)} (:affiliations definition)))
+                  :invalid-definition "An affiliation can't list itself" {:path [:affiliations]})
+        (doseq [k [:params :cue]]
+          (require! (or (not (contains? definition k)) (map? (get definition k)))
+                    :invalid-definition (str "Affiliation " (name k) " must be a map") {:path [k]}))
+        (require! (or (not (contains? definition :middleware)) (vector? (:middleware definition)))
+                  :invalid-definition "Affiliation middleware must be a vector" {:path [:middleware]})))
   definition)
 
 (defn- publish-definition [model kind definition]
@@ -551,10 +571,22 @@
             :invalid-value "Master must be in [0,1]")
   {:model (assoc model :master value) :events [{:type :master/changed :value value}]})
 
+(defn- with-launch-keys
+  "The cue as launched: a launch's :effect-key and :end-keys, when it names
+  them, replace the cue's (a host resolving inherited cue properties passes
+  them this way)."
+  [cue launch]
+  (let [ks (when (map? launch) (into {} (filter (comp some? val)) (select-keys launch [:effect-key :end-keys])))]
+    (require! (or (nil? (:effect-key ks)) (keyword? (:effect-key ks)))
+              :invalid-launch "Launch effect key must be a keyword" {:path [:launch :effect-key]})
+    (require! (end-keys? (:end-keys ks))
+              :invalid-launch "Launch end keys must be a collection of keywords" {:path [:launch :end-keys]})
+    (cond-> cue (seq ks) (merge ks))))
+
 (defn- keyed-instances
   "IDs of running instances a launch of cue ends (legacy Afterglow effect
   keys): those launched with an :effect-key that is the cue's own :effect-key
-  or one of its :end-keys. The key is the one the instance was launched with,
+  or one of its :end-keys, as `with-launch-keys` set them. The key is the one the instance was launched with,
   so editing or deleting its cue later changes nothing. An instance already
   releasing is left to finish; one still waiting to start is removed. Ends
   happen when the launch is admitted, also for a launch with a future start."
@@ -674,8 +706,10 @@
        :events [{:type :cue/deleted :cue-id id}]})
     (:cue/launch :effect/launch)
     (let [cue (when (= op :cue/launch)
-                (or (get-in model [:registry :cues (:cue-id command)])
-                    (reject! :unknown-cue "Cue does not exist" {:cue-id (:cue-id command)})))
+                (with-launch-keys
+                  (or (get-in model [:registry :cues (:cue-id command)])
+                      (reject! :unknown-cue "Cue does not exist" {:cue-id (:cue-id command)}))
+                  (:launch command)))
           effect (if cue (effect-definition model cue) (get-in model [:registry :effects (:effect-id command)]))]
       (require! effect :unknown-effect "Effect is not published")
       ;; Keyed instances end before the launch, as legacy Afterglow did, so

@@ -1440,3 +1440,25 @@
         (is (= {} (get-in cancelled [:control :edit-history :open])))
         (is (= 0.9 (get-in previewing [:settings :staged "s" :level])))
         (is (contains? (get-in previewing [:control :edit-history :open]) target))))))
+
+(deftest affiliations-publish-and-version-like-other-definitions
+  (let [show (configured)
+        washes {:id :washes :version 1 :name "Washes" :affiliations [:house]
+                :params {:level 0.8} :cue {:priority 10} :middleware []}
+        show (apply! show {:op :registry/publish :kind :affiliations :definition washes})
+        reject (fn [kind definition]
+                 (get-in (model/apply-command show (command show {:op :registry/publish :kind kind :definition definition}))
+                         [:ack :code]))]
+    (is (= washes (get-in show [:registry :affiliations :washes])))
+    (is (= washes (get-in show [:registry :versions [:affiliations :washes 1]])))
+    (is (= :stale-definition-version (reject :affiliations (assoc washes :name "Other"))))
+    (testing "shape checks; what an affiliation means is the host's business"
+      (is (= :invalid-definition (reject :affiliations (assoc washes :version 2 :affiliations [:washes]))))
+      (is (= :invalid-definition (reject :affiliations (assoc washes :version 2 :affiliations [:a :a]))))
+      (is (= :invalid-definition (reject :affiliations (assoc washes :version 2 :params [:level]))))
+      (is (= :invalid-definition (reject :affiliations (assoc washes :version 2 :middleware {})))))
+    (testing "a cue names its affiliations as a vector of distinct IDs"
+      (is (= :invalid-definition (reject :cues {:id :blue :version 1 :effect-id :wash :affiliations :washes})))
+      (is (some? (get-in (apply! show {:op :cue/put :cue {:id :blue :effect-id :wash :affiliations [:washes]}})
+                         [:registry :cues :blue]))))
+    (is (= :invalid-kind (reject :bogus washes)))))
