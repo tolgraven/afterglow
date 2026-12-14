@@ -84,3 +84,18 @@
                {:id :x :effect-id :glow :effect-key "sparkle"} {:id :x :effect-id :glow :end-keys {:a :b}}]]
     (let [result (model/apply-command (show []) (command (show []) {:op :cue/put :cue cue}))]
       (is (= :rejected (get-in result [:ack :status])) (pr-str cue)))))
+
+(deftest a-launch-may-name-the-keys-a-host-resolved
+  (let [s (show [{:id :wash-a} {:id :wash-b} {:id :plain}])
+        {s :model} (apply! s {:op :cue/launch :cue-id :wash-a :launch {:effect-key :washes}})
+        {s :model} (apply! s {:op :cue/launch :cue-id :plain})
+        {s :model} (apply! s {:op :cue/launch :cue-id :wash-b :launch {:effect-key :washes}})]
+    (is (= {:wash-a :releasing :plain :running :wash-b :running} (phases s)))
+    (is (= :washes (:effect-key (some #(when (= :wash-b (:cue-id %)) %) (vals (:instances s))))))
+    (testing "launch end keys replace the cue's"
+      (let [{s :model} (apply! s {:op :cue/launch :cue-id :plain :launch {:end-keys [:washes]}})]
+        (is (= :releasing (get (phases s) :wash-b)))))
+    (testing "malformed launch keys are refused"
+      (is (= :invalid-launch (get-in (model/apply-command s (command s {:op :cue/launch :cue-id :plain
+                                                                        :launch {:effect-key "x"}}))
+                                     [:ack :code]))))))
